@@ -1,0 +1,182 @@
+# -*- coding: utf-8 -*-
+"""Novel Forge 正文扩展质检（第二层，零模型额度，100% 配置驱动）。
+
+已彻底移除僵硬的 AI 腔禁词黑名单，改由真实文体计量基线（style.metrics）管控文风：
+- 阻塞项（--strict 下非零退出）：书名号/圆括号/直角引号/弯引号不成对、中文旁半角标点、开场即裸日期（若配置开启）。
+- 文风与节奏提示项（不机械阻塞，供审稿与校准参考）：均句长/对白占比/「的」「了」/感叹号/省略号偏离校准基线、
+  单句超阈值、跨章 8 字级复读疲劳、开头 12 字同型、超长段、感官零命中。
+"""
+import argparse
+import glob as _glob
+import io
+import json
+import re
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from config_loader import load_config  # noqa: E402
+import style_profiler  # noqa: E402
+
+STOP_SHINGLE = re.compile(r"^[，。！？；：、—…「」『』（）\s]+$")
+HALF_PUNCT = re.compile(r"[\u4e00-\u9fff][,;:!]|[,;:!][\u4e00-\u9fff]")
+
+
+def read(p):
+    return io.open(p, encoding="utf-8").read().replace("\r\n", "\n")
+
+
+def body_lines(text):
+    return [l for l in text.split("\n") if l.strip() and not l.startswith(("#", ">", "<!--"))]
+
+
+def bracket_check(text, short, blocking):
+    for opener, closer, name in (("《", "》", "书名号"), ("（", "）", "圆括号"), ("「", "」", "直角引号")):
+        if text.count(opener) != text.count(closer):
+            blocking.append("%s：%s不成对（%d／%d）" % (short, name, text.count(opener), text.count(closer)))
+    in_quote = False
+    paras_q = [x for x in text.split("\n") if x.strip()]
+    for i, para in enumerate(paras_q):
+        o, c = para.count("“"), para.count("”")
+        if in_quote and para.startswith("“"):
+            o -= 1
+        if c > o + (1 if in_quote else 0):
+            blocking.append("%s 第 %d 段：弯引号多闭" % (short, i + 1))
+        in_quote = (o + (1 if in_quote else 0)) > c
+    if in_quote:
+        blocking.append("%s：全文结束仍有未闭合弯引号" % short)
+
+
+def halfwidth_check(text, short, blocking):
+    for m in HALF_PUNCT.finditer(text):
+        a = max(0, m.start() - 8)
+        blocking.append("%s：疑似半角标点「%s」" % (short, text[a:m.end() + 8].replace("\n", " ")))
+
+
+def analyze(paths, cfg):
+    senses_cfg = cfg.style.get("senses") or {}
+    warn_sent = int(cfg.style.get("max_prose_sentence_warn", 40))
+    max_para = int((cfg.style.get("metrics") or {}).get("max_para_chars", 300))
+    forbid_date = bool(cfg.style.get("forbid_date_opening", True))
+
+    blocking, warnings, style_drift, per_file = [], [], [], []
+    opener_counter = Counter()
+    shingle_files = defaultdict(set)
+    shingle_count = Counter()
+
+    for p in paths:
+        t = read(p)
+        short = Path(p).name
+        body = "\n".join(body_lines(t))
+        bracket_check(t, short, blocking)
+        halfwidth_check(body, short, blocking)
+
+        overs = [s.strip() for s in re.split(r"[。！？；…「」]", body) if len(s.strip()) > warn_sent]
+        if overs:
+            warnings.append("%s：单句超 %d 字 ×%d，首例「%s…」" % (short, warn_sent, len(overs), overs[0][:28]))
+
+        first_line = body.split("\n", 1)[0].strip() if body else ""
+        if forbid_date and re.match(r"^[〇零一二三四五六七八九十0-9]{1,6}月|^[〇零一二三四五六七八九十0-9]{1,8}年|^\d{4}-", first_line):
+            blocking.append("%s：开场即日期「%s…」——时间应融进叙事" % (short, first_line[:16]))
+
+        # 真实文体计量与基线漂移体检
+        m = style_profiler.measure_text(t, cfg)
+        drift_alerts = style_profiler.evaluate_drift(m, cfg)
+        for da in drift_alerts:
+            style_drift.append("%s：%s" % (short, da))
+
+        paras = [x.strip() for x in body.split("\n") if x.strip()]
+        longs = [len(x) for x in paras if len(x) > max_para]
+        dia = sum(len(mm.group(1)) for x in paras for mm in re.finditer(r"“([^“”]*)”", x))
+        total = len(body)
+        senses = {k: sum(body.count(w) for w in ws) for k, ws in senses_cfg.items()}
+        missing = [k for k, v in senses.items() if v == 0]
+        per_file.append(dict(
+            file=short, chars=total, dialog_chars=dia,
+            dialog_pct=(dia * 100 // total) if total else 0,
+            avg_sent=m["avg_sent"], de_per_1k=m["de_per_1k"], le_per_1k=m["le_per_1k"],
+            longest_para=len(max(paras, key=len)) if paras else 0,
+            over_max_paras=len(longs), missing_senses=missing,
+            drift_alerts=drift_alerts,
+        ))
+        clean = re.sub(r"[，。！？；：、—…「」『』（）“”\s]", "", body)
+        if clean:
+            opener_counter[clean[:12]] += 1
+        for i in range(len(clean) - 7):
+            sh = clean[i:i + 8]
+            if STOP_SHINGLE.match(sh):
+                continue
+            shingle_files[sh].add(short)
+            shingle_count[sh] += 1
+
+    openers = [(k, n) for k, n in opener_counter.most_common() if n >= 2]
+    repeats = [
+        dict(phrase=k, count=n, files=sorted(shingle_files[k]))
+        for k, n in shingle_count.most_common(60)
+        if len(shingle_files[k]) >= 2 or n >= 3
+    ][:20]
+    return dict(
+        ok=len(blocking) == 0,
+        per_file=per_file,
+        blocking=blocking,
+        style_drift=style_drift,
+        warnings=warnings,
+        openers=openers,
+        repeats=repeats,
+    )
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    ap = argparse.ArgumentParser(description="Novel Forge 正文扩展质检（格式阻塞 + 文风量化基线）")
+    ap.add_argument("patterns", nargs="+", help="正文文件或通配符路径")
+    ap.add_argument("--project", default=None)
+    ap.add_argument("--strict", action="store_true", help="阻塞项（标点/半角/开场日期）命中时返回退出码 2")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+
+    cfg = load_config(a.project)
+    paths = []
+    for pat in a.patterns:
+        matched = sorted(_glob.glob(pat))
+        paths.extend(matched if matched else ([pat] if Path(pat).exists() else []))
+    if not paths:
+        print("无输入文件")
+        sys.exit(1)
+
+    res = analyze(paths, cfg)
+    if a.json:
+        print(json.dumps(res, ensure_ascii=False, indent=1))
+        sys.exit(2 if (a.strict and not res["ok"]) else 0)
+
+    print("== 逐文件（字数／均句长／对白占比／的‰／了‰／最长段／缺感官）")
+    for pf in res["per_file"]:
+        flag = (
+            ("｜缺感官：" + "、".join(pf["missing_senses"]) if pf["missing_senses"] else "")
+            + ("｜超长段 %d" % pf["over_max_paras"] if pf["over_max_paras"] else "")
+        )
+        print("  %s：%d 字｜均句 %.1f｜对白 %d%%｜的 %.0f‰｜了 %.0f‰｜最长段 %d%s" % (
+            pf["file"], pf["chars"], pf["avg_sent"], pf["dialog_pct"], pf["de_per_1k"], pf["le_per_1k"], pf["longest_para"], flag))
+    if res["openers"]:
+        print("== 开头同型（前 12 字相同 ≥2 章）")
+        for k, n in res["openers"]:
+            print("  ×%d：「%s…」" % (n, k))
+    if res["repeats"]:
+        print("== 重复片段（8 字级，≥2 章或 ≥3 次）")
+        for r in res["repeats"]:
+            print("  ×%d「%s」（%s）" % (r["count"], r["phrase"], "、".join(r["files"])))
+    print("== 阻塞项（%d 条）" % len(res["blocking"]))
+    for x in res["blocking"][:30]:
+        print("  ✗ " + x)
+    print("== 文风基线偏离提示（%d 条）" % len(res["style_drift"]))
+    for x in res["style_drift"][:30]:
+        print("  ~ " + x)
+    print("== 节奏提示项（%d 条）" % len(res["warnings"]))
+    for x in res["warnings"][:30]:
+        print("  · " + x)
+    sys.exit(2 if (a.strict and not res["ok"]) else 0)
+
+
+if __name__ == "__main__":
+    main()

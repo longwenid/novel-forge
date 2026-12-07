@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "workshop": {
+      "command": "python",
+      "args": [
+        "-X",
+        "utf8",
+        "${PLUGIN_ROOT}/mcp/workshop_mcp.py"
+      ]
+    }
+  }
+}

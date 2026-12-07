@@ -1,0 +1,154 @@
+# -*- coding: utf-8 -*-
+"""Novel Forge 仓库不变量与面向智能体文档 Lint 套件（0-Token 自动化门控）。
+
+用可执行代码替代软性文字守则，守卫：
+1. 权威只读红线：apply_fixes.py 默认硬拦截总纲/串联总表/口径裁定/参照包修改；
+2. 配置强类型契约：validate_config() 捕获未知段、非法区间、非法 guards 正则；
+3. 预算护栏契约：budget_guard.py 拦截 >25KB 原始事实源整读并放行按需包与切片读；
+4. 插件领域中性与防文档漂移：零特定小说硬编码泄露、零废弃 UI 描述、无死链、无外部 CDN；
+5. 全引擎/工作流 Python 语法编译通过。
+"""
+import ast
+import json
+import os
+import py_compile
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+ENGINE_DIR = PLUGIN_ROOT / "engine"
+WORKFLOWS_DIR = PLUGIN_ROOT / "workflows"
+HOOKS_DIR = PLUGIN_ROOT / "hooks"
+SKILLS_DIR = PLUGIN_ROOT / "skills"
+
+sys.path.insert(0, str(ENGINE_DIR))
+import config_loader  # noqa: E402
+import init_project  # noqa: E402
+
+
+def test_python_compile():
+    py_files = list(ENGINE_DIR.glob("*.py")) + list(HOOKS_DIR.glob("*.py")) + list((PLUGIN_ROOT / "mcp").glob("*.py"))
+    assert len(py_files) >= 30, f"预期 >=30 个 Python 模块，实得 {len(py_files)}"
+    for p in py_files:
+        py_compile.compile(str(p), doraise=True)
+    for wf in WORKFLOWS_DIR.glob("*.py"):
+        # workflows use top-level await; validate syntax via wrapped async function
+        src = wf.read_text(encoding="utf-8")
+        indented = "\n".join("    " + ln for ln in src.splitlines())
+        ast.parse("async def _wf():\n" + indented, filename=str(wf))
+
+
+def test_validate_config_schema():
+    assert config_loader.validate_config(config_loader.DEFAULT_CONFIG) == []
+    assert config_loader.DEFAULT_CONFIG["style"]["prose_chars_min"] == 2000
+    assert config_loader.DEFAULT_CONFIG["style"]["prose_chars_max"] == 8000
+    bad_top = config_loader.validate_config({"unknown_key": 123})
+    assert any("未知顶层配置段" in e for e in bad_top), bad_top
+    bad_vol = config_loader.validate_config({"book": {"volume_count": 0, "volume_act_ranges": {"1": [[10, 5]]}}})
+    assert len(bad_vol) >= 2, bad_vol
+    bad_guard = config_loader.validate_config({
+        "guards": {
+            "dead_guards": [{"name": "甲"}],
+            "custom_regex_guards": [{"id": "x", "pattern": "[unclosed"}],
+        }
+    })
+    assert len(bad_guard) == 2, bad_guard
+
+
+def test_readonly_authority_guard():
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="只读测试", protagonist="林舟", volumes=1, acts=1, chapters_per_act=3)
+        master = Path(root) / "docs" / "总纲.md"
+        orig = master.read_text(encoding="utf-8")
+        fix_file = Path(root) / "work" / "bad_fix.py"
+        fix_file.parent.mkdir(parents=True, exist_ok=True)
+        fix_file.write_text('GL = [("docs/总纲.md", "总纲", "篡改")]\n', encoding="utf-8")
+
+        r = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "apply_fixes.py"), str(fix_file), "--project", str(root), "--apply", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        assert r.returncode != 0, "apply_fixes.py 必须拦截对只读总纲的修改"
+        payload = json.loads(r.stdout.decode("utf-8"))
+        assert not payload["ok"] and not payload["applied"]
+        assert any("权威只读红线拦截" in f["reason"] for f in payload["failures"])
+        assert master.read_text(encoding="utf-8") == orig, "只读文件不得被改动"
+
+
+def test_budget_guard_enforcement():
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="护栏测试", protagonist="林舟", volumes=1, acts=1, chapters_per_act=3)
+        big_master = Path(root) / "docs" / "总纲.md"
+        big_master.write_text("# 总纲\n" + ("测试正文内容" * 5000), encoding="utf-8")
+        ctx_pack = Path(root) / "work" / "vol1" / "ctx" / "ch001.md"
+        ctx_pack.parent.mkdir(parents=True, exist_ok=True)
+        ctx_pack.write_text("# ch001\n" + ("按需包" * 5000), encoding="utf-8")
+
+        def run_hook(payload):
+            r = subprocess.run(
+                [sys.executable, "-S", str(HOOKS_DIR / "budget_guard.py")],
+                input=json.dumps(payload).encode("utf-8"),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            assert r.returncode == 0, r.stdout.decode("utf-8", "replace")
+            return json.loads(r.stdout.decode("utf-8"))
+
+        # 1. Whole read of >25KB authority file -> deny
+        d1 = run_hook({"hookEventName": "PreToolUse", "cwd": str(root), "toolCall": {"name": "read_file", "args": {"Path": str(big_master)}}})
+        assert d1["decision"] == "deny", d1
+        # 2. Sliced read <=250 lines -> allow
+        d2 = run_hook({"hookEventName": "PreToolUse", "cwd": str(root), "toolCall": {"name": "read_file", "args": {"Path": str(big_master), "StartLine": 1, "EndLine": 50}}})
+        assert d2["decision"] == "allow", d2
+        # 3. On-demand ctx pack -> allow
+        d3 = run_hook({"hookEventName": "PreToolUse", "cwd": str(root), "toolCall": {"name": "read_file", "args": {"Path": str(ctx_pack)}}})
+        assert d3["decision"] == "allow", d3
+
+
+def test_plugin_neutrality_and_doc_links():
+    forbidden_domain_terms = ["余烬王座", "伊恩", "克莱恩", "贝克兰德", "仙门掌教", "断梁峰"]
+    stale_doc_terms = ["墨金星仪", "每 1.8 秒", "28 个纯 Python"]
+    for p in list(PLUGIN_ROOT.rglob("*.py")) + list(PLUGIN_ROOT.rglob("*.md")):
+        if p.name == "test_invariants.py":
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        for term in forbidden_domain_terms:
+            assert term not in txt, f"{p.relative_to(PLUGIN_ROOT)} 泄露领域专名：{term}"
+        if p.suffix == ".md":
+            for stale in stale_doc_terms:
+                assert stale not in txt, f"{p.relative_to(PLUGIN_ROOT)} 含已过期描述：{stale}"
+    # Enforce agent-facing skill doc bloat ceiling (prevent unstructured text creep)
+    skill_mds = list(SKILLS_DIR.rglob("*.md"))
+    total_skill_bytes = sum(p.stat().st_size for p in skill_mds)
+    assert total_skill_bytes <= 4096, f"skills/*.md 总字节 {total_skill_bytes} 超过 4KB 上限，请将规则转为代码/测试"
+    # Check relative markdown links in skills
+    for md in skill_mds:
+        txt = md.read_text(encoding="utf-8")
+        for m in re.finditer(r"\[[^\]]+\]\((\./[^)#]+)\)", txt):
+            target = (md.parent / m.group(1)).resolve()
+            assert target.exists(), f"{md.relative_to(PLUGIN_ROOT)} 存在死链：{m.group(1)}"
+    # Check offline HTML has no external CDN
+    html_p = PLUGIN_ROOT / "assets" / "workshop-dashboard.html"
+    if html_p.exists():
+        html = html_p.read_text(encoding="utf-8", errors="replace")
+        assert "unpkg.com" not in html and "jsdelivr.net" not in html and "cdnjs.cloudflare.com" not in html
+
+
+def main():
+    tests = [
+        test_python_compile,
+        test_validate_config_schema,
+        test_readonly_authority_guard,
+        test_budget_guard_enforcement,
+        test_plugin_neutrality_and_doc_links,
+    ]
+    for fn in tests:
+        fn()
+        print(f"PASS {fn.__name__}")
+    print(f"ALL {len(tests)} INVARIANT TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()

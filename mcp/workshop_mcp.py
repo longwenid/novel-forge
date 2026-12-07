@@ -1,0 +1,281 @@
+# -*- coding: utf-8 -*-
+"""Novel Forge Antigravity 原生 MCP App 服务器（零第三方依赖，纯 Python stdlib stdio JSON-RPC 2.0）。
+
+特性与极低 Token 设计：
+1. 对模型仅暴露 1 个极简工具 `open_workshop_dashboard`（支持 aux_pane 侧栏 + global 左侧栏入口，启动工作流后调用即可在 Antigravity 内直接弹出 Three.js 3D 工坊看板）；
+2. 看板内部通过 `visibility: ["app"]` 隐藏工具 `get_workshop_state` 每 1.5s 实时拉取 `workshop-state.json`（对模型完全不可见，0 Token 实时刷新！）；
+3. UI 资源 `ui://novel-forge/workshop.html`（MIME: `text/html;profile=mcp-app`）为单文件离线自包含 Three.js + `@modelcontextprotocol/ext-apps` 产物，无外网 CDN 依赖，不进入对话轨迹（0 Token）。
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+MCP_DIR = Path(__file__).resolve().parent
+PLUGIN_ROOT = MCP_DIR.parent
+ENGINE_DIR = PLUGIN_ROOT / "engine"
+HTML_PATH = PLUGIN_ROOT / "assets" / "workshop-dashboard.html"
+APP_URI = "ui://novel-forge/workshop.html"
+
+sys.path.insert(0, str(ENGINE_DIR))
+import workshop_dashboard as wd  # noqa: E402
+import workshop_telemetry as wt  # noqa: E402
+
+_LAST_PROJECT = None
+
+
+def _detect_project(explicit=None):
+    global _LAST_PROJECT
+    if explicit:
+        p = Path(explicit)
+        if p.exists():
+            _LAST_PROJECT = str(p.resolve())
+            return _LAST_PROJECT
+    for env_k in ("NOVEL_FORGE_PROJECT", "WORKSPACE_ROOT", "AGY_WORKSPACE"):
+        v = os.environ.get(env_k)
+        if v and (Path(v) / "novel.config.json").exists():
+            _LAST_PROJECT = str(Path(v).resolve())
+            return _LAST_PROJECT
+    if _LAST_PROJECT and (Path(_LAST_PROJECT) / "novel.config.json").exists():
+        return _LAST_PROJECT
+    # 尝试当前工作目录向上查找
+    try:
+        cwd = Path.cwd()
+        for d in [cwd] + list(cwd.parents)[:4]:
+            if (d / "novel.config.json").exists():
+                _LAST_PROJECT = str(d.resolve())
+                return _LAST_PROJECT
+    except Exception:
+        pass
+    return explicit
+
+
+def _load_state(project=None, serve=False, read_only=False):
+    proj = _detect_project(project)
+    if read_only:
+        # 轮询快路径：纯只读，不写盘、不重写 1.3MB HTML、零竞态
+        cfg, st = wt.read_live_state(proj)
+        return cfg, st, ""
+    cfg, st = wt.read_live_state(proj)
+    html_file = ""
+    if cfg is not None:
+        if serve:
+            info = wd.start_background_server(cfg)
+            st["server_url"] = info.get("url", "")
+            # 仅在非运行态时写回 server_url，避免与活跃工作流竞态
+            if (st.get("active_run") or {}).get("status") != "running":
+                wt._atomic_write_json(wt.state_path_for(cfg), st)
+        try:
+            html_file = wd.render_dashboard_html(cfg, st).as_posix()
+        except Exception:
+            pass
+    return cfg, st, html_file
+
+
+def _summary_text(st, html_file=""):
+    b = st["book"]
+    r = st["active_run"]
+    t = st["tokens"]
+    mode_tag = " [示例预览]" if st.get("demo_mode") else ""
+    lines = [
+        f"Novel Forge 工坊看板已就绪{mode_tag}：《{b['title']}》",
+        f"- 当前进度：{r['workflow_label']}（{r['status']}）｜卷{r['volume']} 第{r['chapter']}章｜阶段：{r['current_phase']}（{r['run_completed']}/{r['run_total']}，{r['run_progress_pct']}%）",
+        f"- 整体进度：{b['completed_chapters']}/{b['planned_chapters']} 章（{b['overall_progress_pct']}%）｜累计 {b['total_chars']:,} 字",
+        f"- Token 消耗：本次 {t['run_total']:,}｜全书累计 {t['cumulative_total']:,}｜较传统省耗 {t['savings_pct']}%｜0-Token 操作 {t['zero_token_ops']} 次",
+    ]
+    if st.get("server_url"):
+        lines.append(f"- 本地实时地址：{st['server_url']}")
+    if html_file:
+        lines.append(f"- 离线快照：{html_file}")
+    return "\n".join(lines)
+
+
+TOOLS = [
+    {
+        "name": "open_workshop_dashboard",
+        "title": "工坊看板",
+        "description": (
+            "打开并刷新 Novel Forge Three.js 3D 交互式工坊看板（显示当前工作流进度、全书卷章整体进度与分层 Token 消耗/省耗）。"
+            "启动 write_chapter / write_volume / volume_outline_check / consistency_audit / book_pipeline 后立即调用本工具向用户展示实时看板。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {
+                    "type": "string",
+                    "description": "小说项目根目录绝对路径（含 novel.config.json）；可省略自动探测。",
+                },
+                "serve": {
+                    "type": "boolean",
+                    "description": "是否同时在后台启动本地实时 HTTP 服务（默认 false，Antigravity 面板已内置零 Token MCP 实时轮询）。",
+                },
+            },
+        },
+        "_meta": {
+            "ui": {"resourceUri": APP_URI},
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {"type": "aux_pane", "title": "工坊看板"},
+                    {"type": "global", "title": "Novel Forge 工坊"},
+                ]
+            },
+        },
+    },
+    {
+        "name": "get_workshop_state",
+        "title": "拉取工坊实时遥测",
+        "description": "仅由工坊看板前端轮询调用，读取最新 workshop-state.json（不暴露给模型）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+            },
+        },
+        "_meta": {
+            "ui": {"visibility": ["app"]},
+        },
+    },
+]
+
+RESOURCES = [
+    {
+        "uri": APP_URI,
+        "name": "Novel Forge 工坊看板",
+        "description": "Three.js 3D 墨金星仪工坊进度与 Token 消耗实时看板",
+        "mimeType": "text/html;profile=mcp-app",
+        "_meta": {"ui": {"prefersBorder": False}},
+    }
+]
+
+
+def _handle_request(req: dict):
+    method = req.get("method", "")
+    rid = req.get("id")
+    params = req.get("params") or {}
+
+    if method == "initialize":
+        proto = params.get("protocolVersion") or "2024-11-05"
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": proto,
+                "capabilities": {"tools": {}, "resources": {}},
+                "serverInfo": {"name": "novel-forge-workshop", "version": "1.1.0"},
+            },
+        }
+    if method == "notifications/initialized" or method.startswith("notifications/"):
+        return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"resources": RESOURCES}}
+    if method == "resources/templates/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"resourceTemplates": []}}
+    if method == "resources/read":
+        uri = params.get("uri", "")
+        if uri != APP_URI:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"}}
+        html_env = os.environ.get("NOVEL_FORGE_DASHBOARD_HTML")
+        hp = Path(html_env) if html_env else HTML_PATH
+        if not hp.exists():
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": f"Dashboard HTML missing: {hp}"}}
+        text = hp.read_text(encoding="utf-8")
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "contents": [
+                    {
+                        "uri": APP_URI,
+                        "mimeType": "text/html;profile=mcp-app",
+                        "text": text,
+                        "_meta": {"ui": {"prefersBorder": False}},
+                    }
+                ]
+            },
+        }
+    if method == "tools/call":
+        name = params.get("name", "")
+        targs = params.get("arguments") or {}
+        if name == "open_workshop_dashboard":
+            _, st, html_file = _load_state(targs.get("project"), serve=bool(targs.get("serve", False)))
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "content": [{"type": "text", "text": _summary_text(st, html_file)}],
+                    "structuredContent": st,
+                },
+            }
+        if name == "get_workshop_state":
+            _, st, _ = _load_state(targs.get("project"), serve=False, read_only=True)
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "structuredContent": st,
+                },
+            }
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
+
+    if rid is None:
+        return None
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def _read_message(stream):
+    """兼容标准 MCP 换行 JSON 与 LSP Content-Length 两种帧格式。"""
+    while True:
+        line = stream.readline()
+        if not line:
+            return None, "ndjson"
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith(b"content-length:"):
+            length = int(stripped.split(b":", 1)[1].strip())
+            while True:
+                h = stream.readline()
+                if not h or h in (b"\r\n", b"\n"):
+                    break
+            body = stream.read(length)
+            return json.loads(body.decode("utf-8")), "lsp"
+        return json.loads(stripped.decode("utf-8")), "ndjson"
+
+
+def _write_message(stream, msg: dict, framing: str):
+    raw = json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if framing == "lsp":
+        header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+        stream.write(header + raw)
+    else:
+        stream.write(raw + b"\n")
+    stream.flush()
+
+
+def main():
+    stdin_buf = sys.stdin.buffer
+    stdout_buf = sys.stdout.buffer
+    while True:
+        try:
+            req, framing = _read_message(stdin_buf)
+        except Exception as e:
+            _write_message(stdout_buf, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}, "ndjson")
+            continue
+        if req is None:
+            break
+        try:
+            resp = _handle_request(req)
+        except Exception as e:
+            rid = req.get("id") if isinstance(req, dict) else None
+            resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(e)}} if rid is not None else None
+        if resp is not None:
+            _write_message(stdout_buf, resp, framing)
+
+
+if __name__ == "__main__":
+    main()

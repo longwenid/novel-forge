@@ -1,0 +1,144 @@
+# -*- coding: utf-8 -*-
+"""Novel Forge 正文多章连续性与声纹/数字抽验（零模型额度，补齐原版缺口）。
+
+每批 5—10 章自动扫描：
+1. 数字一致性抽对：细纲里带币制/人数/日期的数字是否在对应正文出现，缺项标出；
+2. 跨章复读疲劳（8 字级）与开头句式同型；
+3. 对白句长趋势与对白占比波动（定位声纹趋同/注水风险）；
+4. 角色称谓与别名漂移初筛（同一角色是否在同批正文中被混写）；
+5. 批量文风量化基线漂移追踪（均句长、对白占比、「的/了」与标点节奏 vs 校准基线）。
+"""
+import argparse
+import json
+import re
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from config_loader import load_config, num_to_cn  # noqa: E402
+from ctx_lib import Outline, read_text  # noqa: E402
+import check_prose_ext  # noqa: E402
+import ctx_prose_review  # noqa: E402
+
+DIALOG_RE = re.compile(r"“([^“”]{1,300})”")
+
+
+def extract_numbers(text, currency_units):
+    cu = "|".join(re.escape(u) for u in (currency_units or ["元", "两"]))
+    pat = re.compile(r"(\d[\d,，]*(?:\.\d+)?)\s*(%s|人|名|日|天|夜|小时|分钟|里|米|步|件|份|把|艘|辆)" % cu)
+    return {"%s%s" % (m.group(1).replace(",", "").replace("，", ""), m.group(2)) for m in pat.finditer(text or "")}
+
+
+def run_check(cfg, volume, lo, hi):
+    o = Outline(volume, cfg)
+    currencies = cfg.style.get("currency_units") or ["元"]
+    files, missing_ch = [], []
+    num_mismatches = []
+    dialog_stats = []
+    alias_hits = defaultdict(lambda: defaultdict(int))
+    aliases = cfg.names.get("aliases") or {}
+
+    for ch in range(lo, hi + 1):
+        pf = ctx_prose_review.find_prose_file(cfg, volume, ch)
+        if not pf or not pf.exists():
+            missing_ch.append(ch)
+            continue
+        files.append(str(pf))
+        body = "\n".join(check_prose_ext.body_lines(read_text(pf)))
+
+        # 1. 数字抽对（细纲 vs 正文）
+        if o.ok and ch in o.chapters:
+            oc = o.chapters[ch]["f"]
+            outline_nums = extract_numbers(oc.get("剧情", "") + " " + oc.get("人物状态", ""), currencies)
+            prose_nums = extract_numbers(body, currencies)
+            missing_nums = sorted(outline_nums - prose_nums)
+            if missing_nums:
+                num_mismatches.append(dict(chapter=ch, missing_in_prose=missing_nums[:8]))
+
+        # 2. 对白句长统计
+        dlgs = [m.group(1) for m in DIALOG_RE.finditer(body)]
+        avg_dlg = round(sum(len(x) for x in dlgs) / len(dlgs), 1) if dlgs else 0.0
+        dialog_stats.append(dict(chapter=ch, file=pf.name, dialog_lines=len(dlgs), avg_dialog_len=avg_dlg))
+
+        # 3. 别名与全名同现统计
+        for al, full in aliases.items():
+            c1, c2 = body.count(al), body.count(full)
+            if c1:
+                alias_hits[full][al] += c1
+            if c2:
+                alias_hits[full][full] += c2
+
+    ext = check_prose_ext.analyze(files, cfg) if files else dict(ok=True, blocking=[], style_drift=[], warnings=[], openers=[], repeats=[], per_file=[])
+    dlg_lens = [d["avg_dialog_len"] for d in dialog_stats if d["dialog_lines"] >= 5]
+    dlg_drift = round(max(dlg_lens) - min(dlg_lens), 1) if len(dlg_lens) >= 2 else 0.0
+    sent_avgs = [pf["avg_sent"] for pf in ext.get("per_file", []) if pf.get("chars", 0) > 0]
+    sent_drift = round(max(sent_avgs) - min(sent_avgs), 1) if len(sent_avgs) >= 2 else 0.0
+
+    return dict(
+        volume=volume,
+        range=[lo, hi],
+        checked_chapters=len(files),
+        missing_chapters=missing_ch,
+        numeric_mismatches=num_mismatches,
+        dialog_stats=dialog_stats,
+        dialog_avg_len_span=dlg_drift,
+        sent_avg_len_span=sent_drift,
+        alias_usage={k: dict(v) for k, v in alias_hits.items()},
+        ext_blocking=ext["blocking"],
+        style_drift=ext.get("style_drift", []),
+        ext_repeats=ext["repeats"][:12],
+        ext_openers=ext["openers"],
+    )
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    ap = argparse.ArgumentParser(description="Novel Forge 正文多章连续性与声纹/数字抽验")
+    ap.add_argument("--project", default=None)
+    ap.add_argument("--volume", type=int, required=True)
+    ap.add_argument("--from", dest="from_ch", type=int, required=True)
+    ap.add_argument("--to", dest="to_ch", type=int, required=True)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+
+    cfg = load_config(a.project)
+    res = run_check(cfg, a.volume, a.from_ch, a.to_ch)
+    if a.json:
+        print(json.dumps(res, ensure_ascii=False, indent=1))
+        return
+
+    print("======== 卷%s ch%d—%d 正文批量连续性体检（实测 %d 章）========" % (
+        num_to_cn(a.volume), a.from_ch, a.to_ch, res["checked_chapters"]))
+    if res["missing_chapters"]:
+        print("缺正文成品章：%s" % res["missing_chapters"])
+    print("① 细纲↔正文数字抽对（未在正文原样出现的细纲数字，供核对是否换写法或漏写）：")
+    if res["numeric_mismatches"]:
+        for item in res["numeric_mismatches"]:
+            print("  · ch%d：%s" % (item["chapter"], "、".join(item["missing_in_prose"])))
+    else:
+        print("  无明显缺项")
+    print("② 对白平均句长跨度：%.1f 字（各章：%s）" % (
+        res["dialog_avg_len_span"],
+        "｜".join("ch%d:%d句/%.0f字" % (d["chapter"], d["dialog_lines"], d["avg_dialog_len"]) for d in res["dialog_stats"]),
+    ))
+    if res["alias_usage"]:
+        print("③ 角色称谓/别名频次（检查称谓漂移）：")
+        for full, cnts in res["alias_usage"].items():
+            print("  · %s：%s" % (full, "、".join("%s×%d" % kv for kv in cnts.items())))
+    print("④ 格式阻塞项（标点/半角/开场日期）：%d 条" % len(res["ext_blocking"]))
+    for x in res["ext_blocking"][:20]:
+        print("  ✗ " + x)
+    print("⑤ 文风量化漂移（章间均句长跨度 %.1f 字｜基线偏离 %d 条）：" % (res["sent_avg_len_span"], len(res["style_drift"])))
+    for x in res["style_drift"][:20]:
+        print("  ~ " + x)
+    if res["ext_repeats"]:
+        print("⑥ 跨章 8 字级复读（前 10）：")
+        for r in res["ext_repeats"][:10]:
+            print("  ×%d「%s」（%s）" % (r["count"], r["phrase"], "、".join(r["files"])))
+    if res["ext_openers"]:
+        print("⑦ 开头同型：%s" % "；".join("「%s…」×%d" % (k, n) for k, n in res["ext_openers"]))
+
+
+if __name__ == "__main__":
+    main()

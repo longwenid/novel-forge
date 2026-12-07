@@ -1,0 +1,499 @@
+# -*- coding: utf-8 -*-
+"""Novel Forge 共用解析库（零模型额度，100% 配置驱动，无特定小说耦合）。
+
+原则：单一事实源只读不改；一切按需上下文由脚本机械摘出，不另存副本。
+支持任意卷数、任意幕数/章数，缺失可选文档时优雅降级不崩溃。
+"""
+import io
+import re
+from pathlib import Path
+
+from config_loader import BookConfig, cn_to_num, load_config, num_to_cn
+
+HEAD = re.compile(r"^(#+)\s*(.*?)\s*$")
+CHAPTER = re.compile(r"^###\s*第\s*(\d+)\s*章\s*《([^》]+)》\s*(（[^）]*）)?")
+ACT = re.compile(r"^##\s*第\s*([〇零一二三四五六七八九十百\d]+)\s*幕[「『\"“]([^」』\"”]+)[」』\"”][（(]\s*第?\s*(\d+)\s*[—\-–～至]+\s*(\d+)\s*章?[）)]")
+DATE = re.compile(r"(?:(\d{4})-)?(\d{1,2})-(\d{1,2})")
+SEP = re.compile(r"^:?-{2,}:?$")
+OPEN, CLOSE = "（(〔[「『", "）)〕]」』"
+
+
+def read_text(p):
+    with io.open(p, encoding="utf-8") as f:
+        return f.read().replace("\r\n", "\n")
+
+
+def read_lines(p):
+    return read_text(p).split("\n")
+
+
+def norm(s):
+    """标题归一：去空白；阿拉伯编号去掉点（3.1→31）；中文编号后的标点去掉。"""
+    s = re.sub(r"[\s　]+", "", str(s))
+    m = re.match(r"^\d+(?:\.\d+)*", s)
+    if m:
+        s = m.group(0).replace(".", "") + s[m.end():]
+    return re.sub(r"^[〇一二三四五六七八九十百]+[、.．:：]", lambda mm: mm.group(0)[:-1], s)
+
+
+def make_code_regexes(prefixes="SCRU"):
+    px = re.escape(prefixes or "SCRU")
+    code_re = re.compile(r"([%s])(\d+)(?!\d)" % px)
+    range_re = re.compile(r"([%s])(\d+)\s*[—\-–～]\s*(?:([%s]))?(\d+)" % (px, px))
+    return code_re, range_re
+
+
+def codes(text, prefixes="SCRU"):
+    """文本里出现的线索编号集合（区间展开）。"""
+    code_re, range_re = make_code_regexes(prefixes)
+    out = set()
+
+    def rep(m):
+        p, q = int(m.group(2)), int(m.group(4))
+        if q >= p and q - p < 200:
+            out.update("%s%d" % (m.group(1), k) for k in range(p, q + 1))
+        return " "
+
+    range_re.sub(rep, str(text or ""))
+    out.update(m.group(1) + m.group(2) for m in code_re.finditer(str(text or "")))
+    return out
+
+
+class Doc:
+    """Markdown 文档按标题精确取节。"""
+
+    def __init__(self, path):
+        self.path = Path(path) if path else Path("__missing__")
+        self.exists = self.path.exists() and self.path.is_file()
+        self.lines = read_lines(self.path) if self.exists else []
+        self.heads = [
+            (i, len(m.group(1)), m.group(2))
+            for i, l in enumerate(self.lines)
+            for m in [HEAD.match(l)]
+            if m
+        ]
+
+    def find(self, level, *keys, lo=0, hi=None):
+        ks = [norm(k) for k in keys]
+        hi = len(self.lines) if hi is None else hi
+        return [
+            h for h in self.heads
+            if h[1] == level and lo <= h[0] < hi and all(k in norm(h[2]) for k in ks)
+        ]
+
+    def span(self, level, *keys, lo=0, hi=None):
+        hits = self.find(level, *keys, lo=lo, hi=hi)
+        if len(hits) != 1:
+            cand = [
+                "L%d %s" % (h[0] + 1, h[2][:30])
+                for h in self.heads
+                if h[1] == level and lo <= h[0] < (hi or len(self.lines))
+            ][:14]
+            raise KeyError(
+                "%s：第 %d 级标题按 %s 命中 %d 处（应恰 1 处）；候选：%s"
+                % (self.path.name, level, "/".join(keys), len(hits), "；".join(cand))
+            )
+        i = hits[0][0]
+        j = next((h[0] for h in self.heads if h[0] > i and h[1] <= level), len(self.lines))
+        return i, j
+
+    def section(self, level, *keys, lo=0, hi=None):
+        if not self.exists:
+            return ""
+        i, j = self.span(level, *keys, lo=lo, hi=hi)
+        return "\n".join(self.lines[i:j]).strip("\n")
+
+    def section_optional(self, level, *keys, lo=0, hi=None):
+        try:
+            return self.section(level, *keys, lo=lo, hi=hi)
+        except KeyError:
+            return ""
+
+    def subsections(self, level, *parent_keys):
+        if not self.exists:
+            return []
+        try:
+            a, b = self.span(level - 1, *parent_keys)
+        except KeyError:
+            return []
+        out = []
+        for h in (x for x in self.heads if a < x[0] < b and x[1] == level):
+            e = next((x[0] for x in self.heads if x[0] > h[0] and x[1] <= level), b)
+            out.append((h[2], "\n".join(self.lines[h[0]:e]).strip("\n")))
+        return out
+
+
+def table_rows(lines):
+    """Markdown 表格行 → [[格, …], …]（去分隔行）。"""
+    rows = []
+    for l in lines:
+        s = l.strip()
+        if s.startswith("|") and s.endswith("|") and len(s) > 1:
+            c = [x.strip() for x in s[1:-1].split("|")]
+            if c and all(SEP.match(x) for x in c if x):
+                continue
+            rows.append(c)
+    return rows
+
+
+def _split_top(cell, seps):
+    out, buf, depth = [], "", 0
+    for ch in cell:
+        if ch in OPEN:
+            depth += 1
+        elif ch in CLOSE:
+            depth = max(0, depth - 1)
+        if depth == 0 and ch in seps:
+            out.append(buf)
+            buf = ""
+        else:
+            buf += ch
+    out.append(buf)
+    return out
+
+
+def split_names(cell):
+    """在场人物栏 → 人名片段：括注内不拆；按标点及连词拆开。"""
+    cell = re.sub(r"\s", "", cell or "")
+    out = []
+    for t in _split_top(cell, "、，,；;／/"):
+        out.extend(_split_top(t, "与和及等"))
+    return [t.strip("。．.；;，,、") for t in out if t.strip("。．.；;，,、")]
+
+
+def name_keys(cell, ignore=None):
+    """姓名／角色栏 → 匹配键（全名、姓、名、带引号别名）。"""
+    ign = set(ignore or ("等", "众人", "若干", "—", "–", "·"))
+    keys = []
+    main, _, rest = str(cell).partition("（")
+    for part in re.split(r"[／/、]", main):
+        part = re.split(r"[「『\[〔]", part)[0].strip(" *「」")
+        if not part or part in ign:
+            continue
+        keys.append(part)
+        if "·" in part:
+            keys.extend(p for p in part.split("·") if p)
+    full = main + "（" + rest if rest else main
+    for q in re.findall(r"[「“『]([^」”』]{2,12})[」”』]", full):
+        keys.append(q)
+        keys.extend(p for p in q.split("·") if p)
+    return list(dict.fromkeys(keys))
+
+
+def _whole(k, t):
+    if k == t:
+        return True
+    if "·" in t:
+        return k in t.split("·")
+    return t.endswith(k) and len(t) <= len(k) + 2
+
+
+def match_key(token, keys, aliases=None):
+    """片段是否指向 keys 所指人物；返回命中的最长键或 None。"""
+    al = aliases or {}
+    t = re.sub(r"[（(〔\[「『].*$", "", str(token)).strip()
+    t = al.get(t, t)
+    if "／" in t or "/" in t:
+        return next((m for m in (match_key(p, keys, al) for p in re.split(r"[／/]", t) if p.strip()) if m), None)
+    fulls = [k for k in keys if "·" in k]
+    best = None
+    for k in keys:
+        if len(k) >= 2 and (_whole(k, t) or (len(t) >= 2 and _whole(t, k))):
+            tp = t.split("·")
+            if (
+                len(tp) > 1
+                and "·" not in k
+                and any(x.split("·")[-1] == tp[-1] for x in fulls)
+                and not any(x.split("·")[0] == tp[0] for x in fulls)
+            ):
+                continue
+            if best is None or len(k) > len(best):
+                best = k
+        elif len(k) == 1 and best is None and (
+            t == k
+            or ("·" not in t and len(t) == 2 and t.endswith(k))
+            or ("·" in t and t.split("·")[-1] == k)
+        ):
+            best = k
+    return best
+
+
+def display_name(token):
+    return re.sub(r"[（(〔\[「『].*$", "", str(token)).strip() or str(token)
+
+
+def upto_k(text, k):
+    """轨迹「截至第 k 章」机械截取：含晚于 k 的章号分句去掉。"""
+    out = []
+    for seg in re.split(r"[；;。]", str(text)):
+        seg = seg.strip()
+        if not seg:
+            continue
+        refs = [int(x) for x in re.findall(r"ch\s*(\d+)", seg)]
+        if refs and max(refs) > k:
+            pieces = [p.strip() for p in re.split(r"[、，,]", seg) if p.strip()]
+            if len(pieces) > 1 and any(re.search(r"ch\s*\d+", p) for p in pieces):
+                keep = [
+                    p for p in pieces
+                    if re.search(r"ch\s*\d+", p)
+                    and max(int(x) for x in re.findall(r"ch\s*(\d+)", p)) <= k
+                ]
+                if keep:
+                    out.append("、".join(keep))
+            continue
+        out.append(seg)
+    return "；".join(out)
+
+
+def chapter_date(text):
+    m = DATE.search(text or "")
+    return "%s-%02d-%02d" % (m.group(1) or "····", int(m.group(2)), int(m.group(3))) if m else "—"
+
+
+def y_blocks(text):
+    """守则语域小节 → {Y1: 文本, …}。"""
+    blocks, cur = {}, None
+    for l in text.split("\n"):
+        m = re.match(r"^\*\*(Y\d+)", l)
+        if m:
+            cur = m.group(1)
+            blocks[cur] = [l]
+        elif cur:
+            blocks[cur].append(l)
+    return {k: "\n".join(v).strip("\n") for k, v in blocks.items()}
+
+
+def filter_bullets(text, wanted, intro=True):
+    """「- **键**：…」列表只留 wanted 前缀匹配项。"""
+    out = []
+    for l in text.split("\n"):
+        m = re.match(r"^- \*\*([^*]+)\*\*", l)
+        if m:
+            if any(m.group(1).startswith(w) for w in wanted):
+                out.append(l)
+        elif intro:
+            out.append(l)
+    return "\n".join(out).strip("\n")
+
+
+class Outline:
+    """某卷细纲：chapters[n]、acts[m]、people、clues、glossary、preamble。"""
+
+    def __init__(self, volume, cfg=None):
+        self.cfg = cfg or load_config()
+        self.volume = int(volume)
+        self.path = self.cfg.volume_outline_path(self.volume)
+        self.doc = Doc(self.path)
+        self.ok = self.doc.exists
+        self.chapters, self.acts, self.appendix, self.people, self.clues = {}, {}, {}, [], {}
+        self.glossary = ""
+        self.preamble = ""
+        if not self.ok:
+            return
+        fields = self.cfg.style["outline_fields"]
+        field_re = re.compile(r"^- \*\*(%s)\*\*：(.*)$" % "|".join(re.escape(f) for f in fields))
+        inline_ch_re = re.compile(
+            r"^-\s+\*\*第\s*(\d+)\s*章\s*《(.+?)》\*\*\s*(?:〔([^〕]+)〕)?\s*[：:]\s*(.+)$"
+        )
+        prefixes = self.cfg.style.get("clue_prefixes", "SCRU")
+        L = self.doc.lines
+        act, cur = 0, None
+        seen_act_heading = False
+        for i, l in enumerate(L):
+            m = ACT.match(l)
+            if m:
+                act_num = cn_to_num(m.group(1)) or (len(self.acts) + 1)
+                act = act_num
+                seen_act_heading = True
+                self.acts[act] = dict(title=l.strip()[3:], lo=int(m.group(3)), hi=int(m.group(4)), line=i)
+                cur = None
+                continue
+            if l.startswith("## "):
+                act, cur = 0, None
+                continue
+            m = CHAPTER.match(l)
+            if m and (act or not seen_act_heading):
+                chn = int(m.group(1))
+                eff_act = act or self.cfg.act_of_chapter(self.volume, chn)
+                cur = dict(n=chn, name=m.group(2), suffix=(m.group(3) or "").strip("（）"), act=eff_act, line=i, f={})
+                self.chapters[chn] = cur
+                continue
+            # 兼容单行紧凑细纲：- **第891章《标题》**〔时间〕：剧情；**钩子**：...；**台账**：...
+            mi = inline_ch_re.match(l.strip())
+            if mi:
+                chn = int(mi.group(1))
+                eff_act = act or self.cfg.act_of_chapter(self.volume, chn)
+                body_str = mi.group(4).strip()
+                time_loc = (mi.group(3) or "").strip()
+                hook_txt, ledger_txt, plot_txt = "", "", body_str
+                hm = re.search(r"[；;！!。]?\s*\*\*(?:章末)?钩子\*\*\s*[：:]\s*(.+)", body_str)
+                if hm:
+                    plot_txt = body_str[:hm.start()].strip("；;。 ")
+                    rest = hm.group(1).strip()
+                    lm = re.search(r"[；;！!。]?\s*\*\*(?:台账|人物状态)\*\*\s*[：:]\s*(.+)", rest)
+                    if lm:
+                        hook_txt = rest[:lm.start()].strip("；;。 ")
+                        ledger_txt = lm.group(1).strip("。 ")
+                    else:
+                        hook_txt = rest.strip("。 ")
+                else:
+                    lm = re.search(r"[；;！!。]?\s*\*\*(?:台账|人物状态)\*\*\s*[：:]\s*(.+)", body_str)
+                    if lm:
+                        plot_txt = body_str[:lm.start()].strip("；;。 ")
+                        ledger_txt = lm.group(1).strip("。 ")
+                cur = dict(
+                    n=chn, name=mi.group(2).strip(), suffix="", act=eff_act, line=i, inline=True,
+                    f={
+                        "时间地点": time_loc,
+                        "在场人物": self.cfg.book.get("protagonist", ""),
+                        "剧情": plot_txt,
+                        "线索": "",
+                        "人物状态": ledger_txt,
+                        "章末钩子": hook_txt,
+                    },
+                )
+                self.chapters[chn] = cur
+                continue
+            m = field_re.match(l)
+            if m and cur is not None:
+                cur["f"][m.group(1)] = m.group(2).strip()
+        for n, ch in self.chapters.items():
+            if ch.get("inline"):
+                ch["raw"] = L[ch["line"]].strip()
+            else:
+                end = next((h[0] for h in self.doc.heads if h[0] > ch["line"]), len(L))
+                while end > ch["line"] + 1 and not L[end - 1].strip():
+                    end -= 1
+                ch["raw"] = "\n".join(L[ch["line"]:end]).strip("\n")
+            ch["codes"] = codes(ch["f"].get("线索", ""), prefixes)
+            ch["names"] = split_names(ch["f"].get("在场人物", ""))
+        for h in self.doc.heads:
+            if h[1] == 2 and norm(h[2]).startswith("附录"):
+                m = re.match(r"附录\s*([A-Z])", h[2])
+                if m:
+                    j = next((x[0] for x in self.doc.heads if x[0] > h[0] and x[1] <= 2), len(L))
+                    self.appendix[m.group(1)] = (h[0], j)
+        if "A" in self.appendix:
+            a, b = self.appendix["A"]
+            self.people = [(r + [""] * 6)[:6] for r in table_rows(L[a:b]) if len(r) >= 4 and r[0] != "姓名"]
+            for row in self.people:
+                row[5] = "附录 A"
+        extra = self.cfg.volume_work_dir(self.volume) / "ctx_cards_extra.md"
+        if extra.exists():
+            added = [(r + [""] * 6)[:6] for r in table_rows(read_lines(extra)) if len(r) >= 4 and r[0] != "姓名"]
+            for row in added:
+                row[5] = "补充人物卡"
+            self.people += added
+        clue_row_re = re.compile(r"^\|\s*([%s])\s*(\d+)\s*\|" % re.escape(prefixes))
+        clue_bul_re = re.compile(r"^- ([%s]\d+)" % re.escape(prefixes))
+        for letter in ("B", "D"):
+            if letter in self.appendix:
+                a, b = self.appendix[letter]
+                for i in range(a, b):
+                    m = clue_row_re.match(L[i])
+                    if m and m.group(1) + m.group(2) not in self.clues:
+                        self.clues[m.group(1) + m.group(2)] = L[i].strip()
+                    m = clue_bul_re.match(L[i].strip())
+                    if m and m.group(1) not in self.clues:
+                        self.clues[m.group(1)] = L[i].strip()
+        usage = self.doc.section_optional(2, "使用说明")
+        for it in re.split(r"\n(?=\d+\. )", usage):
+            if it.strip() and "术语" in it.split("\n")[0]:
+                self.glossary = it.strip()
+        self.preamble = self.doc.section_optional(2, "卷首")
+
+    def label(self, n):
+        ch = self.chapters[n]
+        return "卷%s ch%d《%s》" % (num_to_cn(self.volume), n, ch["name"])
+
+
+class Arch:
+    """某卷架构：〇 口径、一 幕表、二 章位表、三 人物表、四 线索账本、五 接口卡、六 待作者定项。"""
+
+    KEYS = {"〇": "使用口径", "一": "幕表", "二": "章位表", "三": "人物表", "四": "线索账本", "五": "接口卡", "六": "待作者定项"}
+
+    def __init__(self, volume, cfg=None):
+        self.cfg = cfg or load_config()
+        self.volume = int(volume)
+        self.path = self.cfg.volume_arch_path(self.volume)
+        self.doc = Doc(self.path)
+        self.ok = self.doc.exists
+        self.rows, self.parts, self.sec, self.phases, self.act_ranges = {}, {}, {}, [], []
+        if not self.ok:
+            return
+        self.sec = {k: self.doc.section_optional(2, v) for k, v in self.KEYS.items()}
+        for r in table_rows(self.sec.get("二", "").split("\n")):
+            if len(r) >= 9 and r[0].isdigit():
+                self.rows[int(r[0])] = r
+        for para in re.split(r"\n\s*\n", self.sec.get("〇", "")):
+            m = re.match(r"^\*\*(.+?)\*\*", para.strip())
+            if m:
+                self.parts[m.group(1)] = para.strip()
+        body = self.parts.get("能力边界与消耗", "") or self.parts.get("能力边界", "")
+        for m in re.finditer(r"^- ([^：\n]+)（[^）]*?ch\s*(\d+)[^）]*）：", body, re.M):
+            b = body.find("\n- ", m.start() + 1)
+            self.phases.append([m.group(1).strip(), int(m.group(2)), 99999, body[m.start():(b if b > 0 else len(body))].strip()])
+        for i in range(len(self.phases) - 1):
+            self.phases[i][2] = self.phases[i + 1][1] - 1
+        # 动态读取幕表起止章（不再写死 5 幕 × 18 章）
+        for r in table_rows(self.sec.get("一", "").split("\n")):
+            if len(r) >= 4:
+                m_idx = cn_to_num(r[0])
+                nums_ = re.findall(r"\d+", r[2].split("（")[0].split("(")[0])
+                if m_idx is not None and len(nums_) >= 2:
+                    self.act_ranges.append((m_idx, int(nums_[0]), int(nums_[-1])))
+
+    def acts(self):
+        return self.act_ranges if self.act_ranges else self.cfg.volume_acts(self.volume)
+
+    def phase_text(self, k):
+        idx = next((i for i, p in enumerate(self.phases) if p[1] <= k <= p[2]), None)
+        return "\n".join(p[3] for p in self.phases[max(0, (idx or 0) - 1):(idx or 0) + 1]) if idx is not None else ""
+
+    def is_other_pov(self, k):
+        marker = self.cfg.features.get("other_pov_marker", "他人视角")
+        r = self.rows.get(k)
+        return bool(r and marker in (r[1] + r[8]))
+
+
+class Manual:
+    """声纹对表手册（可选；不存在时安全降级）。"""
+
+    def __init__(self, cfg=None):
+        self.cfg = cfg or load_config()
+        self.doc = Doc(self.cfg.path("voice_manual"))
+        self.ok = self.doc.exists
+        self.intro, self.address, self.protagonist_rows, self.others = [], {}, [], []
+        self.periods = self.cfg.style.get("protagonist_periods") or []
+        self.pairs, self.cross, self.build_fmt, self.mask_test = [], [], "", ""
+        if not self.ok:
+            return
+        protag = self.cfg.book.get("protagonist", "主角")
+        s2 = self.doc.section_optional(2, "表二")
+        self.intro = [l for l in s2.split("\n") if l.strip() and not l.strip().startswith("|")]
+        addr_sec = self.doc.section_optional(3, "称谓总表") or self.doc.section_optional(2, "表一")
+        self.address = {r[0]: r for r in table_rows(addr_sec.split("\n")) if r and r[0] != "说话者"}
+        rows = [r + [""] * 6 for r in table_rows(s2.split("\n")) if r and r[0] != "角色"]
+        self.protagonist_rows = [r for r in rows if protag and r[0].startswith(protag)]
+        self.others = [r for r in rows if not (protag and r[0].startswith(protag))]
+        s5 = self.doc.section_optional(2, "区分表")
+        self.pairs = [r + [""] * 5 for r in table_rows(s5.split("\n")) if r and r[0] != "对" and "×" in r[0]]
+        self.cross = [l for l in s5.split("\n") if re.match(r"^- .+×.+", l)]
+        self.build_fmt = self.doc.section_optional(2, "建档格式")
+        self.mask_test = self.doc.section_optional(2, "遮名测试")
+
+    def protagonist_stage_rows(self, volume, k):
+        if not self.protagonist_rows:
+            return []
+        if not self.periods:
+            return self.protagonist_rows
+        matched = []
+        for item in self.periods:
+            name = item.get("name", "")
+            v_lo = int(item.get("vol_min", 1))
+            v_hi = int(item.get("vol_max", 999))
+            c_lo = int(item.get("ch_min", 1))
+            c_hi = int(item.get("ch_max", 99999))
+            if (v_lo, c_lo) <= (volume, k) <= (v_hi, c_hi):
+                matched.extend(r for r in self.protagonist_rows if name in r[0])
+        return matched or [self.protagonist_rows[-1]]

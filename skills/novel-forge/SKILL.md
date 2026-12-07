@@ -1,0 +1,15 @@
+---
+name: novel-forge
+description: >-
+  Ultra-low-token long-form novel production router for Antigravity: initialize a novel
+  project, build SHA-256 cached chapter packs, run deterministic prose gates, and orchestrate
+  drafting via run_workflow.
+---
+
+# Novel Forge
+
+- 入口：`engine/ctx.py --help`（配置真源：`engine/config_loader.py` + `ctx.py validate-config`）；原生工作流：`workflows/*.py`。Windows 统一用 `python -X utf8`。
+- 不可由代码替代的判断与边界：
+  1. 写手与审稿员只读按需包（`ctx/*.md`），改稿仅用 `edit_file` 局部替换，不整章重写。
+  2. 不使用跨题材 AI 腔黑名单；文风漂移以 `ctx.py style-drift` 为提示，文学判断归审稿与作者。
+  3. 启动任意 `run_workflow` 的同一轮，同步调用 MCP 工具 `open_workshop_dashboard(project="<ROOT>")` 弹出像素编辑部实时看板。

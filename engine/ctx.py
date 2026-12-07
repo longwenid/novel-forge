@@ -524,6 +524,26 @@ def cmd_validate_config(a, cfg):
     sys.exit(1 if errs else 0)
 
 
+def cmd_publish(a, cfg):
+    cli = ["--project", str(cfg.root), "--version", a.version]
+    if a.volumes:
+        cli += ["--volumes", a.volumes]
+    if a.check_only:
+        cli.append("--check-only")
+    if a.force:
+        cli.append("--force")
+    if a.json:
+        cli.append("--json")
+    r = subprocess.run(
+        [sys.executable, "-X", "utf8", str(ENGINE_DIR / "publish_release.py")] + cli,
+        cwd=str(cfg.root),
+        env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    out(r.stdout.decode("utf-8", "replace").strip())
+    sys.exit(r.returncode)
+
+
 def cmd_dashboard(a, cfg):
     cli = ["--project", str(cfg.root)]
     if a.serve:
@@ -678,6 +698,14 @@ def main():
     p = sub.add_parser("validate-config", help="强类型校验 novel.config.json 配置结构与字段合法性")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_validate_config)
+
+    p = sub.add_parser("publish", help="完本整体质检并编译发布正式版（MD + TXT + release-manifest.json）")
+    p.add_argument("--volumes", default=None, help="卷范围，如 1-3（默认全卷）")
+    p.add_argument("--version", default="v1.0.0", help="发布版本号")
+    p.add_argument("--check-only", action="store_true", help="仅执行完本整体质检不发布")
+    p.add_argument("--force", action="store_true", help="忽略质检阻塞项强制发布")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_publish)
 
     p = sub.add_parser("dashboard", help="生成/刷新像素编辑部 3D 工坊看板快照或启动本地实时服务")
     p.add_argument("--serve", action="store_true", help="启动本地实时 HTTP 服务")

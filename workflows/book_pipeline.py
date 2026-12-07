@@ -1,17 +1,28 @@
 # -*- coding: utf-8 -*-
-"""Antigravity run_workflow 编排脚本：多卷/完本端到端总流水线 (book_pipeline)。
+"""Antigravity run_workflow 端到端全链路总流水线 (book_pipeline)。
+
+完整串联 5 大阶段（全部 0-Token 机械门把关，支持按阶段开关与断点续跑）：
+  Stage 1 · 大纲开始质检：validate-config + check_arch + check_arch_series + check_outline_qc + check_outline_triage + check_series
+  Stage 2 · 细纲拼装与质检：finalize_volume（若存在 parts/act*.md）+ check_fidelity + ctx.py audit
+  Stage 3 · 正文撰写闭环：断点续跑 + 按需章包（Lookahead + 上章 END_STATE）+ 微批次写稿 + 硬门控（2000-8000/DUPS/守卫）+ Lxxx 定向修复 + 精简审稿
+  Stage 4 · 完本整体质检：全书 check_series + check_book_scale + 逐卷 check_prose_continuity + publish_release --check-only + SHA-256 基线快照
+  Stage 5 · 发布正式版：零阻塞放行后编译 release/<书名>_正式版.md + .txt + release-manifest.json
 
 输入 Args:
   project (str, 可选): 项目根目录，默认 WORKSPACES[0]
-  volumes (str, 默认 "1-1"): 要处理的卷范围（建议逐卷分批跑，跑完一卷看台账再续）
+  volumes (str, 默认配置全卷如 "1-3"): 处理卷范围
   from_ch (int, 默认 1): 每卷起始章
   to_ch (int, 可选): 每卷结束章（默认至该卷末章）
-  batch (int, 默认取 config=3): 写手上下文轮换步长（防滚雪球）
+  batch (int, 默认取 config=3): 写手上下文轮换步长
   review (bool, 默认 True): 是否每章独立精简审稿
-  snapshot (bool, 默认 True): 每卷结束是否刷新 SHA-256 权威基线快照
-
-注：大纲体检与跨卷一致性体检建议在开写前单独运行 `volume_outline_check.py` 与 `consistency_audit.py`
-并经作者拍板后再启动本流水线，确保 Token 零浪费在返工上。
+  outline_qc (bool, 默认 True): 是否执行 Stage 1 大纲质检
+  detail_qc (bool, 默认 True): 是否执行 Stage 2 细纲拼装与体例质检
+  write_prose (bool, 默认 True): 是否执行 Stage 3 正文撰写
+  final_qc (bool, 默认 True): 是否执行 Stage 4 完本整体质检
+  publish (bool, 默认 True): 是否执行 Stage 5 发布正式版
+  strict_gates (bool, 默认 False): Stage 1/2 发现阻塞时是否立刻停线（默认记录报告并继续；发布前 Stage 4 默认严格阻断）
+  force_publish (bool, 默认 False): 忽略 Stage 4 阻塞项强制发布正式版
+  release_version (str, 默认 "v1.0.0"): 正式版版本号
 """
 import json
 import os
@@ -51,21 +62,37 @@ sys.path.insert(0, str(engine))
 from config_loader import expand_volume_spec, load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline  # noqa: E402
 import ctx_prose_review  # noqa: E402
+import prose_guards  # noqa: E402
 import workshop_telemetry as wt  # noqa: E402
 
 cfg = load_config(str(project_root))
-vol_spec = str(args.get("volumes") or "1")
+vol_spec = str(args.get("volumes") or f"1-{cfg.volume_count()}")
 vol_list = expand_volume_spec(vol_spec, max_vol=999)
 batch = max(1, int(args.get("batch", cfg.budget.get("batch_rotate_chapters", 3))))
 do_review = args.get("review", True) is not False
 do_snapshot = args.get("snapshot", True) is not False
+do_outline_qc = args.get("outline_qc", True) is not False
+do_detail_qc = args.get("detail_qc", True) is not False
+do_write_prose = args.get("write_prose", True) is not False
+do_final_qc = args.get("final_qc", True) is not False
+do_publish = args.get("publish", True) is not False
+strict_gates = bool(args.get("strict_gates", False))
+force_publish = bool(args.get("force_publish", False))
+release_version = str(args.get("release_version") or "v1.0.0")
 cont_interval = int(args.get("continuity_interval", cfg.budget.get("continuity_audit_interval", 10)))
 writer_model = args.get("writer_model") or cfg.budget.get("writer_model", "inherit")
 reviewer_model = args.get("reviewer_model") or cfg.budget.get("reviewer_model", "inherit")
+reports_dir = cfg.path("reports_dir")
+reports_dir.mkdir(parents=True, exist_ok=True)
 
 DRAFT_SCHEMA = {
     "type": "object",
-    "properties": {"path": {"type": "string"}, "chars": {"type": "integer"}, "gap_note": {"type": "string"}},
+    "properties": {
+        "path": {"type": "string"},
+        "chars": {"type": "integer"},
+        "gap_note": {"type": "string"},
+        "end_state": {"type": "string"},
+    },
     "required": ["path", "chars"],
 }
 REVIEW_SCHEMA = {
@@ -84,8 +111,9 @@ REVIEW_SCHEMA = {
     "required": ["verdict", "findings"],
 }
 WRITER_SYS = (
-    "你是长篇小说正文写手。只读单章按需写作包（已含上一章末段衔接窗）；逐句落实剧情与顺序；"
-    "末段逐字落位章末钩子；贴合 §6 文风 DNA 与正反例标杆；首段禁裸日期；弯引号；零总纲说明词；写完直接 finish，修订仅用 edit_file。"
+    "你是长篇小说正文写手。只读单章按需写作包（已含上一章末段衔接窗与下章预告）；逐句落实剧情与顺序；"
+    "绝不抢写下章预告内容；末段逐字落位章末钩子；贴合 §6 文风 DNA 与正反例标杆；首段禁裸日期；弯引号；"
+    "写完直接 finish 并在 JSON 的 end_state 字段返回 1 行本章末状态（不写入正文文件）；修订仅用 edit_file。"
 )
 REVIEWER_SYS = (
     "你是独立审稿员（不改文件）。只读精简审稿包与初稿，核查六字段、限知视角、声纹区分、本作文风 DNA 贴合度与钩子；只列必改项（≤5 条）。"
@@ -103,194 +131,371 @@ tracker = wt.WorkshopTracker(cfg, "book_pipeline")
 dash_path = tracker.start_run(
     volume=vol_list[0] if vol_list else 1,
     chapter=int(args.get("from_ch", 1)),
-    chapter_title=f"多卷流水线（卷 {vol_spec}）",
+    chapter_title=f"全链路出版流水线（卷 {vol_spec}）",
     ch_range=[int(args.get("from_ch", 1)), int(args.get("to_ch", 0) or total_planned_run)],
     run_total=max(1, total_planned_run),
     phases=[
-        ("全书机械基线", "0-token"),
-        ("按需章包", "0-token"),
-        ("微批次写稿", writer_model),
-        ("机械门校验", "0-token"),
-        ("精简审稿", reviewer_model if do_review else "0-token"),
-        ("收尾快照报告", "0-token"),
+        ("大纲质检", "0-token"),
+        ("细纲拼装质检", "0-token"),
+        ("正文撰写", writer_model if do_write_prose else "0-token"),
+        ("审稿与门控", reviewer_model if (do_write_prose and do_review) else "0-token"),
+        ("完本整体质检", "0-token"),
+        ("发布正式版", "0-token"),
     ],
-    active_role="完本总编排器",
+    active_role="全链路出版编排器",
     active_model="0-token",
 )
 log(f"工坊看板已就绪：{cfg.rel_posix(dash_path)}")
 
-phase("0. 开跑前全书机械基线检查（0 Token）")
-tracker.set_phase(1, "0. 开跑前机械基线", role="Python 基线检查", model="0-token")
-tracker.record_zero_op(1)
-_r0, ser0 = run_py(engine / "check_series.py", ["--project", str(project_root), "--json"], project_root)
-log("基线 check_series：" + ser0[:300])
+pipeline_stages = {}
 
+# ==============================================================================
+# Stage 1: 大纲开始质检 (0-Token)
+# ==============================================================================
+if do_outline_qc:
+    phase("1. 大纲开始质检（配置校验 + 卷架构 + 结构层 + 分诊 + 全书连贯性，0 Token）")
+    tracker.set_phase(1, "1. 大纲开始质检", role="Python 大纲质检", model="0-token")
+    s1_sections = []
+    s1_errors = []
+
+    rc_cfg, out_cfg = run_py(engine / "ctx.py", ["--project", str(project_root), "validate-config"], project_root)
+    tracker.record_zero_op(1)
+    s1_sections.append(("validate-config", rc_cfg, out_cfg))
+    if rc_cfg != 0:
+        s1_errors.append(f"配置校验未通过：{out_cfg[:200]}")
+
+    for v in vol_list:
+        arch_p = cfg.volume_arch_path(v)
+        if arch_p.exists():
+            rc_a, out_a = run_py(engine / "check_arch.py", ["--project", str(project_root), str(arch_p)], project_root)
+            rc_as, out_as = run_py(engine / "check_arch_series.py", ["--project", str(project_root), "--volume", str(v)], project_root)
+            tracker.record_zero_op(2)
+            s1_sections.append((f"check_arch v{v}", rc_a, out_a))
+            s1_sections.append((f"check_arch_series v{v}", rc_as, out_as))
+            if rc_a != 0:
+                s1_errors.append(f"卷{v} 架构体例未过")
+
+    rc_oqc, out_oqc = run_py(engine / "check_outline_qc.py", ["--project", str(project_root), "--volume"] + [str(v) for v in vol_list], project_root)
+    rc_tri, out_tri = run_py(engine / "check_outline_triage.py", ["--project", str(project_root), "--volume"] + [str(v) for v in vol_list], project_root)
+    rc_ser, out_ser = run_py(engine / "check_series.py", ["--project", str(project_root)], project_root)
+    tracker.record_zero_op(3)
+    s1_sections += [("check_outline_qc", rc_oqc, out_oqc), ("check_outline_triage", rc_tri, out_tri), ("check_series", rc_ser, out_ser)]
+
+    s1_rep = reports_dir / "stage1-outline-qc.md"
+    s1_rep.write_text(
+        "# Stage 1 · 大纲开始质检报告\n\n"
+        + "\n\n".join(f"## {name} (exit={rc})\n\n```text\n{txt[:4000]}\n```" for name, rc, txt in s1_sections)
+        + "\n",
+        encoding="utf-8", newline="\n",
+    )
+    pipeline_stages["stage1_outline_qc"] = {"ok": len(s1_errors) == 0, "errors": s1_errors, "report": cfg.rel_posix(s1_rep)}
+    tracker.log_event(f"Stage 1 大纲质检完成（阻塞 {len(s1_errors)} 项）", level="ok" if not s1_errors else "warn", phase="大纲质检")
+    log(f"Stage 1 大纲质检落盘：{cfg.rel_posix(s1_rep)}（阻塞 {len(s1_errors)} 项）")
+    if strict_gates and s1_errors:
+        tracker.finish_run("warning", "Stage 1 大纲质检未通过，已按 strict_gates 停线")
+        print(json.dumps({"stopped_at": "stage1_outline_qc", "stages": pipeline_stages}, ensure_ascii=False, indent=1))
+        raise SystemExit(2)
+
+# ==============================================================================
+# Stage 2: 细纲拼装与体例质检 (0-Token)
+# ==============================================================================
+if do_detail_qc:
+    phase("2. 细纲拼装与体例质检（finalize_volume + check_fidelity + ctx audit，0 Token）")
+    tracker.set_phase(2, "2. 细纲拼装与质检", role="Python 细纲门控", model="0-token")
+    s2_sections = []
+    s2_errors = []
+    for v in vol_list:
+        parts_dir = cfg.volume_work_dir(v) / "parts"
+        if parts_dir.exists() and list(parts_dir.glob("act*.md")):
+            rc_fin, out_fin = run_py(engine / "finalize_volume.py", ["--project", str(project_root), "--volume", str(v)], project_root)
+            tracker.record_zero_op(1)
+            s2_sections.append((f"finalize_volume v{v}", rc_fin, out_fin))
+            if rc_fin != 0:
+                s2_errors.append(f"卷{v} 细纲拼卷/体例门未过")
+        ol_p = cfg.volume_outline_path(v)
+        if ol_p.exists():
+            rc_fid, out_fid = run_py(engine / "check_fidelity.py", ["--project", str(project_root), "--volume", str(v)], project_root)
+            rc_aud, out_aud = run_py(engine / "ctx.py", ["--project", str(project_root), "audit", "--volume", str(v)], project_root)
+            tracker.record_zero_op(2)
+            s2_sections.append((f"check_fidelity v{v}", rc_fid, out_fid))
+            s2_sections.append((f"ctx audit v{v}", rc_aud, out_aud))
+            if rc_fid != 0:
+                s2_errors.append(f"卷{v} 细纲体例核对未过")
+        else:
+            s2_errors.append(f"卷{v} 缺失细纲文件：{cfg.rel_posix(ol_p)}")
+
+    s2_rep = reports_dir / "stage2-detail-qc.md"
+    s2_rep.write_text(
+        "# Stage 2 · 细纲拼装与体例质检报告\n\n"
+        + "\n\n".join(f"## {name} (exit={rc})\n\n```text\n{txt[:4000]}\n```" for name, rc, txt in s2_sections)
+        + "\n",
+        encoding="utf-8", newline="\n",
+    )
+    pipeline_stages["stage2_detail_qc"] = {"ok": len(s2_errors) == 0, "errors": s2_errors, "report": cfg.rel_posix(s2_rep)}
+    tracker.log_event(f"Stage 2 细纲质检完成（阻塞 {len(s2_errors)} 项）", level="ok" if not s2_errors else "warn", phase="细纲质检")
+    log(f"Stage 2 细纲质检落盘：{cfg.rel_posix(s2_rep)}（阻塞 {len(s2_errors)} 项）")
+    if strict_gates and s2_errors:
+        tracker.finish_run("warning", "Stage 2 细纲质检未通过，已按 strict_gates 停线")
+        print(json.dumps({"stopped_at": "stage2_detail_qc", "stages": pipeline_stages}, ensure_ascii=False, indent=1))
+        raise SystemExit(2)
+
+# ==============================================================================
+# Stage 3: 正文撰写与逐章闭环
+# ==============================================================================
 summary_volumes = []
-for v in vol_list:
-    vcn = num_to_cn(v)
-    o = Outline(v, cfg)
-    if not o.ok or not o.chapters:
-        log(f"卷{vcn}细纲不存在，跳过")
-        continue
-    lo = int(args.get("from_ch", 1))
-    hi = int(args.get("to_ch", max(o.chapters)))
-    phase(f"卷{vcn} 正文生产（ch{lo}—{hi}，断点续跑）")
-    writer = None
-    in_batch = 0
-    b_idx = 0
-    v_rows = []
-    v_skipped = 0
-
-    for ch in range(lo, hi + 1):
-        if ch not in o.chapters:
+if do_write_prose:
+    for v in vol_list:
+        vcn = num_to_cn(v)
+        o = Outline(v, cfg)
+        if not o.ok or not o.chapters:
+            log(f"卷{vcn}细纲不存在，跳过正文撰写")
             continue
-        existing = ctx_prose_review.find_prose_file(cfg, v, ch)
-        if existing and existing.exists():
-            v_skipped += 1
-            tracker.state["active_run"]["run_completed"] = int(tracker.state["active_run"].get("run_completed", 0)) + 1
+        lo = int(args.get("from_ch", 1))
+        hi = int(args.get("to_ch", max(o.chapters)))
+        phase(f"3. 卷{vcn} 正文撰写（ch{lo}—{hi}，断点续跑）")
+        writer = None
+        in_batch = 0
+        b_idx = 0
+        v_rows = []
+        v_skipped = 0
+
+        for ch in range(lo, hi + 1):
+            if ch not in o.chapters:
+                continue
+            existing = ctx_prose_review.find_prose_file(cfg, v, ch)
+            if existing and existing.exists():
+                v_skipped += 1
+                tracker.state["active_run"]["run_completed"] = int(tracker.state["active_run"].get("run_completed", 0)) + 1
+                tracker.record_zero_op(1)
+                tracker.flush(render_html=False)
+                continue
+            ch_meta = o.chapters[ch]
+            tracker.set_phase(3, f"卷{vcn} ch{ch:03d} 写稿", role="Python 打包引擎", model="0-token", volume=v, chapter=ch, chapter_title=ch_meta["name"])
+            tracker.update_chapter(v, ch, status="packing", title=ch_meta["name"])
+            rc, out_p = run_py(engine / "ctx.py", ["--project", str(project_root), "chapter", "--volume", str(v), "--chapter", str(ch)], project_root)
             tracker.record_zero_op(1)
-            tracker.flush(render_html=False)
-            continue
-        ch_meta = o.chapters[ch]
-        tracker.set_phase(2, f"卷{vcn} ch{ch:03d} 章包", role="Python 打包引擎", model="0-token", volume=v, chapter=ch, chapter_title=ch_meta["name"])
-        tracker.update_chapter(v, ch, status="packing", title=ch_meta["name"])
-        rc, out_p = run_py(engine / "ctx.py", ["--project", str(project_root), "chapter", "--volume", str(v), "--chapter", str(ch)], project_root)
-        tracker.record_zero_op(1)
-        if rc != 0:
-            log(f"卷{vcn} ch{ch} 章包失败：{out_p}")
-            tracker.update_chapter(v, ch, status="warning", gate="章包失败")
-            continue
-        if writer is None or in_batch >= batch:
-            if writer is not None:
-                del writer
-            b_idx += 1
-            in_batch = 0
-            writer = agent(WRITER_SYS, role=f"Writer v{v}-b{b_idx}", model=writer_model)
+            if rc != 0:
+                log(f"卷{vcn} ch{ch} 章包失败：{out_p}")
+                tracker.update_chapter(v, ch, status="warning", gate="章包失败")
+                continue
+            if writer is None or in_batch >= batch:
+                if writer is not None:
+                    del writer
+                b_idx += 1
+                in_batch = 0
+                writer = agent(WRITER_SYS, role=f"Writer v{v}-b{b_idx}", model=writer_model)
 
-        target_path = cfg.prose_file_path(v, ch, ch_meta["name"])
-        pack_path = cfg.volume_work_dir(v) / "ctx" / f"ch{ch:03d}.md"
-        pack_chars = len(pack_path.read_text(encoding="utf-8")) if pack_path.exists() else 0
-        tracker.update_chapter(v, ch, status="drafting", pack_chars=pack_chars, cache_hit=("命中增量缓存" in out_p))
-        tracker.set_phase(3, f"卷{vcn} ch{ch:03d} 写稿", role=f"Writer v{v}-b{b_idx}", model=writer_model, volume=v, chapter=ch, chapter_title=ch_meta["name"])
-        draft = await writer(
-            f"阅读 `{pack_path.as_posix()}`，将第 {ch} 章正文写入 `{target_path.as_posix()}`（首行 `# 第 {ch} 章 {ch_meta['name']}`），直接 finish。",
-            schema=DRAFT_SCHEMA,
-        )
-        in_batch += 1
-        tracker.record_llm_call(writer_model, wt.estimate_tokens(pack_chars) + 650 + (in_batch - 1) * 1400, wt.estimate_tokens(draft.get("chars", 3000)) + 260, volume=v, chapter=ch)
-
-        tracker.set_phase(4, f"卷{vcn} ch{ch:03d} 机械门", role="Python 机械门", model="0-token", volume=v, chapter=ch)
-        tracker.update_chapter(v, ch, status="gate", chars=draft.get("chars", 0))
-        def run_gate():
-            tracker.record_zero_op(1)
-            rc_g, raw_g = run_py(
-                engine / "ctx.py",
-                ["--project", str(project_root), "check", "--volume", str(v), "--chapter", str(ch),
-                 "--file", str(target_path), "--ext", "--strict", "--json"],
-                project_root,
-            )
-            try:
-                d_ = json.loads(raw_g)
-            except Exception:
-                d_ = {"ok": rc_g == 0, "prose_summary": raw_g, "supp_issues": [], "ext_summary": ""}
-            return rc_g == 0 and bool(d_.get("ok")), d_
-
-        gate_ok, gd = run_gate()
-        for r_i in range(1, 3):
-            if gate_ok:
-                break
-            err_s = "\n".join([gd.get("prose_summary", "")] + gd.get("supp_issues", []) + [gd.get("ext_summary", "")[-700:]])
-            tracker.update_chapter(v, ch, status="revising")
+            target_path = cfg.prose_file_path(v, ch, ch_meta["name"])
+            pack_path = cfg.volume_work_dir(v) / "ctx" / f"ch{ch:03d}.md"
+            pack_chars = len(pack_path.read_text(encoding="utf-8")) if pack_path.exists() else 0
+            tracker.update_chapter(v, ch, status="drafting", pack_chars=pack_chars, cache_hit=("命中增量缓存" in out_p))
+            tracker.set_phase(3, f"卷{vcn} ch{ch:03d} 写稿", role=f"Writer v{v}-b{b_idx}", model=writer_model, volume=v, chapter=ch, chapter_title=ch_meta["name"])
             draft = await writer(
-                f"卷{vcn}第{ch}章机械自检未过（第{r_i}轮）：\n{err_s[:1300]}\n仅用 edit_file 局部修改 `{target_path.as_posix()}` 清零后 finish。",
+                f"阅读 `{pack_path.as_posix()}`，将第 {ch} 章正文写入 `{target_path.as_posix()}`（首行 `# 第 {ch} 章 {ch_meta['name']}`），直接 finish。",
                 schema=DRAFT_SCHEMA,
             )
-            tracker.record_llm_call(writer_model, wt.estimate_tokens(err_s[:1300]) + 1800, 480, volume=v, chapter=ch)
-            gate_ok, gd = run_gate()
+            in_batch += 1
+            tracker.record_llm_call(writer_model, wt.estimate_tokens(pack_chars) + 650 + (in_batch - 1) * 1400, wt.estimate_tokens(draft.get("chars", 3000)) + 260, volume=v, chapter=ch)
 
-        verdict, findings = "未审", []
-        if do_review:
-            tracker.set_phase(5, f"卷{vcn} ch{ch:03d} 审稿", role=f"Reviewer v{v}-ch{ch}", model=reviewer_model, volume=v, chapter=ch)
-            tracker.update_chapter(v, ch, status="reviewing")
-            tracker.record_zero_op(1)
-            run_py(engine / "ctx.py", ["--project", str(project_root), "prose-review", "--volume", str(v), "--chapter", str(ch), "--file", str(target_path)], project_root)
-            rpack = cfg.volume_work_dir(v) / "ctx" / f"review-prose-ch{ch:03d}.md"
-            rpack_chars = len(rpack.read_text(encoding="utf-8")) if rpack.exists() else 0
-            pchars_now = len(target_path.read_text(encoding="utf-8")) if target_path.exists() else draft.get("chars", 3000)
-            tracker.update_chapter(v, ch, review_pack_chars=rpack_chars)
-            rv = await agent(
-                f"阅读 `{rpack.as_posix()}` 与 `{target_path.as_posix()}`，返回 {{verdict, findings}}。",
-                schema=REVIEW_SCHEMA,
-                role=f"Reviewer v{v}-ch{ch}",
-                model=reviewer_model,
-            )
-            verdict, findings = rv["verdict"], rv.get("findings") or []
-            tracker.record_llm_call(reviewer_model, wt.estimate_tokens(rpack_chars + pchars_now) + 450, wt.estimate_tokens(json.dumps(rv, ensure_ascii=False)) + 160, volume=v, chapter=ch)
-            if findings:
+            extracted_es = prose_guards.strip_end_state_from_file(target_path) if target_path.exists() else ""
+            es_text = (draft.get("end_state") or "").strip() or extracted_es
+            if es_text:
+                prose_guards.save_end_state(cfg, v, ch, es_text)
+
+            tracker.set_phase(4, f"卷{vcn} ch{ch:03d} 门控/审稿", role="Python 机械门", model="0-token", volume=v, chapter=ch)
+            tracker.update_chapter(v, ch, status="gate", chars=draft.get("chars", 0))
+
+            def run_gate():
+                tracker.record_zero_op(1)
+                rc_g, raw_g = run_py(
+                    engine / "ctx.py",
+                    ["--project", str(project_root), "check", "--volume", str(v), "--chapter", str(ch),
+                     "--file", str(target_path), "--ext", "--strict", "--json"],
+                    project_root,
+                )
+                try:
+                    d_ = json.loads(raw_g)
+                except Exception:
+                    d_ = {"ok": rc_g == 0, "prose_summary": raw_g, "supp_issues": [], "issue_lines": [], "ext_summary": ""}
+                return rc_g == 0 and bool(d_.get("ok")), d_
+
+            gate_ok, gd = run_gate()
+            for r_i in range(1, 3):
+                if gate_ok:
+                    break
+                err_s = "\n".join([gd.get("prose_summary", "")] + gd.get("supp_issues", []) + [gd.get("ext_summary", "")[-700:]])
+                numbered_ctx = prose_guards.build_numbered_repair_context(
+                    target_path, err_s, issue_lines=gd.get("issue_lines") or [], context_radius=3, max_lines=48
+                ) if target_path.exists() else ""
+                ctx_hint = f"\n\n涉错行带行号上下文：\n{numbered_ctx}" if numbered_ctx else ""
                 tracker.update_chapter(v, ch, status="revising")
-                f_js = json.dumps(findings, ensure_ascii=False)
                 draft = await writer(
-                    f"审稿必改项：{f_js}\n仅用 edit_file 局部修订 `{target_path.as_posix()}` 后 finish。",
+                    f"卷{vcn}第{ch}章机械自检未过（第{r_i}轮）：\n{err_s[:1300]}{ctx_hint}\n仅用 edit_file 局部修改 `{target_path.as_posix()}` 清零后 finish。",
                     schema=DRAFT_SCHEMA,
                 )
-                tracker.record_llm_call(writer_model, wt.estimate_tokens(f_js) + 2100, 560, volume=v, chapter=ch)
+                tracker.record_llm_call(writer_model, wt.estimate_tokens(err_s[:1300] + ctx_hint) + 1800, 480, volume=v, chapter=ch)
+                if target_path.exists():
+                    prose_guards.strip_end_state_from_file(target_path)
                 gate_ok, gd = run_gate()
 
-        chars = len("".join(l.strip() for l in target_path.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#"))) if target_path.exists() else draft["chars"]
-        v_rows.append(dict(ch=ch, chars=chars, gate="清零" if gate_ok else "残留", verdict=verdict[:26], findings=len(findings), path=cfg.rel_posix(target_path)))
-        tracker.update_chapter(
-            v, ch,
-            status="done" if gate_ok else "warning",
-            chars=chars,
-            gate="清零" if gate_ok else "残留",
-            verdict=verdict[:26],
-            findings=len(findings),
-            increment_run_completed=True,
-            render_html=True,
-        )
-        tracker.log_event(f"卷{vcn} ch{ch:03d}：{chars} 字｜门={'过' if gate_ok else '残'}｜必改={len(findings)}", level="ok" if gate_ok else "warn", phase="章节完成", tokens_delta=tracker._ch_tokens.get((v, ch), 0))
-        log(f"卷{vcn} ch{ch:03d}：{chars}字｜门={'过' if gate_ok else '残'}｜必改={len(findings)}")
-        if cont_interval > 0 and len(v_rows) % cont_interval == 0:
-            lo_c = max(lo, ch - cont_interval + 1)
-            tracker.record_zero_op(1)
-            run_py(engine / "ctx.py", ["--project", str(project_root), "batch-review", "--volume", str(v), "--from", str(lo_c), "--to", str(ch)], project_root)
+            verdict, findings = "未审", []
+            if do_review:
+                tracker.set_phase(4, f"卷{vcn} ch{ch:03d} 审稿", role=f"Reviewer v{v}-ch{ch}", model=reviewer_model, volume=v, chapter=ch)
+                tracker.update_chapter(v, ch, status="reviewing")
+                tracker.record_zero_op(1)
+                run_py(engine / "ctx.py", ["--project", str(project_root), "prose-review", "--volume", str(v), "--chapter", str(ch), "--file", str(target_path)], project_root)
+                rpack = cfg.volume_work_dir(v) / "ctx" / f"review-prose-ch{ch:03d}.md"
+                rpack_chars = len(rpack.read_text(encoding="utf-8")) if rpack.exists() else 0
+                pchars_now = len(target_path.read_text(encoding="utf-8")) if target_path.exists() else draft.get("chars", 3000)
+                tracker.update_chapter(v, ch, review_pack_chars=rpack_chars)
+                rv = await agent(
+                    f"阅读 `{rpack.as_posix()}` 与 `{target_path.as_posix()}`，返回 {{verdict, findings}}。",
+                    schema=REVIEW_SCHEMA,
+                    role=f"Reviewer v{v}-ch{ch}",
+                    model=reviewer_model,
+                )
+                verdict, findings = rv["verdict"], rv.get("findings") or []
+                tracker.record_llm_call(reviewer_model, wt.estimate_tokens(rpack_chars + pchars_now) + 450, wt.estimate_tokens(json.dumps(rv, ensure_ascii=False)) + 160, volume=v, chapter=ch)
+                if findings:
+                    tracker.update_chapter(v, ch, status="revising")
+                    f_js = json.dumps(findings, ensure_ascii=False)
+                    draft = await writer(
+                        f"审稿必改项：{f_js}\n仅用 edit_file 局部修订 `{target_path.as_posix()}` 后 finish。",
+                        schema=DRAFT_SCHEMA,
+                    )
+                    tracker.record_llm_call(writer_model, wt.estimate_tokens(f_js) + 2100, 560, volume=v, chapter=ch)
+                    if target_path.exists():
+                        prose_guards.strip_end_state_from_file(target_path)
+                    gate_ok, gd = run_gate()
 
-    if writer is not None:
-        del writer
+            chars = len("".join(l.strip() for l in target_path.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#"))) if target_path.exists() else draft["chars"]
+            v_rows.append(dict(ch=ch, chars=chars, gate="清零" if gate_ok else "残留", verdict=verdict[:26], findings=len(findings), path=cfg.rel_posix(target_path)))
+            tracker.update_chapter(
+                v, ch,
+                status="done" if gate_ok else "warning",
+                chars=chars,
+                gate="清零" if gate_ok else "残留",
+                verdict=verdict[:26],
+                findings=len(findings),
+                increment_run_completed=True,
+                render_html=True,
+            )
+            tracker.log_event(f"卷{vcn} ch{ch:03d}：{chars} 字｜门={'过' if gate_ok else '残'}｜必改={len(findings)}", level="ok" if gate_ok else "warn", phase="章节完成", tokens_delta=tracker._ch_tokens.get((v, ch), 0))
+            log(f"卷{vcn} ch{ch:03d}：{chars}字｜门={'过' if gate_ok else '残'}｜必改={len(findings)}")
+            if cont_interval > 0 and len(v_rows) % cont_interval == 0:
+                lo_c = max(lo, ch - cont_interval + 1)
+                tracker.record_zero_op(1)
+                run_py(engine / "ctx.py", ["--project", str(project_root), "batch-review", "--volume", str(v), "--from", str(lo_c), "--to", str(ch)], project_root)
 
-    ledger_path = cfg.prose_dir(v) / "写作台账.md"
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    if not ledger_path.exists():
-        ledger_path.write_text(
-            f"# 《{cfg.book.get('title', '未命名')}》第{vcn}卷写作台账\n\n| 章 | 字符 | 机械门 | 审稿结论 | 必改数 | 成品路径 |\n| --- | --- | --- | --- | --- | --- |\n",
-            encoding="utf-8", newline="\n",
-        )
-    with open(ledger_path, "a", encoding="utf-8", newline="\n") as f:
-        for r in v_rows:
-            f.write(f"| 第{r['ch']}章 | {r['chars']} | {r['gate']} | {r['verdict'].replace('|', '／')} | {r['findings']} | {r['path']} |\n")
-    summary_volumes.append(dict(volume=v, written=len(v_rows), skipped=v_skipped, failed=[r["ch"] for r in v_rows if r["gate"] != "清零"]))
+        if writer is not None:
+            del writer
 
-phase("收尾快照与运行总结（0 Token）")
-tracker.set_phase(6, "收尾快照与总结", role="Python 快照/报告", model="0-token")
-tracker.record_zero_op(2)
+        ledger_path = cfg.prose_dir(v) / "写作台账.md"
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        if not ledger_path.exists():
+            ledger_path.write_text(
+                f"# 《{cfg.book.get('title', '未命名')}》第{vcn}卷写作台账\n\n| 章 | 字符 | 机械门 | 审稿结论 | 必改数 | 成品路径 |\n| --- | --- | --- | --- | --- | --- |\n",
+                encoding="utf-8", newline="\n",
+            )
+        with open(ledger_path, "a", encoding="utf-8", newline="\n") as f:
+            for r in v_rows:
+                f.write(f"| 第{r['ch']}章 | {r['chars']} | {r['gate']} | {r['verdict'].replace('|', '／')} | {r['findings']} | {r['path']} |\n")
+        summary_volumes.append(dict(volume=v, written=len(v_rows), skipped=v_skipped, failed=[r["ch"] for r in v_rows if r["gate"] != "清零"]))
+
+pipeline_stages["stage3_write_prose"] = {"volumes": summary_volumes}
+
+# ==============================================================================
+# Stage 4: 完本后全书整体质检 (0-Token)
+# ==============================================================================
+final_qc_res = {"qc_passed": True, "blocker_count": 0}
 snap_out = ""
-if do_snapshot:
-    _, snap_out = run_py(engine / "check_series.py", ["--project", str(project_root), "--snapshot"], project_root)
-    log(snap_out)
+if do_final_qc:
+    phase("4. 完本后全书整体质检（连贯性 + 规模病 + 全卷连续性与守卫 + 发布放行门，0 Token）")
+    tracker.set_phase(5, "4. 完本整体质检", role="Python 终检引擎", model="0-token")
+    _, ser_end = run_py(engine / "check_series.py", ["--project", str(project_root)], project_root)
+    _, scale_end = run_py(engine / "check_book_scale.py", ["--project", str(project_root), "--volumes", vol_spec], project_root)
+    tracker.record_zero_op(2)
+    cont_reports = []
+    for v in vol_list:
+        o = Outline(v, cfg)
+        hi_v = max(o.chapters) if (o.ok and o.chapters) else cfg.chapters_for_volume(v)
+        _, c_out = run_py(
+            engine / "check_prose_continuity.py",
+            ["--project", str(project_root), "--volume", str(v), "--from", "1", "--to", str(hi_v), "--json"],
+            project_root,
+        )
+        tracker.record_zero_op(1)
+        try:
+            cont_reports.append(json.loads(c_out))
+        except Exception:
+            cont_reports.append({"volume": v, "raw": c_out[:400]})
+    (reports_dir / "stage4-continuity-all.json").write_text(json.dumps(cont_reports, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
-rep_path = cfg.path("reports_dir") / "book-pipeline-summary.md"
-rep_path.parent.mkdir(parents=True, exist_ok=True)
+    rc_fqc, raw_fqc = run_py(
+        engine / "publish_release.py",
+        ["--project", str(project_root), "--volumes", vol_spec, "--check-only", "--json"],
+        project_root,
+    )
+    tracker.record_zero_op(1)
+    try:
+        final_qc_res = json.loads(raw_fqc)
+    except Exception:
+        final_qc_res = {"qc_passed": rc_fqc == 0, "blocker_count": 0 if rc_fqc == 0 else 1, "raw": raw_fqc[:400]}
+    if do_snapshot:
+        _, snap_out = run_py(engine / "check_series.py", ["--project", str(project_root), "--snapshot"], project_root)
+        tracker.record_zero_op(1)
+    pipeline_stages["stage4_final_qc"] = final_qc_res
+    tracker.log_event(
+        f"Stage 4 完本终检：{'PASS' if final_qc_res.get('qc_passed') else 'BLOCKED'}（阻塞 {final_qc_res.get('blocker_count', 0)} 条）",
+        level="ok" if final_qc_res.get("qc_passed") else "warn",
+        phase="完本终检",
+    )
+    log(f"Stage 4 完本整体质检：{'通过' if final_qc_res.get('qc_passed') else '阻断'}（报告：{final_qc_res.get('qc_report', '')}）")
+
+# ==============================================================================
+# Stage 5: 发布正式版 (0-Token)
+# ==============================================================================
+publish_res = {"published": False, "skipped": not do_publish}
+if do_publish:
+    phase(f"5. 编译发布正式版（{release_version}，0 Token）")
+    tracker.set_phase(6, "5. 发布正式版", role="Python 发布引擎", model="0-token")
+    pub_cli = ["--project", str(project_root), "--volumes", vol_spec, "--version", release_version, "--json"]
+    if force_publish:
+        pub_cli.append("--force")
+    rc_pub, raw_pub = run_py(engine / "publish_release.py", pub_cli, project_root)
+    tracker.record_zero_op(1)
+    try:
+        publish_res = json.loads(raw_pub)
+    except Exception:
+        publish_res = {"published": rc_pub == 0, "raw": raw_pub[:400]}
+    pipeline_stages["stage5_publish"] = publish_res
+    tracker.log_event(
+        f"Stage 5 正式版发布：{'成功 ' + str(publish_res.get('markdown', '')) if publish_res.get('published') else '已阻断（请先清零阻塞项）'}",
+        level="ok" if publish_res.get("published") else "warn",
+        phase="发布正式版",
+    )
+
+rep_path = reports_dir / "book-pipeline-summary.md"
 rep_lines = [
-    f"# 《{cfg.book.get('title', '未命名')}》完本流水线运行记录",
+    f"# 《{cfg.book.get('title', '未命名')}》端到端出版流水线运行记录",
     "",
-    f"- 处理卷次：{vol_spec}",
+    f"- 处理卷次：{vol_spec}｜版本号：{release_version}",
     f"- 基线快照：{snap_out or '未更新'}",
+    f"- 完本整体质检：{'PASS' if final_qc_res.get('qc_passed') else 'BLOCKED'}（阻塞 {final_qc_res.get('blocker_count', 0)} 条）",
+    f"- 正式版发布：{'已发布 → ' + str(publish_res.get('markdown', '')) + ' / ' + str(publish_res.get('txt', '')) if publish_res.get('published') else '未发布（见 final-release-qc.md）'}",
     "",
     "| 卷 | 本次新写 | 续跑跳过 | 机械门残留章 |",
-    "| --- | --- | --- | --- |",
+    "| --- | ---: | ---: | --- |",
 ] + [f"| 第{num_to_cn(s['volume'])}卷 | {s['written']} | {s['skipped']} | {s['failed'] or '无'} |" for s in summary_volumes]
 rep_path.write_text("\n".join(rep_lines) + "\n", encoding="utf-8", newline="\n")
 
-any_fail = any(s["failed"] for s in summary_volumes)
-tracker.finish_run("warning" if any_fail else "completed", f"多卷流水线完成（卷 {vol_spec}，新写 {sum(s['written'] for s in summary_volumes)} 章）")
-print(json.dumps({"volumes": summary_volumes, "report": cfg.rel_posix(rep_path), "workshop": tracker.summary_dict()}, ensure_ascii=False, indent=1))
+any_fail = any(s["failed"] for s in summary_volumes) or (do_publish and not publish_res.get("published"))
+tracker.finish_run(
+    "warning" if any_fail else "completed",
+    f"全链路流水线结束（卷 {vol_spec}｜正式版={'已发布' if publish_res.get('published') else '未发布'}）",
+)
+print(json.dumps({
+    "stages": pipeline_stages,
+    "report": cfg.rel_posix(rep_path),
+    "workshop": tracker.summary_dict(),
+}, ensure_ascii=False, indent=1))

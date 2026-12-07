@@ -196,6 +196,56 @@ def test_b1d47aba_regressions():
         assert len(cont["guard_violations"]) == 1 and cont["guard_violations"][0]["chapter"] == 2, cont
 
 
+def test_end_to_end_release_pipeline():
+    """端到端验证：大纲/细纲配置 → 完本整体质检阻断（缺章/字数不足）→ 补齐后放行并编译正式版 MD+TXT+Manifest。"""
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="星海孤帆", protagonist="林舟", volumes=1, acts=1, chapters_per_act=2)
+        root = Path(root)
+        ol = root / "outlines" / "第一卷细纲.md"
+        ol.parent.mkdir(parents=True, exist_ok=True)
+        ol.write_text(
+            "# 第一卷细纲\n\n"
+            "### 第 1 章《起航》\n- **时间地点**：2025-01-01，港口\n- **在场人物**：林舟\n"
+            "- **剧情**：起航。\n- **线索**：—\n- **人物状态**：正常。\n- **章末钩子**：风起了。\n\n"
+            "### 第 2 章《远海》\n- **时间地点**：2025-01-02，外海\n- **在场人物**：林舟\n"
+            "- **剧情**：远海。\n- **线索**：—\n- **人物状态**：正常。\n- **章末钩子**：灯塔亮了。\n",
+            encoding="utf-8",
+        )
+        pdir = root / "prose" / "第一卷"
+        pdir.mkdir(parents=True, exist_ok=True)
+        ch1 = pdir / "第001章_起航.md"
+        ch1.write_text("# 第 1 章 起航\n\n" + ("夜潮拍打着码头石阶，远方灯火渐明。" * 150) + "\n\n风起了。\n", encoding="utf-8")
+
+        # 1. Missing ch2 -> publish must be BLOCKED (exit 2)
+        r_blk = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "publish", "--project", str(root), "--volumes", "1", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        blk = json.loads(r_blk.stdout.decode("utf-8"))
+        assert r_blk.returncode != 0 and not blk["published"] and blk["blocker_count"] >= 1, blk
+
+        # 2. Add valid ch2 (>=2000 chars, with END_STATE block that must be stripped in release) -> publish PASS
+        ch2 = pdir / "第002章_远海.md"
+        ch2.write_text(
+            "# 第 2 章 远海\n\n" + ("铁壳船破开灰雾，罗盘指针微微颤动。" * 150) + "\n\n灯塔亮了。\n\n===END_STATE===\n林舟已出海。\n",
+            encoding="utf-8",
+        )
+        r_pub = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "publish", "--project", str(root), "--volumes", "1", "--version", "v1.0.0", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        pub = json.loads(r_pub.stdout.decode("utf-8"))
+        assert r_pub.returncode == 0 and pub["published"] and pub["qc_passed"], pub
+        md_p = root / pub["markdown"]
+        txt_p = root / pub["txt"]
+        man_p = root / pub["manifest"]
+        assert md_p.exists() and txt_p.exists() and man_p.exists()
+        assert "END_STATE" not in md_p.read_text(encoding="utf-8")
+        assert "END_STATE" not in txt_p.read_text(encoding="utf-8")
+        man = json.loads(man_p.read_text(encoding="utf-8"))
+        assert man["total_chapters"] == 2 and man["qc_passed"] is True and len(man["artifacts"]["txt"]["sha256"]) == 64
+
+
 def main():
     tests = [
         test_python_compile,
@@ -204,6 +254,7 @@ def main():
         test_budget_guard_enforcement,
         test_plugin_neutrality_and_doc_links,
         test_b1d47aba_regressions,
+        test_end_to_end_release_pipeline,
     ]
     for fn in tests:
         fn()

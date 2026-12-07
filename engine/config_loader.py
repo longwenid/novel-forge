@@ -46,6 +46,7 @@ DEFAULT_CONFIG = {
         "prose_file_pattern": "第{ch:03d}章_{title}.md",
         "canon_pattern": "work/canon/vol{vol}.md",
         "reports_dir": "work/reports",
+        "release_dir": "release",
         "backups_dir": "work/backups",
         "baseline_file": "work/baseline.json",
         "cache_dir": "work/.cache",

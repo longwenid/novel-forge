@@ -1,13 +1,13 @@
 {
   "name": "novel-forge",
   "displayName": "Novel Forge",
-  "version": "1.1.0",
-  "description": "Ultra-low-token long-form novel writing engine for Antigravity: config-driven on-demand context slicing, 4-layer style calibration, deterministic Python QC gates, atomic patch orders, model-tiered run_workflow orchestration, and a live Three.js 3D Workshop Dashboard.",
+  "version": "2.2.1",
+  "description": "Ultra-low-token long-form novel engineering engine for Antigravity: event-sourced MVCC world kernel, tri-layer epistemic fog, Narrative Control Theory PID, 0-token manuscript sweep & Map-Reduce QC, atomic patch orders, and an offline Pixel Editorial Office + v2 Topology Workshop Dashboard.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "使用 novel-forge 初始化一部新长篇小说项目并生成配置与模板",
-    "用 novel-forge 的极低 Token 流水线撰写第 1 卷第 1 章正文并打开 Three.js 实时工坊看板",
-    "打开 novel-forge Three.js 3D 工坊看板查看当前写作进度、全书进度与 Token 消耗",
-    "对第 1 卷细纲运行并行分幕体检与全书机械连续性核对"
+    "使用 novel-forge 初始化一部新长篇小说项目并启用 v2 世界内核",
+    "用 novel-forge 的极低 Token 流水线撰写第 1 卷第 1 章正文并打开像素编辑部实时工坊看板",
+    "对已完本长篇运行 novel-forge 0-Token 全书扫雷与 Map-Reduce 工业级质检",
+    "打开 novel-forge 像素编辑部工坊看板查看全书进度、v2 六模块拓扑与 Token 省耗"
   ]
 }

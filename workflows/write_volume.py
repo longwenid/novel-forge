@@ -250,7 +250,7 @@ for ch in range(from_ch, to_ch + 1):
         prose_guards.strip_end_state_from_file(target_path)
         if (draft.get("end_state") or "").strip():
             prose_guards.save_end_state(cfg, volume, ch, draft["end_state"])
-        tracker.record_llm_call(writer_model, wt.estimate_tokens(err_s[:1400]) + 1800, 480, volume=volume, chapter=ch)
+        tracker.record_llm_call(cur_writer_model, wt.estimate_tokens(err_s[:1400]) + 1800, 480, volume=volume, chapter=ch)
         gate_ok, gate_data = gate()
 
     # 3. 独立单章精简审稿
@@ -265,6 +265,7 @@ for ch in range(from_ch, to_ch + 1):
         pchars_now = len(target_path.read_text(encoding="utf-8")) if target_path.exists() else draft.get("chars", 3000)
         tracker.update_chapter(volume, ch, review_pack_chars=rpack_chars)
         rv = await agent(
+            REVIEWER_SYS + "\n\n"
             f"阅读精简审稿包 `{rpack.as_posix()}` 与正文 `{target_path.as_posix()}`，返回 {{verdict, findings}}。",
             schema=REVIEW_SCHEMA,
             role=f"Reviewer v{volume}-ch{ch}",
@@ -279,7 +280,9 @@ for ch in range(from_ch, to_ch + 1):
                 f"第 {ch} 章审稿必改项：\n{f_js}\n仅用 edit_file 局部修订 `{target_path.as_posix()}` 后 finish。",
                 schema=DRAFT_SCHEMA,
             )
-            tracker.record_llm_call(writer_model, wt.estimate_tokens(f_js) + 2100, 560, volume=volume, chapter=ch)
+            tracker.record_llm_call(cur_writer_model, wt.estimate_tokens(f_js) + 2100, 560, volume=volume, chapter=ch)
+            if target_path.exists():
+                prose_guards.strip_end_state_from_file(target_path)
             gate_ok, gate_data = gate()
             verdict = f"已修订（原必改 {len(findings)}）"
 

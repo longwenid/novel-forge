@@ -140,6 +140,7 @@ stripped_es = prose_guards.strip_end_state_from_file(target_path)
 ch_end_state = (draft.get("end_state") or "").strip() or stripped_es
 if ch_end_state:
     prose_guards.save_end_state(cfg, volume, chapter, ch_end_state)
+prose_guards.save_chapter_status(cfg, volume, chapter, "drafted", False, draft.get("chars", 0), target_path)
 log(f"初稿落盘：{draft['path']}（自报 {draft['chars']} 字）")
 draft_in_tok = wt.estimate_tokens(pack_chars) + 650
 draft_out_tok = wt.estimate_tokens(draft.get("chars", 3000)) + 260
@@ -237,6 +238,7 @@ if do_review:
         "只列必须修改的实质缺陷（最多 5 条）；不提个人偏好润色，不重复判机械项。"
     )
     rv = await agent(
+        REVIEWER_SYS + "\n\n"
         f"请阅读精简审稿包 `{review_pack.as_posix()}` 与待审正文 `{target_path.as_posix()}`（共 2 次 read_file），"
         "返回紧凑 JSON {verdict, findings}。",
         schema=REVIEW_SCHEMA,
@@ -265,6 +267,8 @@ if do_review:
         rev_in = wt.estimate_tokens(f_json) + 2100
         rev_out = 560
         tracker.record_llm_call(writer_model, rev_in, rev_out, volume=volume, chapter=chapter)
+        if target_path.exists():
+            prose_guards.strip_end_state_from_file(target_path)
         gate_ok, gate_data = run_gate()
         verdict = f"已修订（原必改 {len(findings)}）"
         tracker.log_event(f"审稿修订完成，机械门={'清零' if gate_ok else '残留'}", level="ok" if gate_ok else "warn", phase="局部修订", tokens_delta=rev_in + rev_out)
@@ -279,6 +283,8 @@ actual_chars = len("".join(
     l.strip() for l in target_path.read_text(encoding="utf-8").splitlines()
     if l.strip() and not l.startswith("#")
 )) if target_path.exists() else draft["chars"]
+final_stage = ("reviewed" if do_review else "gate_passed") if gate_ok else "warning"
+prose_guards.save_chapter_status(cfg, volume, chapter, final_stage, gate_ok, actual_chars, target_path)
 
 ledger_path = cfg.prose_dir(volume) / "写作台账.md"
 ledger_path.parent.mkdir(parents=True, exist_ok=True)

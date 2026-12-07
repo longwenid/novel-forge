@@ -110,15 +110,15 @@ def test_budget_guard_enforcement():
 def test_plugin_neutrality_and_doc_links():
     forbidden_domain_terms = ["余烬王座", "伊恩", "克莱恩", "贝克兰德", "仙门掌教", "断梁峰"]
     stale_doc_terms = ["墨金星仪", "每 1.8 秒", "28 个纯 Python"]
-    for p in list(PLUGIN_ROOT.rglob("*.py")) + list(PLUGIN_ROOT.rglob("*.md")):
-        if p.name == "test_invariants.py":
+    scan_files = list(PLUGIN_ROOT.rglob("*.py")) + list(PLUGIN_ROOT.rglob("*.md")) + [PLUGIN_ROOT / "plugin.json"]
+    for p in scan_files:
+        if not p.exists() or p.name == "test_invariants.py":
             continue
         txt = p.read_text(encoding="utf-8", errors="replace")
         for term in forbidden_domain_terms:
             assert term not in txt, f"{p.relative_to(PLUGIN_ROOT)} 泄露领域专名：{term}"
-        if p.suffix == ".md":
-            for stale in stale_doc_terms:
-                assert stale not in txt, f"{p.relative_to(PLUGIN_ROOT)} 含已过期描述：{stale}"
+        for stale in stale_doc_terms:
+            assert stale not in txt, f"{p.relative_to(PLUGIN_ROOT)} 含已过期描述：{stale}"
     # Enforce agent-facing skill doc bloat ceiling (prevent unstructured text creep)
     skill_mds = list(SKILLS_DIR.rglob("*.md"))
     total_skill_bytes = sum(p.stat().st_size for p in skill_mds)
@@ -738,6 +738,47 @@ def test_v22_manuscript_qc_scope():
         assert {"POV_HEAD_HOP", "TELL_DONT_SHOW", "TIC_HOTSPOT"}.issubset(warn_codes), lsp_res["diagnostics"]
 
 
+def test_workflow_ast_hygiene_and_mcp_handshake():
+    """全工程防回归门控：工作流无未引用大写常量（防 REVIEWER_SYS 漏传）、WORKFLOW_LABELS 全覆盖、MCP Stdio 实时握手与版本一致。"""
+    import workshop_telemetry as wt
+    # 1. Every workflow must reference all defined UPPERCASE prompt/schema constants & register its WorkshopTracker label
+    for wf in sorted(WORKFLOWS_DIR.glob("*.py")):
+        src = wf.read_text(encoding="utf-8")
+        tree = ast.parse("async def _wf():\n" + "\n".join("    " + ln for ln in src.splitlines()), filename=str(wf))
+        assigned, loaded = set(), set()
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Name):
+                if isinstance(n.ctx, ast.Store):
+                    assigned.add(n.id)
+                elif isinstance(n.ctx, ast.Load):
+                    loaded.add(n.id)
+        unused_upper = sorted(x for x in (assigned - loaded) if x.isupper() and len(x) > 2)
+        assert not unused_upper, f"{wf.name} 存在未引用的大写常量（疑似系统提示/Schema 漏传）：{unused_upper}"
+        for m in re.finditer(r'WorkshopTracker\([^,]+,\s*["\']([a-z0-9_]+)["\']\)', src):
+            wf_key = m.group(1)
+            assert wf_key in wt.WORKFLOW_LABELS, f"{wf.name} 使用的 WorkshopTracker 标识 '{wf_key}' 未注册到 workshop_telemetry.WORKFLOW_LABELS"
+
+    # 2. Live MCP stdio JSON-RPC handshake + version consistency with plugin.json
+    plug_ver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
+    p = subprocess.Popen(
+        [sys.executable, "-X", "utf8", str(PLUGIN_ROOT / "mcp" / "workshop_mcp.py")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "ui://novel-forge/workshop.html"}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "open_workshop_dashboard", "arguments": {}}},
+    ]
+    out_raw, err_raw = p.communicate(("\n".join(json.dumps(r) for r in reqs) + "\n").encode("utf-8"), timeout=15)
+    assert p.returncode == 0 and not err_raw.strip(), f"MCP 异常退出/stderr：{err_raw.decode('utf-8', 'replace')}"
+    resps = {r["id"]: r["result"] for r in (json.loads(x) for x in out_raw.decode("utf-8").splitlines() if x.strip())}
+    assert resps[1]["serverInfo"]["version"] == plug_ver, (resps[1]["serverInfo"], plug_ver)
+    assert "open_workshop_dashboard" in [t["name"] for t in resps[2]["tools"]]
+    assert "btn-v2-topo" in resps[3]["contents"][0]["text"]
+    assert "structuredContent" in resps[4] and "v2" in resps[4]["structuredContent"]
+
+
 def main():
     tests = [
         test_python_compile,
@@ -753,6 +794,7 @@ def main():
         test_v2_living_artifacts_and_release_integration,
         test_v21_six_node_loop_and_retcon_branch,
         test_v22_manuscript_qc_scope,
+        test_workflow_ast_hygiene_and_mcp_handshake,
     ]
     for fn in tests:
         fn()

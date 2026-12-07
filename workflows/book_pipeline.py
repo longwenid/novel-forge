@@ -370,7 +370,7 @@ if do_write_prose:
                     f"卷{vcn}第{ch}章机械自检未过（第{r_i}轮）：\n{err_s[:1300]}{ctx_hint}\n仅用 edit_file 局部修改 `{target_path.as_posix()}` 清零后 finish。",
                     schema=DRAFT_SCHEMA,
                 )
-                tracker.record_llm_call(writer_model, wt.estimate_tokens(err_s[:1300] + ctx_hint) + 1800, 480, volume=v, chapter=ch)
+                tracker.record_llm_call(cur_writer_model, wt.estimate_tokens(err_s[:1300] + ctx_hint) + 1800, 480, volume=v, chapter=ch)
                 if target_path.exists():
                     prose_guards.strip_end_state_from_file(target_path)
                 gate_ok, gd = run_gate()
@@ -386,6 +386,7 @@ if do_write_prose:
                 pchars_now = len(target_path.read_text(encoding="utf-8")) if target_path.exists() else draft.get("chars", 3000)
                 tracker.update_chapter(v, ch, review_pack_chars=rpack_chars)
                 rv = await agent(
+                    REVIEWER_SYS + "\n\n"
                     f"阅读 `{rpack.as_posix()}` 与 `{target_path.as_posix()}`，返回 {{verdict, findings}}。",
                     schema=REVIEW_SCHEMA,
                     role=f"Reviewer v{v}-ch{ch}",
@@ -400,7 +401,7 @@ if do_write_prose:
                         f"审稿必改项：{f_js}\n仅用 edit_file 局部修订 `{target_path.as_posix()}` 后 finish。",
                         schema=DRAFT_SCHEMA,
                     )
-                    tracker.record_llm_call(writer_model, wt.estimate_tokens(f_js) + 2100, 560, volume=v, chapter=ch)
+                    tracker.record_llm_call(cur_writer_model, wt.estimate_tokens(f_js) + 2100, 560, volume=v, chapter=ch)
                     if target_path.exists():
                         prose_guards.strip_end_state_from_file(target_path)
                     gate_ok, gd = run_gate()

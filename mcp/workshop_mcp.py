@@ -2,9 +2,9 @@
 """Novel Forge Antigravity 原生 MCP App 服务器（零第三方依赖，纯 Python stdlib stdio JSON-RPC 2.0）。
 
 特性与极低 Token 设计：
-1. 对模型仅暴露 1 个极简工具 `open_workshop_dashboard`（支持 aux_pane 侧栏 + global 左侧栏入口，启动工作流后调用即可在 Antigravity 内直接弹出 Three.js 3D 工坊看板）；
-2. 看板内部通过 `visibility: ["app"]` 隐藏工具 `get_workshop_state` 每 1.5s 实时拉取 `workshop-state.json`（对模型完全不可见，0 Token 实时刷新！）；
-3. UI 资源 `ui://novel-forge/workshop.html`（MIME: `text/html;profile=mcp-app`）为单文件离线自包含 Three.js + `@modelcontextprotocol/ext-apps` 产物，无外网 CDN 依赖，不进入对话轨迹（0 Token）。
+1. 对模型仅暴露 1 个极简工具 `open_workshop_dashboard`（支持 aux_pane 侧栏 + global 左侧栏入口，启动工作流后调用即可在 Antigravity 内直接弹出像素编辑部 3D 工坊与 v2 拓扑看板）；
+2. 看板内部通过 `visibility: ["app"]` 隐藏工具 `get_workshop_state` 实时拉取 `workshop-state.json`（对模型完全不可见，0 Token 实时刷新！）；
+3. UI 资源 `ui://novel-forge/workshop.html`（MIME: `text/html;profile=mcp-app`）为单文件离线自包含产物，无外网 CDN 依赖，不进入对话轨迹（0 Token）。
 """
 import json
 import os
@@ -95,8 +95,8 @@ TOOLS = [
         "name": "open_workshop_dashboard",
         "title": "工坊看板",
         "description": (
-            "打开并刷新 Novel Forge Three.js 3D 交互式工坊看板（显示当前工作流进度、全书卷章整体进度与分层 Token 消耗/省耗）。"
-            "启动 write_chapter / write_volume / volume_outline_check / consistency_audit / book_pipeline 后立即调用本工具向用户展示实时看板。"
+            "打开并刷新 Novel Forge 像素编辑部 3D 实时工坊与 v2 拓扑看板（显示当前工作流进度、全书卷章整体进度、分层 Token 消耗/省耗与 v2 六模块因果闭环）。"
+            "启动 write_chapter / write_volume / volume_outline_check / consistency_audit / manuscript_audit / book_pipeline 后立即调用本工具向用户展示实时看板。"
         ),
         "inputSchema": {
             "type": "object",
@@ -141,7 +141,7 @@ RESOURCES = [
     {
         "uri": APP_URI,
         "name": "Novel Forge 工坊看板",
-        "description": "Three.js 3D 墨金星仪工坊进度与 Token 消耗实时看板",
+        "description": "像素编辑部 3D 实时工坊、v2 六模块拓扑与 Token 消耗看板",
         "mimeType": "text/html;profile=mcp-app",
         "_meta": {"ui": {"prefersBorder": False}},
     }
@@ -161,7 +161,7 @@ def _handle_request(req: dict):
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "novel-forge-workshop", "version": "1.1.0"},
+                "serverInfo": {"name": "novel-forge-workshop", "version": "2.2.1"},
             },
         }
     if method == "notifications/initialized" or method.startswith("notifications/"):

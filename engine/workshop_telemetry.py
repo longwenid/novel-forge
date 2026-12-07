@@ -7,7 +7,7 @@
    即使在工作流开跑前或跨会话续跑时也能精准还原全书整体进度；
 3. 记录当前工作流运行进度（阶段步进、活跃卷/章、活跃角色与模型分级、耗时与 ETA）以及
    本次/累计 Token 消耗与省耗对比（按 0-Token Python / flash_lite / flash / inherit 分层核算）；
-4. 自动同步渲染离线自包含 Three.js 看板快照 `<reports_dir>/workshop-dashboard.html`。
+4. 自动同步渲染离线自包含像素编辑部 3D 实时工坊与 v2 拓扑看板快照 `<reports_dir>/workshop-dashboard.html`。
 """
 import argparse
 import copy
@@ -40,6 +40,7 @@ WORKFLOW_LABELS = {
     "write_volume": "整卷循环写稿",
     "volume_outline_check": "卷级大纲全面体检",
     "consistency_audit": "跨卷一致性与雷区体检",
+    "manuscript_audit": "完本全书 Map-Reduce 质检",
     "book_pipeline": "多卷完本总流水线",
     "idle": "工坊待命中",
 }

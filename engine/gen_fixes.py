@@ -288,8 +288,24 @@ def main():
     p.add_argument("--volume", type=int, required=True)
     p.add_argument("--chapters", nargs="+", type=int, required=True)
 
-    a = ap.parse_args()
-    cfg = load_config(a.project)
+    # Allow --project before OR after subcommand (matching ctx.py and book_pipeline.py callers)
+    argv = sys.argv[1:]
+    proj = None
+    cleaned = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--project" and i + 1 < len(argv):
+            proj = argv[i + 1]
+            i += 2
+        elif argv[i].startswith("--project="):
+            proj = argv[i].split("=", 1)[1]
+            i += 1
+        else:
+            cleaned.append(argv[i])
+            i += 1
+
+    a = ap.parse_args(cleaned)
+    cfg = load_config(proj or a.project)
     {"cast": cmd_cast, "date": cmd_date, "hook": cmd_hook, "split-sents": cmd_split_sents, "probe": cmd_probe}[a.cmd](a, cfg)
 
 

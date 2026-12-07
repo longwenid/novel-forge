@@ -158,13 +158,42 @@ def _default_state(project_root=""):
     }
 
 
-def _atomic_write_json(path: Path, data: dict):
+def atomic_replace_text(path: Path, text: str, retries: int = 8):
+    """Windows/POSIX 并发安全的原子写盘（MCP 实时轮询并发读句柄时自动短暂退避重试，绝不击穿主工作流）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{time.monotonic_ns() % 1000000}.tmp")
+    try:
+        with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        for attempt in range(max(1, retries)):
+            try:
+                os.replace(tmp, path)
+                return True
+            except PermissionError:
+                if attempt + 1 < retries:
+                    time.sleep(0.015 * (attempt + 1))
+                else:
+                    # 最终退回原地覆写（共享读句柄下 Windows 允许覆盖打开或容忍本次瞬时丢帧，绝不炸停工作流）
+                    try:
+                        with io.open(path, "w", encoding="utf-8", newline="\n") as f:
+                            f.write(text)
+                        return True
+                    except OSError:
+                        return False
+            except OSError:
+                return False
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    return False
+
+
+def _atomic_write_json(path: Path, data: dict):
     text = json.dumps(data, ensure_ascii=False, indent=2)
-    with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    atomic_replace_text(path, text)
 
 
 def _count_prose_chars(fp: Path):

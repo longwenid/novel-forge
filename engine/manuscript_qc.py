@@ -135,12 +135,16 @@ def _split_single_manuscript(path: Path) -> list:
 
     def _flush():
         nonlocal cur_ch, cur_title, cur_buf
-        if cur_ch is None and not any(x.strip() for x in cur_buf):
+        if cur_ch is None:
+            cur_buf = []
             return
         raw = "\n".join(cur_buf).strip()
         if not raw:
+            cur_buf = []
             return
         raw_lines, body_paras = _clean_body_lines(raw)
+        if body_paras and CHAPTER_HEAD_RE.match(body_paras[0]):
+            body_paras = body_paras[1:]
         ch_num = cur_ch if cur_ch is not None else (len(chapters) + 1)
         chapters.append({
             "global_idx": len(chapters) + 1,

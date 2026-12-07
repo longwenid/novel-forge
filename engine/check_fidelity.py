@@ -75,6 +75,7 @@ def main():
     ap.add_argument("--lo", type=int, default=1)
     ap.add_argument("--hi", type=int, default=None)
     ap.add_argument("--start-year", type=int, default=None)
+    ap.add_argument("--strict", action="store_true", help="将剧情超长句与迫使/使得也计入非零退出码")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
 
@@ -130,10 +131,13 @@ def main():
         long_total += len(longs)
         shi_total += len(SHI.findall(plot))
 
-    clean = (not missing) and all(v == 0 for v in stat.values()) and long_total == 0 and shi_total == 0
+    structural_drift = bool(missing) or any(v > 0 for v in stat.values())
+    clean = (not structural_drift) and long_total == 0 and shi_total == 0
+    exit_code = 2 if (structural_drift or (a.strict and not clean)) else 0
     if a.json:
         print(json.dumps({
             "clean": clean,
+            "structural_drift": structural_drift,
             "checked": len(todo),
             "missing": missing,
             "stat": stat,
@@ -142,7 +146,7 @@ def main():
             "over_chaps": over_chaps[:10],
             "items": items[:60],
         }, ensure_ascii=False, indent=1))
-        return
+        sys.exit(exit_code)
 
     for it in items:
         print(it)
@@ -150,6 +154,7 @@ def main():
     print("告警章数：%s" % stat)
     print("剧情单句超 %d 字：共 %d 句，分布在 %d 章" % (max_sent, long_total, len(over_chaps)))
     print("「迫使／使得」命中：%d 处" % shi_total)
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

@@ -779,6 +779,80 @@ def test_workflow_ast_hygiene_and_mcp_handshake():
     assert "structuredContent" in resps[4] and "v2" in resps[4]["structuredContent"]
 
 
+def test_e2e_discovered_regressions():
+    """锁定端到端实测发现的 5 项真实工程缺陷回归防线。"""
+    import manuscript_qc as mqc
+    import workshop_telemetry as wt
+
+    def _run(cmd):
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        return r.returncode, r.stdout.decode("utf-8", "replace")
+
+    # 1. book_pipeline.py 调用 check_arch.py 必须携带 --volume
+    bp_src = (WORKFLOWS_DIR / "book_pipeline.py").read_text(encoding="utf-8")
+    assert 'check_arch.py", ["--project", str(project_root), "--volume", str(v)' in bp_src, (
+        "book_pipeline.py 调用 check_arch.py 漏传 --volume 参数"
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        tp = Path(td)
+        # 2. 独立 .txt 切分器必须忽略开篇书名/版本横幅，且正文净字数不含纯文本章标题行
+        banner_txt = tp / "exported_novel.txt"
+        body1 = "清晨浓雾漫过码头青石阶。" * 100
+        body2 = "夜色渐深灯塔微光掠过水面。" * 100
+        banner_txt.write_text(
+            "《测试导出书》\n版本：v1.0.0  总章数：2  总字数：2,400\n========================================\n\n"
+            "=== 第一卷 ===\n\n第 1 章 初遇\n\n" + body1 + "\n\n第 2 章 追踪\n\n" + body2 + "\n",
+            encoding="utf-8",
+        )
+        chs = mqc._split_single_manuscript(banner_txt)
+        assert len(chs) == 2, f"横幅被误拆为伪章：{len(chs)}"
+        assert chs[0]["chapter"] == 1 and chs[0]["chars"] == len(body1), (chs[0]["chapter"], chs[0]["chars"], len(body1))
+        assert chs[1]["chapter"] == 2 and chs[1]["chars"] == len(body2), (chs[1]["chapter"], chs[1]["chars"], len(body2))
+
+        # 3. workshop_telemetry.atomic_replace_text 正常写入并清理临时文件
+        st_path = tp / "workshop-state.json"
+        assert wt.atomic_replace_text(st_path, '{"ok": true}') is True
+        assert json.loads(st_path.read_text(encoding="utf-8"))["ok"] is True
+        assert not list(tp.glob("*.tmp")), "atomic_replace_text 残留 .tmp 文件"
+
+        # 4. check_fidelity.py 发现钩子/结构偏差时必须返回非零退出码；gen_fixes.py 必须支持子命令后置 --project；apply_fixes.py 支持 UTF-8-SIG + --dry-run
+        proj = tp / "proj"
+        rc_i, out_i = _run([sys.executable, str(ENGINE_DIR / "init_project.py"), "--project", str(proj), "--title", "回归测", "--protagonist", "甲", "--volumes", "1", "--acts", "1", "--chapters-per-act", "1", "--force"])
+        assert rc_i == 0, out_i
+        arch = proj / "work" / "vol1" / "arch" / "卷一架构.md"
+        arch.parent.mkdir(parents=True, exist_ok=True)
+        arch.write_text(
+            "# 第一卷架构\n\n## 二 章位表\n\n"
+            "| 章 | 章名 | 日期 | 地点 | 在场人物 | 事件 | 线索 | 章末钩子 | 标记 |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+            "| 1 | 开端（终章） | 2025-01-01 | 港口 | 甲 | 事件摘要 | S1埋 | 正确钩子句落地。 | 终章 |\n",
+            encoding="utf-8",
+        )
+        act1 = proj / "work" / "vol1" / "parts" / "act1.md"
+        act1.parent.mkdir(parents=True, exist_ok=True)
+        act1.write_text(
+            "# 第1幕「起」逐章细纲（第 1—1 章）\n\n### 第 1 章《开端》（终章）\n\n"
+            "- **时间地点**：2025-01-01｜港口\n- **在场人物**：甲\n- **剧情**：测试剧情。\n"
+            "- **线索**：（线：甲）S1埋\n- **人物状态**：正常\n- **章末钩子**：偏离的错误钩子。\n\n## 撰写备注\n\n无分歧\n",
+            encoding="utf-8",
+        )
+        rc_f1, out_f1 = _run([sys.executable, str(ENGINE_DIR / "check_fidelity.py"), "--project", str(proj), "--volume", "1"])
+        assert rc_f1 == 2, f"check_fidelity 钩子偏差应返回 exit=2，实际 {rc_f1}: {out_f1}"
+
+        order = proj / "work" / "vol1" / "_fix.py"
+        rc_g, out_g = _run([sys.executable, str(ENGINE_DIR / "gen_fixes.py"), "hook", "--project", str(proj), "--volume", "1", "--out", str(order)])
+        assert rc_g == 0 and order.exists(), f"gen_fixes 后置 --project 失败：{out_g}"
+        # 故意写入 UTF-8 BOM 测试 apply_fixes UTF-8-SIG 容错 + --dry-run
+        order.write_text("\ufeff" + order.read_text(encoding="utf-8"), encoding="utf-8")
+        rc_d, out_d = _run([sys.executable, str(ENGINE_DIR / "apply_fixes.py"), str(order), "--project", str(proj), "--dry-run"])
+        assert rc_d == 0 and "空跑" in out_d, out_d
+        rc_a, out_a = _run([sys.executable, str(ENGINE_DIR / "apply_fixes.py"), str(order), "--project", str(proj), "--apply"])
+        assert rc_a == 0, out_a
+        rc_f2, out_f2 = _run([sys.executable, str(ENGINE_DIR / "check_fidelity.py"), "--project", str(proj), "--volume", "1"])
+        assert rc_f2 == 0, f"修单后 check_fidelity 应返回 exit=0，实际 {rc_f2}: {out_f2}"
+
+
 def main():
     tests = [
         test_python_compile,
@@ -795,6 +869,7 @@ def main():
         test_v21_six_node_loop_and_retcon_branch,
         test_v22_manuscript_qc_scope,
         test_workflow_ast_hygiene_and_mcp_handshake,
+        test_e2e_discovered_regressions,
     ]
     for fn in tests:
         fn()

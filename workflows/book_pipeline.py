@@ -173,7 +173,7 @@ if do_outline_qc:
     for v in vol_list:
         arch_p = cfg.volume_arch_path(v)
         if arch_p.exists():
-            rc_a, out_a = run_py(engine / "check_arch.py", ["--project", str(project_root), str(arch_p)], project_root)
+            rc_a, out_a = run_py(engine / "check_arch.py", ["--project", str(project_root), "--volume", str(v), str(arch_p)], project_root)
             rc_as, out_as = run_py(engine / "check_arch_series.py", ["--project", str(project_root), "--volume", str(v)], project_root)
             tracker.record_zero_op(2)
             s1_sections.append((f"check_arch v{v}", rc_a, out_a))

@@ -45,10 +45,7 @@ def render_dashboard_html(cfg, state: dict = None) -> Path:
         html = tpl.replace(STATE_PLACEHOLDER, payload, 1)
     else:
         html = tpl
-    tmp = out_path.with_suffix(".html.tmp")
-    with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(html)
-    os.replace(tmp, out_path)
+    wt.atomic_replace_text(out_path, html)
     return out_path
 
 

@@ -64,15 +64,18 @@ def main():
     ap.add_argument("fixes")
     ap.add_argument("--project", default=None)
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="仅预演不写盘（默认行为，显式传参时优先于 --apply）")
     ap.add_argument("--backup", help="改前备份标签（写入配置中的 backups_dir）")
     ap.add_argument("--allow-readonly", action="store_true", help="显式解除权威只读红线（默认禁止修改总纲/串联总表/口径裁定/参照包）")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
+    if a.dry_run:
+        a.apply = False
 
     cfg = load_config(a.project)
     fixlib.bind_config(cfg)
     ns = {}
-    with io.open(a.fixes, encoding="utf-8") as f:
+    with io.open(a.fixes, encoding="utf-8-sig") as f:
         exec(compile(f.read(), a.fixes, "exec"), ns)
 
     ch, gl = ns.get("CH", []), ns.get("GL", [])

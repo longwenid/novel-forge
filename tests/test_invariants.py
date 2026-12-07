@@ -238,12 +238,38 @@ def test_end_to_end_release_pipeline():
         assert r_pub.returncode == 0 and pub["published"] and pub["qc_passed"], pub
         md_p = root / pub["markdown"]
         txt_p = root / pub["txt"]
+        epub_p = root / pub["epub"]
         man_p = root / pub["manifest"]
-        assert md_p.exists() and txt_p.exists() and man_p.exists()
+        assert md_p.exists() and txt_p.exists() and epub_p.exists() and man_p.exists()
         assert "END_STATE" not in md_p.read_text(encoding="utf-8")
         assert "END_STATE" not in txt_p.read_text(encoding="utf-8")
+        # Verify EPUB 3 zip structure (mimetype first & uncompressed + container + opf + nav + chapters)
+        import zipfile
+        with zipfile.ZipFile(epub_p, "r") as zf:
+            names = zf.namelist()
+            assert names[0] == "mimetype" and zf.getinfo("mimetype").compress_type == zipfile.ZIP_STORED
+            assert "META-INF/container.xml" in names and "OEBPS/content.opf" in names and "OEBPS/nav.xhtml" in names
+            assert "OEBPS/ch0001.xhtml" in names and "OEBPS/ch0002.xhtml" in names
         man = json.loads(man_p.read_text(encoding="utf-8"))
-        assert man["total_chapters"] == 2 and man["qc_passed"] is True and len(man["artifacts"]["txt"]["sha256"]) == 64
+        assert man["total_chapters"] == 2 and man["qc_passed"] is True
+        assert len(man["artifacts"]["txt"]["sha256"]) == 64 and len(man["artifacts"]["epub"]["sha256"]) == 64
+
+        # 3. Verify chapter state machine resume (partial draft NOT skipped; reviewed IS skipped) & climax_ranges
+        import prose_guards
+        cfg_obj = config_loader.load_config(str(root))
+        assert not prose_guards.is_chapter_completed(cfg_obj, 1, 1, ch1, require_review=True)
+        prose_guards.save_chapter_status(cfg_obj, 1, 1, "drafted", False, 2400, ch1)
+        assert not prose_guards.is_chapter_completed(cfg_obj, 1, 1, ch1, require_review=True)
+        prose_guards.save_chapter_status(cfg_obj, 1, 1, "gate_passed", True, 2400, ch1)
+        assert prose_guards.is_chapter_completed(cfg_obj, 1, 1, ch1, require_review=False)
+        assert not prose_guards.is_chapter_completed(cfg_obj, 1, 1, ch1, require_review=True)
+        prose_guards.save_chapter_status(cfg_obj, 1, 1, "reviewed", True, 2400, ch1)
+        assert prose_guards.is_chapter_completed(cfg_obj, 1, 1, ch1, require_review=True)
+
+        assert config_loader.validate_config({"budget": {"climax_ranges": {"1": [[1, 3], [58, 60]]}}}) == []
+        assert len(config_loader.validate_config({"budget": {"climax_ranges": {"1": [[10, 5]]}}})) == 1
+        cfg_obj.budget["climax_ranges"] = {"1": [[1, 3]]}
+        assert prose_guards.is_climax_chapter(cfg_obj, 1, 2) and not prose_guards.is_climax_chapter(cfg_obj, 1, 5)
 
 
 def main():

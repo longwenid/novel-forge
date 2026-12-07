@@ -77,11 +77,15 @@ do_write_prose = args.get("write_prose", True) is not False
 do_final_qc = args.get("final_qc", True) is not False
 do_publish = args.get("publish", True) is not False
 strict_gates = bool(args.get("strict_gates", False))
+auto_fix_outline = args.get("auto_fix_outline", True) is not False
+auto_repair_final = args.get("auto_repair_final", True) is not False
 force_publish = bool(args.get("force_publish", False))
 release_version = str(args.get("release_version") or "v1.0.0")
 cont_interval = int(args.get("continuity_interval", cfg.budget.get("continuity_audit_interval", 10)))
 writer_model = args.get("writer_model") or cfg.budget.get("writer_model", "inherit")
+climax_model = args.get("climax_model") or cfg.budget.get("climax_model", "pro")
 reviewer_model = args.get("reviewer_model") or cfg.budget.get("reviewer_model", "inherit")
+act_review_model = args.get("act_review_model") or cfg.budget.get("act_review_model", "flash")
 reports_dir = cfg.path("reports_dir")
 reports_dir.mkdir(parents=True, exist_ok=True)
 
@@ -215,8 +219,21 @@ if do_detail_qc:
         ol_p = cfg.volume_outline_path(v)
         if ol_p.exists():
             rc_fid, out_fid = run_py(engine / "check_fidelity.py", ["--project", str(project_root), "--volume", str(v)], project_root)
+            tracker.record_zero_op(1)
+            if rc_fid != 0 and auto_fix_outline and parts_dir.exists() and list(parts_dir.glob("act*.md")):
+                # 0-Token 自动机械自愈（日期年份 + 钩子对齐）
+                for mode in ("date", "hook"):
+                    order_p = cfg.volume_work_dir(v) / f"_auto_{mode}_fixes.py"
+                    rc_gf, _ = run_py(engine / "gen_fixes.py", [mode, "--project", str(project_root), "--volume", str(v), "--out", str(order_p)], project_root)
+                    if rc_gf == 0 and order_p.exists():
+                        rc_af, out_af = run_py(engine / "apply_fixes.py", [str(order_p), "--project", str(project_root), "--apply", "--backup", f"auto-s2-{mode}"], project_root)
+                        tracker.record_zero_op(2)
+                        s2_sections.append((f"auto-fix {mode} v{v}", rc_af, out_af))
+                run_py(engine / "finalize_volume.py", ["--project", str(project_root), "--volume", str(v)], project_root)
+                rc_fid, out_fid = run_py(engine / "check_fidelity.py", ["--project", str(project_root), "--volume", str(v)], project_root)
+                tracker.record_zero_op(2)
             rc_aud, out_aud = run_py(engine / "ctx.py", ["--project", str(project_root), "audit", "--volume", str(v)], project_root)
-            tracker.record_zero_op(2)
+            tracker.record_zero_op(1)
             s2_sections.append((f"check_fidelity v{v}", rc_fid, out_fid))
             s2_sections.append((f"ctx audit v{v}", rc_aud, out_aud))
             if rc_fid != 0:
@@ -263,14 +280,16 @@ if do_write_prose:
             if ch not in o.chapters:
                 continue
             existing = ctx_prose_review.find_prose_file(cfg, v, ch)
-            if existing and existing.exists():
+            if prose_guards.is_chapter_completed(cfg, v, ch, existing, require_review=do_review):
                 v_skipped += 1
                 tracker.state["active_run"]["run_completed"] = int(tracker.state["active_run"].get("run_completed", 0)) + 1
                 tracker.record_zero_op(1)
                 tracker.flush(render_html=False)
                 continue
             ch_meta = o.chapters[ch]
-            tracker.set_phase(3, f"卷{vcn} ch{ch:03d} 写稿", role="Python 打包引擎", model="0-token", volume=v, chapter=ch, chapter_title=ch_meta["name"])
+            is_climax = prose_guards.is_climax_chapter(cfg, v, ch)
+            cur_writer_model = climax_model if is_climax else writer_model
+            tracker.set_phase(3, f"卷{vcn} ch{ch:03d} {'高潮精写' if is_climax else '写稿'}", role="Python 打包引擎", model="0-token", volume=v, chapter=ch, chapter_title=ch_meta["name"])
             tracker.update_chapter(v, ch, status="packing", title=ch_meta["name"])
             rc, out_p = run_py(engine / "ctx.py", ["--project", str(project_root), "chapter", "--volume", str(v), "--chapter", str(ch)], project_root)
             tracker.record_zero_op(1)
@@ -278,29 +297,30 @@ if do_write_prose:
                 log(f"卷{vcn} ch{ch} 章包失败：{out_p}")
                 tracker.update_chapter(v, ch, status="warning", gate="章包失败")
                 continue
-            if writer is None or in_batch >= batch:
+            if writer is None or in_batch >= batch or is_climax:
                 if writer is not None:
                     del writer
                 b_idx += 1
                 in_batch = 0
-                writer = agent(WRITER_SYS, role=f"Writer v{v}-b{b_idx}", model=writer_model)
+                writer = agent(WRITER_SYS, role=f"Writer v{v}-{'climax' if is_climax else 'b' + str(b_idx)}", model=cur_writer_model)
 
             target_path = cfg.prose_file_path(v, ch, ch_meta["name"])
             pack_path = cfg.volume_work_dir(v) / "ctx" / f"ch{ch:03d}.md"
             pack_chars = len(pack_path.read_text(encoding="utf-8")) if pack_path.exists() else 0
             tracker.update_chapter(v, ch, status="drafting", pack_chars=pack_chars, cache_hit=("命中增量缓存" in out_p))
-            tracker.set_phase(3, f"卷{vcn} ch{ch:03d} 写稿", role=f"Writer v{v}-b{b_idx}", model=writer_model, volume=v, chapter=ch, chapter_title=ch_meta["name"])
+            tracker.set_phase(3, f"卷{vcn} ch{ch:03d} {'高潮精写' if is_climax else '写稿'}", role=f"Writer v{v}-{'climax' if is_climax else 'b' + str(b_idx)}", model=cur_writer_model, volume=v, chapter=ch, chapter_title=ch_meta["name"])
             draft = await writer(
                 f"阅读 `{pack_path.as_posix()}`，将第 {ch} 章正文写入 `{target_path.as_posix()}`（首行 `# 第 {ch} 章 {ch_meta['name']}`），直接 finish。",
                 schema=DRAFT_SCHEMA,
             )
             in_batch += 1
-            tracker.record_llm_call(writer_model, wt.estimate_tokens(pack_chars) + 650 + (in_batch - 1) * 1400, wt.estimate_tokens(draft.get("chars", 3000)) + 260, volume=v, chapter=ch)
+            tracker.record_llm_call(cur_writer_model, wt.estimate_tokens(pack_chars) + 650 + (in_batch - 1) * 1400, wt.estimate_tokens(draft.get("chars", 3000)) + 260, volume=v, chapter=ch)
 
             extracted_es = prose_guards.strip_end_state_from_file(target_path) if target_path.exists() else ""
             es_text = (draft.get("end_state") or "").strip() or extracted_es
             if es_text:
                 prose_guards.save_end_state(cfg, v, ch, es_text)
+            prose_guards.save_chapter_status(cfg, v, ch, "drafted", False, draft.get("chars", 0), target_path)
 
             tracker.set_phase(4, f"卷{vcn} ch{ch:03d} 门控/审稿", role="Python 机械门", model="0-token", volume=v, chapter=ch)
             tracker.update_chapter(v, ch, status="gate", chars=draft.get("chars", 0))
@@ -369,6 +389,12 @@ if do_write_prose:
                     gate_ok, gd = run_gate()
 
             chars = len("".join(l.strip() for l in target_path.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#"))) if target_path.exists() else draft["chars"]
+            final_stage = ("reviewed" if do_review else "gate_passed") if gate_ok else "warning"
+            prose_guards.save_chapter_status(cfg, v, ch, final_stage, gate_ok, chars, target_path)
+            if is_climax and writer is not None:
+                del writer
+                writer = None
+                in_batch = 0
             v_rows.append(dict(ch=ch, chars=chars, gate="清零" if gate_ok else "残留", verdict=verdict[:26], findings=len(findings), path=cfg.rel_posix(target_path)))
             tracker.update_chapter(
                 v, ch,
@@ -386,6 +412,22 @@ if do_write_prose:
                 lo_c = max(lo, ch - cont_interval + 1)
                 tracker.record_zero_op(1)
                 run_py(engine / "ctx.py", ["--project", str(project_root), "batch-review", "--volume", str(v), "--from", str(lo_c), "--to", str(ch)], project_root)
+                bpack = cfg.volume_work_dir(v) / "ctx" / f"batch-review-ch{lo_c:03d}-{ch:03d}.md"
+                if bpack.exists():
+                    brv = await agent(
+                        f"你是每 {cont_interval} 章跨章连续性独立审稿员（不改文件）。只读 `{bpack.as_posix()}`，列出确凿跨章漂移/衔接断裂/数字矛盾项（≤5 条，无则空数组）。返回 {{verdict, findings}}。",
+                        schema=REVIEW_SCHEMA,
+                        role=f"BatchReviewer v{v}-{lo_c}-{ch}",
+                        model=act_review_model,
+                    )
+                    bpack_c = len(bpack.read_text(encoding="utf-8"))
+                    tracker.record_llm_call(act_review_model, wt.estimate_tokens(bpack_c) + 400, wt.estimate_tokens(json.dumps(brv, ensure_ascii=False)) + 150, volume=v, chapter=ch)
+                    brep = reports_dir / f"batch-review-v{v}-ch{lo_c:03d}-{ch:03d}.md"
+                    blines = [f"# 卷{vcn} ch{lo_c}–{ch} 批量连续性审读结论", "", f"- 结论：{brv.get('verdict', '')}", ""]
+                    for fi in brv.get("findings") or []:
+                        blines.append(f"- **{fi['where']}**：{fi['what']} → 建议：{fi['fix']}")
+                    brep.write_text("\n".join(blines) + "\n", encoding="utf-8", newline="\n")
+                    tracker.log_event(f"卷{vcn} ch{lo_c}-{ch} 批量复核：{len(brv.get('findings') or [])} 项", level="ok" if not brv.get("findings") else "warn", phase="批量连续性")
 
         if writer is not None:
             del writer
@@ -441,6 +483,53 @@ if do_final_qc:
         final_qc_res = json.loads(raw_fqc)
     except Exception:
         final_qc_res = {"qc_passed": rc_fqc == 0, "blocker_count": 0 if rc_fqc == 0 else 1, "raw": raw_fqc[:400]}
+
+    # Stage 4 自愈闭环：若存在可微创修复的单章机械阻塞项，自动派写手做 edit_file 定向修复（最多 2 轮）
+    if auto_repair_final and not final_qc_res.get("qc_passed"):
+        import re as _re
+        for rep_round in range(1, 3):
+            by_ch = {}
+            for blk in final_qc_res.get("blockers") or []:
+                m = _re.match(r"^\[卷([〇零一二三四五六七八九十百千\d]+)\s+ch(\d+)", str(blk))
+                if not m or "MISSING" in blk or "DUPS" in blk:
+                    continue
+                by_ch.setdefault((m.group(1), int(m.group(2))), []).append(blk)
+            if not by_ch:
+                break
+            repaired_any = False
+            for (vcn_k, ch_k), errs_k in list(by_ch.items())[:10]:
+                v_num = next((vv for vv in vol_list if num_to_cn(vv) == vcn_k or str(vv) == vcn_k), None)
+                if v_num is None:
+                    continue
+                pf_k = ctx_prose_review.find_prose_file(cfg, v_num, ch_k)
+                if not pf_k or not pf_k.exists():
+                    continue
+                err_txt = "\n".join(errs_k)
+                num_ctx = prose_guards.build_numbered_repair_context(pf_k, err_txt, context_radius=3, max_lines=48)
+                ctx_blk = f"\n\n涉错行带行号上下文：\n{num_ctx}" if num_ctx else ""
+                await agent(
+                    f"完本终检第 {rep_round} 轮微创自愈：请仅用 edit_file 局部修改 `{pf_k.as_posix()}` 修复以下阻塞项（不得改剧情主干，字数须在 {cfg.style.get('prose_chars_min', 2000)}–{cfg.style.get('prose_chars_max', 8000)} 之间）：\n{err_txt}{ctx_blk}",
+                    schema=DRAFT_SCHEMA,
+                    role=f"FinalRepair v{v_num}-ch{ch_k}",
+                    model=act_review_model,
+                )
+                prose_guards.strip_end_state_from_file(pf_k)
+                tracker.record_llm_call(act_review_model, wt.estimate_tokens(err_txt + ctx_blk) + 1200, 450, volume=v_num, chapter=ch_k)
+                repaired_any = True
+            if not repaired_any:
+                break
+            rc_fqc, raw_fqc = run_py(
+                engine / "publish_release.py",
+                ["--project", str(project_root), "--volumes", vol_spec, "--check-only", "--json"],
+                project_root,
+            )
+            tracker.record_zero_op(1)
+            try:
+                final_qc_res = json.loads(raw_fqc)
+            except Exception:
+                final_qc_res = {"qc_passed": rc_fqc == 0, "blocker_count": 0 if rc_fqc == 0 else 1}
+            if final_qc_res.get("qc_passed"):
+                break
     if do_snapshot:
         _, snap_out = run_py(engine / "check_series.py", ["--project", str(project_root), "--snapshot"], project_root)
         tracker.record_zero_op(1)

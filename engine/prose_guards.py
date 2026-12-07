@@ -288,3 +288,61 @@ def strip_end_state_from_file(file_path) -> str:
     cleaned = raw[:m.start()].rstrip() + "\n"
     p.write_text(cleaned, encoding="utf-8", newline="\n")
     return extracted
+
+
+def _status_path(cfg, volume: int) -> Path:
+    return cfg.volume_work_dir(volume) / "ctx" / "chapter_status.json"
+
+
+def load_chapter_status(cfg, volume: int) -> dict:
+    p = _status_path(cfg, volume)
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_chapter_status(cfg, volume: int, chapter: int, stage: str, gate_ok: bool, chars: int = 0, file_path=None):
+    """持久化单章状态机（drafted / gate_passed / reviewed / warning），防断点续跑跳过残稿。"""
+    p = _status_path(cfg, volume)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = load_chapter_status(cfg, volume)
+    mtime_ns = 0
+    if file_path and Path(file_path).exists():
+        try:
+            mtime_ns = Path(file_path).stat().st_mtime_ns
+        except OSError:
+            pass
+    data[str(chapter)] = {
+        "stage": str(stage),
+        "gate_ok": bool(gate_ok),
+        "chars": int(chars),
+        "mtime_ns": mtime_ns,
+    }
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+
+def is_chapter_completed(cfg, volume: int, chapter: int, prose_path, require_review: bool = True) -> bool:
+    """仅当成品文件存在且状态机已确认过门（含审稿）时返回 True；拒绝把中断残稿当已完成跳过。"""
+    if not prose_path or not Path(prose_path).exists():
+        return False
+    rec = load_chapter_status(cfg, volume).get(str(chapter))
+    if not isinstance(rec, dict) or not rec.get("gate_ok"):
+        return False
+    stage = rec.get("stage", "")
+    if require_review:
+        return stage == "reviewed"
+    return stage in ("gate_passed", "reviewed")
+
+
+def is_climax_chapter(cfg, volume: int, chapter: int) -> bool:
+    """判断该卷章是否命中 budget.climax_ranges（高潮章自动切 batch=1 + climax_model）。"""
+    cr = (cfg.budget or {}).get("climax_ranges") or {}
+    ranges = cr.get(str(volume)) or cr.get(volume) or []
+    for r in ranges:
+        if isinstance(r, (list, tuple)) and len(r) == 2 and r[0] <= chapter <= r[1]:
+            return True
+    return False

@@ -14,9 +14,11 @@
 import argparse
 import datetime
 import hashlib
+import html
 import json
 import re
 import sys
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -208,6 +210,114 @@ def write_qc_reports(cfg, qc):
     return md_path, json_path
 
 
+def _build_epub3(epub_path: Path, book_title: str, version: str, now_iso: str, collected: list, total_chapters: int, total_chars: int):
+    """纯 Python 标准库零依赖编译 EPUB 3 电子书（支持微信读书/Kindle/Apple Books 直接打开）。"""
+    book_id = f"urn:uuid:novel-forge-{hashlib.sha256((book_title + version).encode('utf-8')).hexdigest()[:24]}"
+    esc_title = html.escape(book_title)
+
+    container_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">\n'
+        '  <rootfiles>\n'
+        '    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>\n'
+        '  </rootfiles>\n'
+        '</container>\n'
+    )
+    css = (
+        'body { font-family: "Songti SC", "SimSun", serif; line-height: 1.85; margin: 1.2em; color: #1f2328; }\n'
+        'h1, h2 { font-weight: 700; margin: 1.2em 0 0.8em; }\n'
+        'p { text-indent: 2em; margin: 0.55em 0; }\n'
+        '.meta { text-indent: 0; color: #57606a; font-size: 0.9em; }\n'
+    )
+    cover_xhtml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE html>\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN">\n'
+        f'<head><title>{esc_title}</title><link rel="stylesheet" type="text/css" href="style.css"/></head>\n'
+        '<body>\n'
+        f'  <h1>{esc_title}</h1>\n'
+        f'  <p class="meta">版本：{html.escape(version)} ｜ 总章数：{total_chapters} ｜ 总字数：{total_chars:,}</p>\n'
+        f'  <p class="meta">发布时间：{html.escape(now_iso)}</p>\n'
+        '</body></html>\n'
+    )
+
+    manifest_items = [
+        '    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
+        '    <item id="css" href="style.css" media-type="text/css"/>',
+        '    <item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>',
+    ]
+    spine_items = ['    <itemref idref="cover"/>']
+    nav_lis = []
+    chap_files = []
+    seq = 0
+    for vol in collected:
+        vol_label = f"第{vol['volume_cn']}卷"
+        vol_sub = []
+        for c in vol["chapters"]:
+            seq += 1
+            cid = f"ch{seq:04d}"
+            fname = f"{cid}.xhtml"
+            manifest_items.append(f'    <item id="{cid}" href="{fname}" media-type="application/xhtml+xml"/>')
+            spine_items.append(f'    <itemref idref="{cid}"/>')
+            esc_ct = html.escape(c["title"])
+            vol_sub.append(f'        <li><a href="{fname}">{esc_ct}</a></li>')
+            p_tags = "\n".join(f"  <p>{html.escape(p)}</p>" for p in c["paras"])
+            xhtml = (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<!DOCTYPE html>\n'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN">\n'
+                f'<head><title>{esc_ct}</title><link rel="stylesheet" type="text/css" href="style.css"/></head>\n'
+                '<body>\n'
+                f'  <h2>{esc_ct}</h2>\n'
+                f'{p_tags}\n'
+                '</body></html>\n'
+            )
+            chap_files.append((f"OEBPS/{fname}", xhtml))
+        if vol_sub:
+            first_href = f"ch{seq - len(vol_sub) + 1:04d}.xhtml"
+            nav_lis.append(
+                f'      <li><a href="{first_href}">{html.escape(vol_label)}</a>\n'
+                f'        <ol>\n' + "\n".join(vol_sub) + '\n        </ol>\n      </li>'
+            )
+
+    nav_xhtml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE html>\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh-CN">\n'
+        f'<head><title>目录 - {esc_title}</title><link rel="stylesheet" type="text/css" href="style.css"/></head>\n'
+        '<body>\n'
+        '  <nav epub:type="toc" id="toc">\n'
+        '    <h1>目录</h1>\n'
+        '    <ol>\n' + "\n".join(nav_lis) + '\n    </ol>\n'
+        '  </nav>\n'
+        '</body></html>\n'
+    )
+    content_opf = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">\n'
+        '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
+        f'    <dc:identifier id="bookid">{book_id}</dc:identifier>\n'
+        f'    <dc:title>{esc_title}</dc:title>\n'
+        '    <dc:language>zh-CN</dc:language>\n'
+        f'    <meta property="dcterms:modified">{now_iso}</meta>\n'
+        '  </metadata>\n'
+        '  <manifest>\n' + "\n".join(manifest_items) + '\n  </manifest>\n'
+        '  <spine>\n' + "\n".join(spine_items) + '\n  </spine>\n'
+        '</package>\n'
+    )
+
+    with zipfile.ZipFile(epub_path, "w") as zf:
+        # EPUB 3 spec: mimetype MUST be first entry and stored uncompressed
+        zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr("META-INF/container.xml", container_xml, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/style.css", css, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/cover.xhtml", cover_xhtml, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/nav.xhtml", nav_xhtml, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/content.opf", content_opf, compress_type=zipfile.ZIP_DEFLATED)
+        for path_in_zip, content in chap_files:
+            zf.writestr(path_in_zip, content, compress_type=zipfile.ZIP_DEFLATED)
+
+
 def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0"):
     qc, collected = run_final_qc(cfg, vol_list)
     qc_md, qc_json = write_qc_reports(cfg, qc)
@@ -247,6 +357,7 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0")
 
     md_path = rel_dir / f"{safe_title}_正式版.md"
     txt_path = rel_dir / f"{safe_title}_正式版.txt"
+    epub_path = rel_dir / f"{safe_title}_正式版.epub"
     manifest_path = rel_dir / "release-manifest.json"
 
     # Build Markdown release
@@ -286,6 +397,7 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0")
 
     md_path.write_text("\n".join(md_lines).rstrip() + "\n", encoding="utf-8", newline="\n")
     txt_path.write_text("\n".join(txt_lines).rstrip() + "\n", encoding="utf-8", newline="\n")
+    _build_epub3(epub_path, book_title, version, now_iso, collected, qc["total_chapters"], qc["total_chars"])
 
     manifest = dict(
         title=book_title,
@@ -300,6 +412,7 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0")
         artifacts={
             "markdown": {"path": cfg.rel_posix(md_path), "bytes": md_path.stat().st_size, "sha256": _sha256_file(md_path)},
             "txt": {"path": cfg.rel_posix(txt_path), "bytes": txt_path.stat().st_size, "sha256": _sha256_file(txt_path)},
+            "epub": {"path": cfg.rel_posix(epub_path), "bytes": epub_path.stat().st_size, "sha256": _sha256_file(epub_path)},
             "qc_report": {"path": cfg.rel_posix(qc_md), "sha256": _sha256_file(qc_md)},
         },
     )
@@ -315,6 +428,7 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0")
         total_chars=qc["total_chars"],
         markdown=cfg.rel_posix(md_path),
         txt=cfg.rel_posix(txt_path),
+        epub=cfg.rel_posix(epub_path),
         manifest=cfg.rel_posix(manifest_path),
         qc_report=cfg.rel_posix(qc_md),
     )
@@ -344,9 +458,9 @@ def main():
                 "通过" if res["qc_passed"] else "未通过",
                 res["total_chapters"], res["total_chars"], res["blocker_count"], res["qc_report"]))
         elif res["published"]:
-            print("正式版发布成功（%s｜%d 章｜%d 字）：\n  MD : %s\n  TXT: %s\n  清单: %s" % (
+            print("正式版发布成功（%s｜%d 章｜%d 字）：\n  MD  : %s\n  TXT : %s\n  EPUB: %s\n  清单: %s" % (
                 res["version"], res["total_chapters"], res["total_chars"],
-                res["markdown"], res["txt"], res["manifest"]))
+                res["markdown"], res["txt"], res["epub"], res["manifest"]))
         else:
             print("正式版发布被阻断（阻塞 %d 条）→ 详见 %s" % (res["blocker_count"], res["qc_report"]))
             for b in res.get("blockers", [])[:15]:

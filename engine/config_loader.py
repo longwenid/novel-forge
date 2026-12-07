@@ -172,6 +172,8 @@ DEFAULT_CONFIG = {
         "guard_max_whole_read_bytes": 25000,
         "guard_max_slice_lines": 250,
         "writer_model": "inherit",
+        "climax_model": "pro",
+        "climax_ranges": {},
         "reviewer_model": "inherit",
         "triage_model": "flash_lite",
         "act_review_model": "flash",
@@ -501,6 +503,19 @@ def validate_config(raw_cfg):
             gm = budget.get("guard_mode")
             if gm is not None and str(gm).lower() not in ("deny", "warn", "off"):
                 errors.append(f"budget.guard_mode 必须为 deny/warn/off，当前：{gm!r}")
+            cr = budget.get("climax_ranges")
+            if cr is not None:
+                if not isinstance(cr, dict):
+                    errors.append("budget.climax_ranges 必须为对象（如 {\"1\": [[1, 3], [58, 60]]}）")
+                else:
+                    for vk, ranges in cr.items():
+                        if not isinstance(ranges, list) or not all(
+                            isinstance(r, list) and len(r) == 2
+                            and all(isinstance(x, int) and not isinstance(x, bool) and x >= 1 for x in r)
+                            and r[0] <= r[1]
+                            for r in ranges
+                        ):
+                            errors.append(f"budget.climax_ranges[{vk!r}] 必须为 [[start, end], ...] 合法章号区间")
     guards = raw_cfg.get("guards")
     if guards is not None:
         if not isinstance(guards, dict):

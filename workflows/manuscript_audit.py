@@ -62,11 +62,13 @@ sys.path.insert(0, str(engine))
 from config_loader import load_config, num_to_cn  # noqa: E402
 import manuscript_qc as mqc  # noqa: E402
 import workshop_telemetry as wt  # noqa: E402
+import world_kernel as wk  # noqa: E402
 
 cfg = load_config(str(project_root))
 source_arg = args.get("source")
 vol_spec = args.get("volumes")
-chunk_chars = int(args.get("chunk_chars") or (cfg.qc or {}).get("map_chunk_chars", 50000))
+chunk_chars = int(args.get("chunk_chars") or (cfg.qc or {}).get("map_chunk_chars", 20000))
+force_map = bool(args.get("force_map", False))
 do_map_reduce = args.get("run_map_reduce", True) is not False
 do_volume_exam = args.get("run_volume_exam", True) is not False
 do_micro_polish = args.get("run_micro_polish", True) is not False
@@ -100,9 +102,9 @@ dash_path = tracker.start_run(
     run_total=6,
     phases=[
         ("0-Token 扫雷切片", "0-token"),
-        ("Map 5万字建账", map_model if do_map_reduce else "0-token"),
-        ("Reduce 对账+核实", reduce_model if do_map_reduce else "0-token"),
-        ("单卷体验+黄金三章", reduce_model if do_volume_exam else "0-token"),
+        ("Map 2万字建账", map_model if do_map_reduce else "0-token"),
+        ("Reduce+0耗检索核实", reduce_model if do_map_reduce else "0-token"),
+        ("单卷4拼体验体检", reduce_model if do_volume_exam else "0-token"),
         ("黄金10%微观精修", micro_model if do_micro_polish else "0-token"),
         ("终审汇总落盘", "0-token"),
     ],
@@ -112,18 +114,21 @@ dash_path = tracker.start_run(
 log(f"工坊看板已就绪：{cfg.rel_posix(dash_path)}")
 
 # ==============================================================================
-# Phase 1: 0-Token 全书扫雷 + 5万字确定性切片 + 校准提示词导出
+# Phase 1: 0-Token 全书扫雷 + 2万字确定性切片（含全局规范实体词典）+ 校准提示词导出
 # ==============================================================================
-phase("1. 零 Token 完本扫雷、5 万字边界切片与提示词工厂")
+phase("1. 零 Token 完本扫雷、2 万字边界切片（含规范实体词典）与提示词工厂")
 tracker.set_phase(1, "1. 0-Token 扫雷与切片", role="Python 扫雷引擎", model="0-token")
 loaded = mqc.load_manuscript_chapters(cfg, source=source_arg, volumes=vol_spec)
 chapters = loaded["chapters"]
 sweep = mqc.sweep_manuscript(cfg, source=source_arg, volumes=vol_spec, write_reports=True)
 chunks = mqc.chunk_manuscript(cfg, chapters, target_chars=chunk_chars)
+glossary_path = cfg.root / chunks["glossary_md"]
+glossary_md_text = glossary_path.read_text(encoding="utf-8") if glossary_path.exists() else ""
 prompts_info = mqc.export_qc_prompt_kit(
     cfg,
     total_chars=sweep["length"].get("stats", {}).get("total_chars", 0),
     total_chapters=len(chapters),
+    glossary_md=glossary_md_text,
 )
 tracker.record_zero_op(3)
 tracker.state["active_run"]["run_completed"] = 1
@@ -152,58 +157,70 @@ ledger_parts = []
 ledger_by_vol = defaultdict(list)
 map_cached_hits = 0
 
-if do_map_reduce and chunks["batches"]:
-    phase(f"2. Map 切片建账（共 {chunks['batch_count']} 批，每批约 {chunk_chars:,} 字，模型={map_model}，支持断点续跑）")
-    tracker.set_phase(2, f"2. Map 切片建账（{chunks['batch_count']} 批）", role="Archivist-Map", model=map_model)
+if do_map_reduce and (chunks["batches"] or wk.has_world_ledger(cfg)):
+    if wk.has_world_ledger(cfg) and not force_map and not source_arg:
+        phase("2. 原生 v2 事件流 0-Token 直出《全书状态总账》（跳过 LLM Map 反推，零失真）")
+        tracker.set_phase(2, "2. v2 事件流直出总账", role="World-Kernel 0-Token", model="0-token")
+        wl_res = mqc.export_world_ledger_as_audit_md(cfg, out_path=full_ledger_path)
+        for v_k, v_txt in (wl_res.get("vol_ledgers") or {}).items():
+            ledger_by_vol[int(v_k)].append(v_txt)
+        tracker.record_zero_op(1)
+        tracker.log_event(f"原生 v2 事件流直出总账：{wl_res.get('event_count', 0)} 条原子事件（0 Token）", level="ok", phase="Map 建账")
+    elif chunks["batches"]:
+        phase(f"2. Map 切片建账（共 {chunks['batch_count']} 批，每批约 {chunk_chars:,} 字，已注入规范实体词典，模型={map_model}，支持断点续跑）")
+        tracker.set_phase(2, f"2. Map 切片建账（{chunks['batch_count']} 批）", role="Archivist-Map", model=map_model)
 
-    to_run = []
-    batch_files_map = {}
-    for b in chunks["batches"]:
-        lpath = ledgers_dir / f"batch_{b['batch_id']:03d}_{b['sha256'][:12]}.md"
-        batch_files_map[b["batch_id"]] = lpath
-        if lpath.exists() and lpath.stat().st_size > 80:
-            map_cached_hits += 1
-        else:
-            to_run.append((b, lpath))
+        to_run = []
+        batch_files_map = {}
+        for b in chunks["batches"]:
+            lpath = ledgers_dir / f"batch_{b['batch_id']:03d}_{b['sha256'][:12]}.md"
+            batch_files_map[b["batch_id"]] = lpath
+            if lpath.exists() and lpath.stat().st_size > 80:
+                map_cached_hits += 1
+            else:
+                to_run.append((b, lpath))
 
-    if to_run:
-        # Process in parallel windows of 4 to avoid rate spikes while maximizing speed
-        for i in range(0, len(to_run), 4):
-            win = to_run[i:i + 4]
+        if to_run:
+            # Process in parallel windows of 4 to avoid rate spikes while maximizing speed
+            glossary_brief = glossary_md_text[:3200]
+            for i in range(0, len(to_run), 4):
+                win = to_run[i:i + 4]
 
-            async def _map_one(pair):
-                b_info, out_p = pair
-                prompt = (
-                    "你是一名极其严谨的小说档案管理员，负责将长篇正文转化为零遗漏的结构化状态账本（供后续全局逻辑查错）。\n"
-                    f"请读取切片文件：`{b_info['abs_path']}`（卷{b_info['start']['volume']}第{b_info['start']['chapter']}章 至 卷{b_info['end']['volume']}第{b_info['end']['chapter']}章）。\n"
-                    "核心原则：绝对忠于原文严禁脑补；每条必须标注精确章号如 `[卷1 第142章]`；忽略纯打斗水字数，只提状态变化与硬设定。\n"
-                    "输出标准 5 节 Markdown 到 ledger_markdown：\n"
-                    "### 1. 主线事件与时间线（[章号] 时间锚点｜地点｜1句话因果）\n"
-                    "### 2. 核心人物状态变更（实力/境界/职位、身体/生死、关系变动、关键道具/资产）\n"
-                    "### 3. 新抛出/被改写的核心设定（规则、限制、代价、冷却、数值）\n"
-                    "### 4. 伏笔与悬念追踪（[新埋伏笔] 与 [回收伏笔]）\n"
-                    "### 5. 本批次疑似局部异常（前后矛盾、人名笔误、时间错乱）\n"
-                    "返回 JSON {batch_range, ledger_markdown, local_anomaly_count}。"
-                )
-                res = await agent(prompt, schema=MAP_SCHEMA, role=f"Archivist-B{b_info['batch_id']:03d}", model=map_model)
-                md = f"## 批次 #{b_info['batch_id']:03d}：{res.get('batch_range', '')}\n\n" + (res.get("ledger_markdown") or "").strip() + "\n"
-                out_p.write_text(md, encoding="utf-8", newline="\n")
-                return b_info, len(md)
+                async def _map_one(pair):
+                    b_info, out_p = pair
+                    prompt = (
+                        "你是一名极其严谨的小说档案管理员，负责将长篇正文转化为零遗漏的结构化状态账本（供后续全局逻辑查错）。\n"
+                        f"请读取切片文件：`{b_info['abs_path']}`（卷{b_info['start']['volume']}第{b_info['start']['chapter']}章 至 卷{b_info['end']['volume']}第{b_info['end']['chapter']}章）。\n"
+                        "核心原则：绝对忠于原文严禁脑补；每条必须标注精确章号如 `[卷1 第142章]`；"
+                        "人物/组织/道具一律按下方【全局规范实体词典】折算为规范名（杜绝跨批别名分裂）；忽略纯打斗水字数，只提状态变化与硬设定。\n"
+                        f"\n{glossary_brief}\n\n"
+                        "输出标准 5 节 Markdown 到 ledger_markdown：\n"
+                        "### 1. 主线事件与时间线（[章号] 时间锚点｜地点｜1句话因果）\n"
+                        "### 2. 核心人物状态变更（实力/境界/职位、身体/生死、关系变动、关键道具/资产）\n"
+                        "### 3. 新抛出/被改写的核心设定（规则、限制、代价、冷却、数值）\n"
+                        "### 4. 伏笔与悬念追踪（[新埋伏笔] 与 [回收伏笔]，每条必附 `检索词: 词1/词2` 供 0-Token grep 核实）\n"
+                        "### 5. 本批次疑似局部异常（前后矛盾、人名笔误、时间错乱）\n"
+                        "返回 JSON {batch_range, ledger_markdown, local_anomaly_count}。"
+                    )
+                    res = await agent(prompt, schema=MAP_SCHEMA, role=f"Archivist-B{b_info['batch_id']:03d}", model=map_model)
+                    md = f"## 批次 #{b_info['batch_id']:03d}：{res.get('batch_range', '')}\n\n" + (res.get("ledger_markdown") or "").strip() + "\n"
+                    out_p.write_text(md, encoding="utf-8", newline="\n")
+                    return b_info, len(md)
 
-            done_win = await parallel(win, _map_one)
-            for b_info, out_len in done_win:
-                tracker.record_llm_call(map_model, wt.estimate_tokens(b_info["chars"]) + 600, wt.estimate_tokens(out_len) + 200)
+                done_win = await parallel(win, _map_one)
+                for b_info, out_len in done_win:
+                    tracker.record_llm_call(map_model, wt.estimate_tokens(b_info["chars"] + len(glossary_brief)) + 600, wt.estimate_tokens(out_len) + 200)
 
-    for b in chunks["batches"]:
-        lpath = batch_files_map[b["batch_id"]]
-        txt = lpath.read_text(encoding="utf-8") if lpath.exists() else ""
-        ledger_parts.append(txt)
-        for v_num in range(b["start"]["volume"], b["end"]["volume"] + 1):
-            ledger_by_vol[v_num].append(txt)
+        for b in chunks["batches"]:
+            lpath = batch_files_map[b["batch_id"]]
+            txt = lpath.read_text(encoding="utf-8") if lpath.exists() else ""
+            ledger_parts.append(txt)
+            for v_num in range(b["start"]["volume"], b["end"]["volume"] + 1):
+                ledger_by_vol[v_num].append(txt)
 
-    full_ledger_text = f"# 《{book_title}》全书状态总账（Map 汇总｜{len(chapters)} 章）\n\n" + "\n---\n\n".join(ledger_parts)
-    full_ledger_path.write_text(full_ledger_text, encoding="utf-8", newline="\n")
-    tracker.log_event(f"Map 建账完成：{len(chunks['batches'])} 批（缓存命中 {map_cached_hits}）→ {len(full_ledger_text):,} 字总账", level="ok", phase="Map 建账")
+        full_ledger_text = f"# 《{book_title}》全书状态总账（Map 汇总｜{len(chapters)} 章）\n\n" + "\n---\n\n".join(ledger_parts)
+        full_ledger_path.write_text(full_ledger_text, encoding="utf-8", newline="\n")
+        tracker.log_event(f"Map 建账完成：{len(chunks['batches'])} 批（缓存命中 {map_cached_hits}）→ {len(full_ledger_text):,} 字总账", level="ok", phase="Map 建账")
 tracker.state["active_run"]["run_completed"] = 2
 
 # ==============================================================================
@@ -218,8 +235,9 @@ REDUCE_FINDING = {
         "chapters": {"type": "string"},
         "conflict_detail": {"type": "string"},
         "min_cost_fix": {"type": "string"},
+        "verify_keywords": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["ref", "dimension", "severity", "chapters", "conflict_detail", "min_cost_fix"],
+    "required": ["ref", "dimension", "severity", "chapters", "conflict_detail", "min_cost_fix", "verify_keywords"],
 }
 REDUCE_SCHEMA = {
     "type": "object",
@@ -262,8 +280,9 @@ if do_map_reduce and full_ledger_path.exists():
             f"你的审查重点（{stream_name}）：{stream_focus}\n"
             "纪律：\n"
             "1. 每条 conflict_detail 必须并列写出前后矛盾点与章号锚点；\n"
-            "2. min_cost_fix 必须遵循最小修改成本原则（优先局部加 1-2 段补丁或微调台词圆回，除非无解勿建议重写整卷）；\n"
-            "3. top3_fatal_summary 用 ≤300 字总结最致命的 3 个结构硬伤。\n"
+            "2. 每条必须给出 1–4 个精确正文关键词写入 verify_keywords（如伏笔核心词、角色名、道具名），供下游 0-Token 全文检索先排幻觉；\n"
+            "3. min_cost_fix 必须遵循最小修改成本原则（优先局部加 1-2 段补丁或微调台词圆回，除非无解勿建议重写整卷）；\n"
+            "4. top3_fatal_summary 用 ≤300 字总结最致命的 3 个结构硬伤。\n"
             "至多输出 18 条按 S→A→B 排序的发现。返回 JSON {findings, top3_fatal_summary}。"
         )
         r_res = await agent(r_prompt, schema=REDUCE_SCHEMA, role=f"Reduce-{stream_name}", model=reduce_model)
@@ -272,24 +291,32 @@ if do_map_reduce and full_ledger_path.exists():
             top3_fatal_notes.append(f"【{stream_name}】{r_res['top3_fatal_summary']}")
         tracker.record_llm_call(reduce_model, wt.estimate_tokens(min(ledger_chars, 160000)) + 1500, wt.estimate_tokens(json.dumps(r_res, ensure_ascii=False)) + 400)
 
-    # Independent verbatim source verification on S & A findings (prevents LLM hallucination!)
+    # Independent verbatim source verification on S & A findings (0-Token full-book grep FIRST, then LLM slice verify!)
     to_check = [f for f in reduce_findings if f.get("severity") in ("S", "A")][:15]
     if to_check:
-        tracker.set_phase(3, "3. 独立核实员回查原文防幻觉", role="Source-Verifier", model=verify_model)
+        tracker.set_phase(3, "3. 0-Token 检索前置 + 独立核实员排幻觉", role="Source-Verifier", model=verify_model)
         verifier = agent(
             f"你是独立原文核实员（只读不改文件）。项目根目录：`{project_root.as_posix()}`；切片目录：`{(qc_dir / 'chunks').as_posix()}`。"
-            "针对每条候选逻辑缺陷，按章号切片回查原文/切片，核实问题是否真实成立（严防上游幻觉记混章节）。",
+            "你会同时收到 Python 0-Token 全文检索结果（若检索显示某所谓“烂尾伏笔/蒸发人物”在后文其实出现并回收了，必须果断判 holds=false，彻底拦截 Map 漏记导致的假阳性）。",
             role="Source-Verifier",
             model=verify_model,
         )
         for item in to_check:
+            kws = item.get("verify_keywords") or []
+            grep_res = mqc.verify_keywords_in_manuscript(chapters, kws, max_hits_per_kw=8) if kws else {"keyword_count": 0, "results": []}
+            tracker.record_zero_op(1)
             v_res = await verifier(
-                "核实条目：\n" + json.dumps(item, ensure_ascii=False) + "\n至多 4 次读文件，返回 {ref, holds, evidence_note}。",
+                "核实条目：\n"
+                + json.dumps(item, ensure_ascii=False)
+                + "\n\nPython 0-Token 全书精确检索回执（以此为硬事实基线，必要时再读切片确认）：\n"
+                + json.dumps(grep_res, ensure_ascii=False)[:3500]
+                + "\n至多 3 次读文件，返回 {ref, holds, evidence_note}。",
                 schema=VERIFY_SCHEMA,
             )
-            tracker.record_llm_call(verify_model, 3600, 260)
+            tracker.record_llm_call(verify_model, 3200, 260)
             if v_res.get("holds"):
                 enriched = dict(item)
+                enriched["grep_summary"] = grep_res.get("results") or []
                 enriched["verified_note"] = v_res.get("evidence_note", "")
                 verified_reduce.append(enriched)
         del verifier
@@ -329,24 +356,35 @@ if do_volume_exam and chapters:
     for v in vol_keys:
         v_chs = by_vol[v]
         open_chs = v_chs[:3]
+        mid_troughs = mqc.pick_volume_mid_troughs(v_chs, count=2)
         climax_chs = v_chs[-3:] if len(v_chs) > 3 else []
         v_pack = vol_exam_dir / f"vol{v}_exam_pack.md"
         v_lines = [
-            f"# 《{book_title}》第{num_to_cn(v)}卷体验体检材料包（共 {len(v_chs)} 章）",
+            f"# 《{book_title}》第{num_to_cn(v)}卷 4 拼体验体检材料包（共 {len(v_chs)} 章）",
             "",
             f"- 题材：{genre}｜目标读者：{audience}｜核心卖点：{selling}｜叙事基调：{tone}",
             "",
             "## 一、本卷状态账本摘录",
             "",
-            ("\n\n".join(ledger_by_vol.get(v) or []))[:30000] or "（未跑 Map 账本，以下结合开篇与高潮正文体检）",
+            ("\n\n".join(ledger_by_vol.get(v) or []))[:30000] or "（未跑 Map 账本，以下结合 4 拼正文抽样体检）",
             "",
             "## 二、本卷开篇 3 章正文",
             "",
         ]
         for c in open_chs:
             v_lines += [f"### {c['title']}", "", c["body"][:6000], ""]
+        if mid_troughs:
+            v_lines += ["## 三、本卷中段低谷/疑似灌水抽样正文（0-Token 张力最低 1–2 章，专查中段盲区）", ""]
+            for mt in mid_troughs:
+                mc = mt["chapter_obj"]
+                v_lines += [
+                    f"### {mc['title']}（驱动分 {mt['drive_score']}｜张力 {mt['tension']}｜钩子 {mt['hook_intensity']}｜信息密度 {mt['info_density']}）",
+                    "",
+                    mc["body"][:6000],
+                    "",
+                ]
         if climax_chs:
-            v_lines += ["## 三、本卷收尾/高潮 3 章正文", ""]
+            v_lines += ["## 四、本卷收尾/高潮 3 章正文", ""]
             for c in climax_chs:
                 v_lines += [f"### {c['title']}", "", c["body"][:6000], ""]
         v_pack.write_text("\n".join(v_lines) + "\n", encoding="utf-8", newline="\n")
@@ -354,11 +392,11 @@ if do_volume_exam and chapters:
         first3_clause = "（第 1 卷必查：黄金前 3 章是否迅速立住核心悬念与主角魅力、入戏是否太慢、设定抛得是否过密劝退）" if v == vol_keys[0] else ""
         vp = (
             f"你是深谙读者心理的毒舌出版/网文主编（独立新窗口，严禁废话，每条批评须定位具体章回并说明为何让读者出戏/弃书）。\n"
-            f"请阅读第{num_to_cn(v)}卷体检包：`{v_pack.as_posix()}`。\n"
+            f"请阅读第{num_to_cn(v)}卷 4 拼体检包：`{v_pack.as_posix()}`（含账本 + 开篇 3 章 + 中段最低张力抽样 + 高潮 3 章）。\n"
             f"作品基线：题材={genre}｜目标读者={audience}｜卖点={selling}｜基调={tone}（勿用无关题材套路误杀）。\n"
             f"诊断维度：\n"
             f"1. 开篇留存{first3_clause}；\n"
-            f"2. 本卷存在价值（砍掉 30% 是否伤主线？标出无效注水区间）；\n"
+            f"2. 本卷存在价值与中段检视（砍掉 30% 是否伤主线？明确判断第③节中段抽样究竟是“健康呼吸留白”还是“无效注水/弃书低谷”）；\n"
             f"3. 期待感与高潮兑现（铺垫 vs 爆发力，有无泄气）；\n"
             f"4. 人物弧光（开局→核心转折→卷末）与 OOC/强行降智/圣母/黑化及潜在雷点；\n"
             f"5. 单卷反派压迫感与配角立体度；\n"

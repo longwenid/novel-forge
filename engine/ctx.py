@@ -814,18 +814,31 @@ def cmd_qc_chunk(a, cfg):
 
 
 def cmd_qc_prompts(a, cfg):
-    tot_ch, tot_c = 0, 0
+    tot_ch, tot_c, g_md = 0, 0, ""
     try:
         loaded = mqc.load_manuscript_chapters(cfg, source=a.source, volumes=a.volumes)
         tot_ch = len(loaded["chapters"])
         tot_c = sum(c["chars"] for c in loaded["chapters"])
+        g_md = mqc.build_canonical_entity_glossary(cfg, loaded["chapters"])["markdown"]
     except Exception:
         pass
-    res = mqc.export_qc_prompt_kit(cfg, out_dir=a.out, total_chars=tot_c, total_chapters=tot_ch)
+    res = mqc.export_qc_prompt_kit(cfg, out_dir=a.out, total_chars=tot_c, total_chapters=tot_ch, glossary_md=g_md)
     if a.json:
         out(json.dumps(res, ensure_ascii=False, indent=1))
     else:
         out("完本质检提示词包已导出（%d 份）→ %s" % (len(res["files"]), res["output_dir"]))
+
+
+def cmd_qc_grep(a, cfg):
+    loaded = mqc.load_manuscript_chapters(cfg, source=a.source, volumes=a.volumes)
+    kws = [x.strip() for x in re.split(r"[，,\s/]+", a.keywords) if x.strip()]
+    res = mqc.verify_keywords_in_manuscript(loaded["chapters"], kws)
+    if a.json:
+        out(json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        for item in res["results"]:
+            out("「%s」：命中 %d 次 / %d 章｜章位：%s" % (
+                item["keyword"], item["total_hits"], item["chapter_count"], ", ".join(item["chapters"][:10]) or "无"))
 
 
 def cmd_audit(a, cfg):
@@ -1089,7 +1102,7 @@ def main():
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_qc_sweep)
 
-    p = sub.add_parser("qc-chunk", help="[v2.2] 百万字完本 5 万字章节边界确定性 Map 切片（供建账续跑）")
+    p = sub.add_parser("qc-chunk", help="[v2.2] 百万字完本 2 万字章节边界确定性 Map 切片 + 全局规范实体词典（供建账续跑）")
     p.add_argument("--source", default=None)
     p.add_argument("--volumes", default=None)
     p.add_argument("--chunk-chars", type=int, default=None)
@@ -1097,12 +1110,19 @@ def main():
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_qc_chunk)
 
-    p = sub.add_parser("qc-prompts", help="[v2.2] 导出针对本作参数校准的三轮漏斗 + 四阶段 Map-Reduce 完本质检提示词包")
+    p = sub.add_parser("qc-prompts", help="[v2.2] 导出针对本作参数校准的三轮漏斗 + 四阶段 Map-Reduce 完本质检提示词包（含实体词典）")
     p.add_argument("--source", default=None)
     p.add_argument("--volumes", default=None)
     p.add_argument("--out", default=None)
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_qc_prompts)
+
+    p = sub.add_parser("qc-grep", help="[v2.2] 0-Token 全书关键词精确检索（Reduce 烂尾伏笔/人物蒸发前置排幻觉）")
+    p.add_argument("--keywords", required=True, help="逗号/斜杠分隔的检索词列表")
+    p.add_argument("--source", default=None)
+    p.add_argument("--volumes", default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_qc_grep)
 
     # Allow --project before OR after subcommand
     argv = sys.argv[1:]

@@ -176,7 +176,7 @@ DEFAULT_CONFIG = {
             "一丝", "淡淡道", "嘴角微扬", "瞳孔一缩", "空气仿佛凝固",
         ],
         "tic_repeat_threshold": 5,
-        "map_chunk_chars": 50000,
+        "map_chunk_chars": 20000,
         "golden_opening_chapters": 30,
         "golden_ending_chapters": 20,
     },

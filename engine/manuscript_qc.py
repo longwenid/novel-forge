@@ -875,12 +875,19 @@ def select_golden_10_and_filler_risks(chapters: list, cfg) -> dict:
 
 
 def chunk_manuscript(cfg, chapters: list, out_dir=None, target_chars: int = None) -> dict:
-    """5 万字章节边界确定性 Map 切片器（零破坏章节边界 + SHA-256 增量缓存清单）。"""
-    chunk_size = max(5000, int(target_chars or (cfg.qc or {}).get("map_chunk_chars", 50000)))
+    """2 万字（约 6–8 章）章节边界确定性 Map 切片器 + 全局 Canonical 实体/别名词典生成（SHA-256 断点续跑）。"""
+    chunk_size = max(5000, int(target_chars or (cfg.qc or {}).get("map_chunk_chars", 20000)))
     dest = Path(out_dir) if out_dir else (cfg.path("reports_dir") / "qc" / "chunks")
     if not dest.is_absolute():
         dest = cfg.root / dest
     dest.mkdir(parents=True, exist_ok=True)
+
+    glossary = build_canonical_entity_glossary(cfg, chapters)
+    g_md_path = dest / "entity_glossary.md"
+    g_json_path = dest / "entity_glossary.json"
+    g_md_path.write_text(glossary["markdown"], encoding="utf-8", newline="\n")
+    g_json_path.write_text(json.dumps(glossary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    glossary_sha = hashlib.sha256(glossary["markdown"].encode("utf-8")).hexdigest()[:16]
 
     batches = []
     cur_chs = []
@@ -904,8 +911,8 @@ def chunk_manuscript(cfg, chapters: list, out_dir=None, target_chars: int = None
             parts.append(ch["body"])
             parts.append("")
         content = "\n".join(parts).rstrip() + "\n"
-        sha = hashlib.sha256(content.encode("utf-8")).hexdigest()[:24]
-        if not fpath.exists() or hashlib.sha256(fpath.read_bytes()).hexdigest()[:24] != sha:
+        sha = hashlib.sha256((content + "\n#G:" + glossary_sha).encode("utf-8")).hexdigest()[:24]
+        if not fpath.exists() or fpath.read_text(encoding="utf-8", errors="replace") != content:
             fpath.write_text(content, encoding="utf-8", newline="\n")
         batches.append({
             "batch_id": idx,
@@ -933,6 +940,10 @@ def chunk_manuscript(cfg, chapters: list, out_dir=None, target_chars: int = None
         "total_chapters": len(chapters),
         "total_chars": sum(c["chars"] for c in chapters),
         "batch_count": len(batches),
+        "glossary_md": cfg.rel_posix(g_md_path),
+        "glossary_json": cfg.rel_posix(g_json_path),
+        "glossary_sha256": glossary_sha,
+        "glossary_entity_count": len(glossary["canonical_entities"]),
         "batches": batches,
     }
     mpath = dest / "chunks_manifest.json"
@@ -941,7 +952,174 @@ def chunk_manuscript(cfg, chapters: list, out_dir=None, target_chars: int = None
     return manifest
 
 
-def export_qc_prompt_kit(cfg, out_dir=None, total_chars: int = 0, total_chapters: int = 0) -> dict:
+def build_canonical_entity_glossary(cfg, chapters: list, max_entities: int = 80) -> dict:
+    """构建全局 Canonical 实体与别名归一化词典（注入每一批 Map 提示词头部，杜绝跨批别名分裂）。"""
+    registered, auto_mined, dead_names, speaker_cnt = _collect_registered_entities(cfg, chapters)
+    aliases_cfg = {str(k).strip(): str(v).strip() for k, v in ((cfg.names or {}).get("aliases") or {}).items() if str(k).strip() and str(v).strip()}
+    canon_set = set(registered) | set(auto_mined) | set(aliases_cfg.values())
+    counts = Counter()
+    for ch in chapters:
+        body = ch["body"]
+        for nm in canon_set:
+            c = body.count(nm)
+            if c:
+                counts[nm] += c
+    ranked = sorted(
+        [nm for nm in canon_set if counts[nm] > 0 or nm in registered],
+        key=lambda n: (-counts[n], -speaker_cnt.get(n, 0), n),
+    )[:max_entities]
+
+    rev_aliases = defaultdict(list)
+    for al, full in aliases_cfg.items():
+        if al != full:
+            rev_aliases[full].append(al)
+
+    md_lines = [
+        "# 全局规范实体与别名归一化表（Map 建账唯一口径）",
+        "",
+        "> 建账铁律：所有人物/组织/关键道具一律按下列「规范名」登记；命中别名/称谓须折算为规范名，严禁跨批次拆出多个条目。",
+        "",
+    ]
+    if ranked:
+        md_lines.append("- **规范实体清单（按全书频次排序）**：")
+        for nm in ranked:
+            al_str = ("（别名：" + "／".join(sorted(set(rev_aliases[nm]))) + "）") if rev_aliases.get(nm) else ""
+            dead_tag = " [已知退场]" if nm in dead_names else ""
+            md_lines.append(f"  - `{nm}`{al_str}{dead_tag}（全书约 {counts[nm]} 次）")
+    else:
+        md_lines.append("- （未发现高频实体，请按正文原名稳定登记并尽量合并同一角色的称谓）")
+
+    return {
+        "canonical_entities": ranked,
+        "alias_map": aliases_cfg,
+        "dead_names": sorted(dead_names),
+        "counts": {nm: counts[nm] for nm in ranked},
+        "markdown": "\n".join(md_lines) + "\n",
+    }
+
+
+def verify_keywords_in_manuscript(chapters: list, keywords: list, max_hits_per_kw: int = 12) -> dict:
+    """0-Token 全书关键词精确检索（Reduce→Verifier 前置门，彻底消灭 Map 漏记导致的假烂尾伏笔/假蒸发误报）。"""
+    clean_kws = list(dict.fromkeys([str(k).strip() for k in (keywords or []) if len(str(k).strip()) >= 2]))
+    results = []
+    for kw in clean_kws:
+        total_hits = 0
+        chap_set = []
+        samples = []
+        for ch in chapters:
+            c_cnt = ch["body"].count(kw)
+            if c_cnt <= 0:
+                continue
+            total_hits += c_cnt
+            chap_set.append({"volume": ch["volume"], "chapter": ch["chapter"], "global_idx": ch["global_idx"], "count": c_cnt, "file": ch["file"]})
+            if len(samples) < max_hits_per_kw:
+                for ln_no, ln in enumerate(ch["lines"], 1):
+                    if kw in ln:
+                        samples.append({
+                            "volume": ch["volume"], "chapter": ch["chapter"],
+                            "file": ch["file"], "line": ln_no, "snippet": ln.strip()[:56],
+                        })
+                        if len(samples) >= max_hits_per_kw:
+                            break
+        results.append({
+            "keyword": kw,
+            "total_hits": total_hits,
+            "chapter_count": len(chap_set),
+            "first_chapter": chap_set[0] if chap_set else None,
+            "last_chapter": chap_set[-1] if chap_set else None,
+            "chapters": [f"卷{x['volume']}ch{x['chapter']}({x['count']})" for x in chap_set[:24]],
+            "samples": samples,
+        })
+    return {"keyword_count": len(clean_kws), "results": results}
+
+
+def pick_volume_mid_troughs(vol_chapters: list, count: int = 2) -> list:
+    """选出单卷中段（排除开篇 3 章与收尾 3 章）叙事驱动力最低的 1–2 章作为中段注水/低谷抽样。"""
+    if len(vol_chapters) <= 6:
+        return []
+    mid = vol_chapters[3:-3]
+    scored = []
+    for ch in mid:
+        sig = nt.measure_chapter_signals(ch["body"], is_text=True)
+        v = sig["vector"]
+        drive = round(v["tension"] + v["hook_intensity"] * 0.5 + v["action_density"] * 0.4 + v["dialogue_intensity"] * 0.3, 1)
+        scored.append((drive, ch, sig))
+    scored.sort(key=lambda x: (x[0], -x[1]["chars"]))
+    picked = []
+    for drive, ch, sig in scored[:max(1, count)]:
+        picked.append({
+            "chapter_obj": ch,
+            "drive_score": drive,
+            "tension": sig["vector"]["tension"],
+            "hook_intensity": sig["vector"]["hook_intensity"],
+            "info_density": sig["vector"]["info_density"],
+        })
+    return picked
+
+
+def export_world_ledger_as_audit_md(cfg, out_path=None) -> dict:
+    """原生 novel-forge v2 零耗直通捷径：直接从 ledger/events/*.jsonl 编译无损《全书状态总账》，跳过 LLM Map 反推。"""
+    if not wk.has_world_ledger(cfg):
+        return {"ok": False, "reason": "no_world_ledger"}
+    events = wk.load_events(cfg)
+    conn, violations, _ = wk.materialize(cfg)
+    open_fs = conn.execute(
+        "SELECT id, summary, planted_tick, target_min_tick, target_max_tick FROM foreshadowing WHERE status='OPEN' ORDER BY planted_tick"
+    ).fetchall()
+    paid_fs = conn.execute(
+        "SELECT id, summary, planted_tick, payoff_tick FROM foreshadowing WHERE status='PAID_OFF' ORDER BY planted_tick"
+    ).fetchall()
+    dead_ents = conn.execute("SELECT name, died_tick FROM entities WHERE alive=0 ORDER BY died_tick").fetchall()
+    conn.close()
+
+    by_vol = defaultdict(list)
+    for ev in events:
+        by_vol[int(ev.get("volume", 1))].append(ev)
+
+    title = str((cfg.book or {}).get("title") or "未命名长篇")
+    lines = [
+        f"# 《{title}》全书状态总账（v2 事件流 0-Token 确定性直出｜{len(events)} 条原子事件）",
+        "",
+        f"- 确定性世界不变量违规：{len(violations)} 条｜未回收伏笔：{len(open_fs)} 条｜已回收伏笔：{len(paid_fs)} 条｜已退场实体：{len(dead_ents)} 人",
+        "",
+    ]
+    if open_fs:
+        lines += ["## 未回收伏笔总表（OPEN）", ""]
+        for fid, sm, pt, tmin, tmax in open_fs:
+            lines.append(f"- `[OPEN]` `{fid}`（埋于 tick={pt}｜预期窗 {tmin}-{tmax}）：{sm}")
+        lines.append("")
+    if dead_ents:
+        lines += ["## 已退场/死亡实体表", ""]
+        lines.append("- " + "、".join(f"{nm}(tick={dt})" for nm, dt in dead_ents))
+        lines.append("")
+
+    vol_ledgers = {}
+    for v in sorted(by_vol):
+        v_lines = [f"## 第{num_to_cn(v)}卷原子事件流（{len(by_vol[v])} 条）", ""]
+        for ev in by_vol[v]:
+            ch_tag = f"[卷{v} 第{ev.get('chapter', 0)}章]"
+            p_short = json.dumps(ev.get("payload") or {}, ensure_ascii=False)[:140]
+            v_lines.append(f"- {ch_tag} `{ev.get('event_id', '')}` **{ev.get('type', '')}** actor={ev.get('actor', '')} target={ev.get('target', '')}｜{p_short}")
+        vol_ledgers[v] = "\n".join(v_lines) + "\n"
+        lines.extend(v_lines + [""])
+
+    full_text = "\n".join(lines).rstrip() + "\n"
+    dest = Path(out_path) if out_path else (cfg.path("reports_dir") / "qc" / "full-book-ledger.md")
+    if not dest.is_absolute():
+        dest = cfg.root / dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(full_text, encoding="utf-8", newline="\n")
+    return {
+        "ok": True,
+        "path": cfg.rel_posix(dest),
+        "abs_path": str(dest),
+        "event_count": len(events),
+        "violations": violations,
+        "vol_ledgers": vol_ledgers,
+    }
+
+
+def export_qc_prompt_kit(cfg, out_dir=None, total_chars: int = 0, total_chapters: int = 0, glossary_md: str = "") -> dict:
     """导出针对本作参数校准的完整完本质检提示词包（三轮漏斗法 + 400万字四阶段 Map-Reduce）。"""
     dest = Path(out_dir) if out_dir else (cfg.path("reports_dir") / "qc" / "prompts")
     if not dest.is_absolute():
@@ -954,7 +1132,9 @@ def export_qc_prompt_kit(cfg, out_dir=None, total_chars: int = 0, total_chapters
     audience = str((cfg.qc or {}).get("target_audience") or "核心目标读者")
     selling = str((cfg.qc or {}).get("core_selling_points") or "剧情张力、世界观自洽与人物弧光")
     tone = str((cfg.qc or {}).get("reader_risk_tone") or "克制写实、逻辑自洽")
+    chunk_sz = int((cfg.qc or {}).get("map_chunk_chars", 20000))
     scale_mode = "四阶段 Map-Reduce 工业级模式（推荐，>20万字）" if total_chars >= 200000 or total_chapters >= 60 else "三轮漏斗法（中短篇/单卷）"
+    glossary_blk = ("\n## 全局规范实体与别名词典（严禁跨批别名分裂）\n\n" + glossary_md.strip() + "\n") if glossary_md else ""
 
     files_spec = {
         "README_执行指南.md": (
@@ -969,9 +1149,9 @@ def export_qc_prompt_kit(cfg, out_dir=None, total_chars: int = 0, total_chapters
             "- `01_round1_macro_logic.md` — 第一轮：全局逻辑与伏笔排雷（宏观一审）\n"
             "- `02_round2_character_experience.md` — 第二轮：人物弧光与阅读体验审读（中观二审）\n"
             "- `03_round3_micro_polish.md` — 第三轮：逐章精修与文本质感质检（微观三审，每次 3–5 章）\n"
-            "- `04_mapreduce_stage1_map.md` — 百万字 Stage 1：5 万字切片建账（Map 降维提取）\n"
-            "- `05_mapreduce_stage2_reduce.md` — 百万字 Stage 2：全书状态总账六大绝症终审（Reduce）\n"
-            "- `06_mapreduce_stage3_volume_exam.md` — 百万字 Stage 3：单卷节奏与爽感体检（单卷账本+开篇3章+高潮3章）\n"
+            "- `04_mapreduce_stage1_map.md` — 百万字 Stage 1：2 万字（约 6–8 章）切片建账（含全局规范实体词典防别名分裂）\n"
+            "- `05_mapreduce_stage2_reduce.md` — 百万字 Stage 2：全书状态总账六大绝症终审（含 0-Token 关键词检索前置排幻觉）\n"
+            "- `06_mapreduce_stage3_volume_exam.md` — 百万字 Stage 3：单卷 4 拼体验体检（账本+开篇3章+中段低谷1–2章+高潮3章）\n"
         ),
         "01_round1_macro_logic.md": (
             f"# 第一轮：全局逻辑与伏笔排雷（《{title}》宏观一审）\n\n"
@@ -1028,25 +1208,29 @@ def export_qc_prompt_kit(cfg, out_dir=None, total_chars: int = 0, total_chapters
             "2. **本章微调建议**：2–3 句话评价本章节奏感与章末钩子是否合格。\n"
         ),
         "04_mapreduce_stage1_map.md": (
-            f"# 百万字 Stage 1：切片建账提示词（《{title}》Map 降维提取 · 每批 5 万字）\n\n"
+            f"# 百万字 Stage 1：切片建账提示词（《{title}》Map 降维提取 · 每批约 {chunk_sz:,} 字 / 6–8 章）\n\n"
             "## 角色\n"
             "你是一名极其严谨的小说档案管理员，负责将长篇正文转化为零遗漏的结构化状态账本，供后续全局逻辑查错。\n\n"
             "## 核心原则\n"
             "- **绝对忠于原文**：只记正文明确出现的信息，严禁脑补或润色。\n"
-            "- **强制锚点**：每条记录必须精确标注所属章号（如 `[第142章]`）。\n"
-            "- **信息压缩**：忽略纯打斗过程和日常水字数，只提“状态变化”与“硬设定”。\n\n"
+            "- **强制锚点**：每条记录必须精确标注所属章号（如 `[卷1 第142章]`）。\n"
+            "- **统一规范名**：出现人物昵称/职务/代号时，一律对照下方词典折算为规范名，严禁把同一人拆成多条。\n"
+            "- **信息压缩**：忽略纯打斗过程和日常水字数，只提“状态变化”与“硬设定”。\n"
+            f"{glossary_blk}\n"
             "## 提取格式\n"
             "### 1. 主线事件与时间线\n- `[章号]` 时间锚点（年/季/耗时）｜地点｜核心事件（限 1 句话概括因果）\n"
             "### 2. 核心人物状态变更（只记发生变化的项）\n"
             "- 实力/境界/职位变更、身体/生死状态、关键关系变动、持有关键道具/资产\n"
             "### 3. 新抛出/被改写的核心设定\n- `[章号]` 设定名称：具体规则、限制条件、代价、冷却或数值\n"
-            "### 4. 伏笔与悬念追踪\n- **[新埋伏笔]** `[章号]` 简述悬念\n- **[回收伏笔]** `[章号]` 回收了此前哪个悬念与结果\n"
+            "### 4. 伏笔与悬念追踪（必附 1–2 个精确检索词供下游 0-Token grep 核实）\n"
+            "- **[新埋伏笔]** `[章号]` 简述悬念｜检索词：`词1/词2`\n"
+            "- **[回收伏笔]** `[章号]` 回收了此前哪个悬念与结果｜检索词：`词1/词2`\n"
             "### 5. 本批次疑似局部异常（如有）\n- `[章号]` 本批内部前后矛盾、人名笔误或时间错乱\n"
         ),
         "05_mapreduce_stage2_reduce.md": (
             f"# 百万字 Stage 2：全局对账排雷提示词（《{title}》Reduce 宏观终审）\n\n"
             "## 角色\n"
-            "你是一位专攻百万字超长篇的逻辑审计总监。我将提供全书的《全书状态总账》（若总账 >15 万字，可拆“人物与战力线”“伏笔与设定线”分两次跑）。\n\n"
+            "你是一位专攻百万字超长篇的逻辑审计总监。我将提供全书的《全书状态总账》（若总账 >14 万字，自动拆“人物与战力时间线”“伏笔与套路结局线”分两次跑；硬逻辑异常先以 0-Token 扫雷报告为准，你重点审计语义级吃书与结构硬伤）。\n\n"
             "## 必查的 6 类超长篇绝症\n"
             "1. **战力与数值通胀/吃书**：前中后期同类境界、技能、道具标准打架或早期设定被遗忘/推翻。\n"
             "2. **人物“蒸发”与“诈尸”**：前期重点刻画却中后期无结局彻底消失的重要配角；或已死/重伤/异地人物无理由登场。\n"
@@ -1055,14 +1239,16 @@ def export_qc_prompt_kit(cfg, out_dir=None, total_chars: int = 0, total_chapters
             "5. **“换地图复读机”检测**：指出哪几卷的冲突骨架、反派套路、升级流程高度雷同引发审美疲劳。\n"
             "6. **核心设定与结局自洽性**：大结局终极真相或最终决战是否与前几百章底层世界观根本冲突？\n\n"
             "## 输出规范\n"
-            "- 分 6 块以表格输出：`| 严重度(S/A/B) | 涉及章节区间 | 冲突详情（并列前后矛盾点） | 最小成本修补方案 |`。\n"
+            "- 分 6 块以表格输出：`| 严重度(S/A/B) | 涉及章节区间 | 冲突详情（并列前后矛盾点） | 最小成本修补方案 | 核实检索词 |`。\n"
+            "- **先核后改**：所有 S/A 条目须先运行 `ctx.py qc-grep --keywords <核实检索词>` 回查正文，排除 Map 漏记导致的假阳性。\n"
             "- **最小成本原则**：优先给出“局部加一两段补丁/微调台词即可圆回来”的修补方案，除非无解，勿建议重写整卷。\n"
         ),
         "06_mapreduce_stage3_volume_exam.md": (
-            f"# 百万字 Stage 3：单卷节奏与爽感体检（《{title}》中观抽检）\n\n"
-            "## 输入材料\n每卷独立窗口输入：**该卷状态账本 + 该卷开篇 3 章 + 该卷最高潮 3 章**（第 1 卷额外执行黄金前 3 章留存测试）。\n\n"
+            f"# 百万字 Stage 3：单卷节奏与爽感体检（《{title}》中观 4 拼抽检）\n\n"
+            "## 输入材料（4 拼结构，堵死中段注水盲区）\n"
+            "每卷独立窗口输入：**①该卷状态账本 + ②该卷开篇 3 章 + ③本卷中段张力最低/疑似灌水抽样 1–2 章 + ④该卷最高潮 3 章**（第 1 卷额外执行黄金前 3 章留存测试）。\n\n"
             "## 诊断维度\n"
-            "1. **本卷存在价值**：若将本卷砍掉 30% 篇幅，主线是否受损？指出无效注水或支线跑偏区间。\n"
+            "1. **本卷存在价值与中段检视**：若将本卷砍掉 30% 篇幅，主线是否受损？结合中段抽样章判断究竟是“健康呼吸留白”还是“无效注水/弃书低谷”。\n"
             "2. **期待感与高潮兑现**：高潮爆发力是否配得上前期铺垫？有无前期拉满、结局泄气？\n"
             "3. **人物弧光与 OOC**：对比主角卷初与卷末状态，是否有实质成长或心境变化？有无强行降智？\n"
             "4. **单卷反派评估**：核心反派压迫感够不够？动机是否脸谱化？\n\n"
@@ -1237,7 +1423,7 @@ def main():
     p1.add_argument("--no-write", action="store_true")
     p1.add_argument("--json", action="store_true")
 
-    p2 = sub.add_parser("chunk", help="按 5 万字章节边界切片供百万字 Map 建账")
+    p2 = sub.add_parser("chunk", help="按 2 万字（约 6–8 章）章节边界切片并生成规范实体词典供 Map 建账")
     p2.add_argument("--source", default=None)
     p2.add_argument("--volumes", default=None)
     p2.add_argument("--chunk-chars", type=int, default=None)
@@ -1249,6 +1435,12 @@ def main():
     p3.add_argument("--source", default=None)
     p3.add_argument("--volumes", default=None)
     p3.add_argument("--json", action="store_true")
+
+    p4 = sub.add_parser("grep", help="0-Token 全书关键词精确检索（用于 Reduce 烂尾伏笔/人物蒸发前置排幻觉）")
+    p4.add_argument("--keywords", required=True, help="逗号分隔的检索词列表")
+    p4.add_argument("--source", default=None)
+    p4.add_argument("--volumes", default=None)
+    p4.add_argument("--json", action="store_true")
 
     a = ap.parse_args()
     cfg = load_config(a.project)
@@ -1279,18 +1471,30 @@ def main():
         return
 
     if a.cmd == "prompts":
-        tot_ch, tot_c = 0, 0
+        tot_ch, tot_c, g_md = 0, 0, ""
         try:
             loaded = load_manuscript_chapters(cfg, source=a.source, volumes=a.volumes)
             tot_ch = len(loaded["chapters"])
             tot_c = sum(c["chars"] for c in loaded["chapters"])
+            g_md = build_canonical_entity_glossary(cfg, loaded["chapters"])["markdown"]
         except Exception:
             pass
-        res = export_qc_prompt_kit(cfg, out_dir=a.out, total_chars=tot_c, total_chapters=tot_ch)
+        res = export_qc_prompt_kit(cfg, out_dir=a.out, total_chars=tot_c, total_chapters=tot_ch, glossary_md=g_md)
         if a.json:
             print(json.dumps(res, ensure_ascii=False, indent=1))
         else:
             print(f"完本质检提示词包已导出（{len(res['files'])} 份）→ {res['output_dir']}")
+        return
+
+    if a.cmd == "grep":
+        loaded = load_manuscript_chapters(cfg, source=a.source, volumes=a.volumes)
+        kws = [x.strip() for x in re.split(r"[，,\s/]+", a.keywords) if x.strip()]
+        res = verify_keywords_in_manuscript(loaded["chapters"], kws)
+        if a.json:
+            print(json.dumps(res, ensure_ascii=False, indent=1))
+        else:
+            for item in res["results"]:
+                print(f"「{item['keyword']}」：命中 {item['total_hits']} 次 / {item['chapter_count']} 章｜章位：{', '.join(item['chapters'][:10]) or '无'}")
 
 
 if __name__ == "__main__":

@@ -612,9 +612,11 @@ def test_v22_manuscript_qc_scope():
         cfg_data["qc"]["genre"] = "历史悬疑"
         cfg_data["qc"]["target_audience"] = "长篇考据读者"
         cfg_data["qc"]["core_selling_points"] = "密室智斗与账册推理"
+        cfg_data["names"]["aliases"] = {"林师兄": "林舟"}
         cfg_data["guards"] = {"dead_guards": [{"name": "周老", "dead_after": 3}]}
         cfg_p.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
         assert config_loader.validate_config(cfg_data) == []
+        assert config_loader.DEFAULT_CONFIG["qc"]["map_chunk_chars"] == 20000
         assert len(config_loader.validate_config({"qc": {"map_chunk_chars": 100, "tic_repeat_threshold": 1}})) == 2
 
         cfg = config_loader.load_config(str(root))
@@ -667,7 +669,7 @@ def test_v22_manuscript_qc_scope():
         # Golden 10% selector populated
         assert len(sw["golden_10"]["golden_first_3"]) == 3 and sw["golden_10"]["golden_count"] >= 3
 
-        # 2. CLI qc-chunk (5k test target) & qc-prompts export
+        # 2. CLI qc-chunk (with Canonical Entity Glossary), qc-prompts (embeds glossary + 4-part volume exam), and qc-grep (0-token pre-verifier)
         r_chk = subprocess.run(
             [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "qc-chunk", "--project", str(root), "--source", str(mega_txt), "--chunk-chars", "6000", "--json"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -675,6 +677,9 @@ def test_v22_manuscript_qc_scope():
         assert r_chk.returncode == 0, r_chk.stdout.decode("utf-8", "replace")
         chk_res = json.loads(r_chk.stdout.decode("utf-8"))
         assert chk_res["total_chapters"] == 10 and chk_res["batch_count"] >= 3 and (root / chk_res["manifest_path"]).exists()
+        assert (root / chk_res["glossary_md"]).exists() and len(chk_res["glossary_sha256"]) == 16
+        gl_txt = (root / chk_res["glossary_md"]).read_text(encoding="utf-8")
+        assert "林舟" in gl_txt and "林师兄" in gl_txt and "许平生" in gl_txt, gl_txt
 
         r_prm = subprocess.run(
             [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "qc-prompts", "--project", str(root), "--source", str(mega_txt), "--json"],
@@ -685,6 +690,38 @@ def test_v22_manuscript_qc_scope():
         assert len(prm_res["files"]) == 7
         r2_txt = (root / prm_res["output_dir"] / "02_round2_character_experience.md").read_text(encoding="utf-8")
         assert "长河纪事" in r2_txt and "历史悬疑" in r2_txt and "密室智斗与账册推理" in r2_txt
+        m1_txt = (root / prm_res["output_dir"] / "04_mapreduce_stage1_map.md").read_text(encoding="utf-8")
+        assert "林师兄" in m1_txt and "检索词" in m1_txt
+        v3_txt = (root / prm_res["output_dir"] / "06_mapreduce_stage3_volume_exam.md").read_text(encoding="utf-8")
+        assert "中段" in v3_txt
+
+        # 0-Token qc-grep catches exact hits for 赵师兄 (5 chapters, last=ch6) and 0 for absent term
+        r_grep = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "qc-grep", "--project", str(root), "--source", str(mega_txt), "--keywords", "赵师兄,不存在的词", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        assert r_grep.returncode == 0, r_grep.stdout.decode("utf-8", "replace")
+        grep_res = json.loads(r_grep.stdout.decode("utf-8"))
+        by_kw = {x["keyword"]: x for x in grep_res["results"]}
+        assert by_kw["赵师兄"]["chapter_count"] == 5 and by_kw["赵师兄"]["last_chapter"]["chapter"] == 6, by_kw
+        assert by_kw["不存在的词"]["total_hits"] == 0, by_kw
+
+        # Mid-volume trough sampler strictly excludes opening 3 and closing 3 chapters
+        loaded_chs = mqc.load_manuscript_chapters(cfg, source=str(mega_txt))["chapters"]
+        troughs = mqc.pick_volume_mid_troughs(loaded_chs, count=2)
+        assert len(troughs) == 2
+        for t_item in troughs:
+            assert 4 <= t_item["chapter_obj"]["global_idx"] <= 7, t_item
+
+        # Native v2 world-ledger 0-token direct audit export (bypasses LLM Map)
+        import world_kernel as wk
+        wk.init_world_ledger(cfg)
+        wk.append_events(cfg, [
+            {"tick": 1, "volume": 1, "chapter": 1, "type": "FORESHADOW_PLANT", "target": "C_SEAL", "payload": {"id": "C_SEAL", "summary": "断印", "target_min_tick": 5, "target_max_tick": 10}},
+        ])
+        wl_out = mqc.export_world_ledger_as_audit_md(cfg)
+        assert wl_out["ok"] and (root / wl_out["path"]).exists()
+        assert "C_SEAL" in (root / wl_out["path"]).read_text(encoding="utf-8")
 
         # 3. Narrative LSP yellow-line advisory diagnostics pass Verified AST while reporting POV/Tell/Tic warnings
         p_yel = root / "ch2_yellow.md"

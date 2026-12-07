@@ -20,7 +20,8 @@ from config_loader import load_config  # noqa: E402
 import style_profiler  # noqa: E402
 
 STOP_SHINGLE = re.compile(r"^[，。！？；：、—…「」『』（）\s]+$")
-HALF_PUNCT = re.compile(r"[\u4e00-\u9fff][,;:!]|[,;:!][\u4e00-\u9fff]")
+HALF_PUNCT = re.compile(r"[\u4e00-\u9fff][,;:!?()]|[,;:!?()][\u4e00-\u9fff]")
+SPAM_PUNCT = re.compile(r"[！!]{2,}|[？?]{2,}|！？！|？！\?")
 
 
 def read(p):
@@ -32,7 +33,7 @@ def body_lines(text):
 
 
 def bracket_check(text, short, blocking):
-    for opener, closer, name in (("《", "》", "书名号"), ("（", "）", "圆括号"), ("「", "」", "直角引号")):
+    for opener, closer, name in (("《", "》", "书名号"), ("（", "）", "圆括号"), ("「", "」", "直角引号"), ("‘", "’", "弯单引号")):
         if text.count(opener) != text.count(closer):
             blocking.append("%s：%s不成对（%d／%d）" % (short, name, text.count(opener), text.count(closer)))
     in_quote = False
@@ -75,6 +76,17 @@ def analyze(paths, cfg):
         overs = [s.strip() for s in re.split(r"[。！？；…「」]", body) if len(s.strip()) > warn_sent]
         if overs:
             warnings.append("%s：单句超 %d 字 ×%d，首例「%s…」" % (short, warn_sent, len(overs), overs[0][:28]))
+
+        spams = SPAM_PUNCT.findall(body)
+        if spams:
+            warnings.append("%s：连续感叹/问号 ×%d（首例「%s」）" % (short, len(spams), spams[0]))
+
+        tic_words = (cfg.qc or {}).get("tic_watch_words") or []
+        tic_thresh = int((cfg.qc or {}).get("tic_repeat_threshold", 5))
+        tic_hits = [(w, body.count(w)) for w in tic_words if w and body.count(w) >= tic_thresh]
+        if tic_hits:
+            tic_hits.sort(key=lambda x: -x[1])
+            warnings.append("%s：单章高频口头禅/水词 %s" % (short, "、".join("「%s」×%d" % kv for kv in tic_hits[:6])))
 
         first_line = body.split("\n", 1)[0].strip() if body else ""
         if forbid_date and re.match(r"^[〇零一二三四五六七八九十0-9]{1,6}月|^[〇零一二三四五六七八九十0-9]{1,8}年|^\d{4}-", first_line):

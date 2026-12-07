@@ -600,6 +600,107 @@ def test_v21_six_node_loop_and_retcon_branch():
             assert marker in dash_html, f"看板缺失 v2.1 拓扑标记：{marker}"
 
 
+def test_v22_manuscript_qc_scope():
+    """v2.2 完本全书质检扩面测试：独立单文件切章、跳号/字数离群、形近漂移、口头禅热力图、POV/Tell-Don't-Show、人物蒸发、Map切片、黄金10%与提示词工厂、LSP红黄线。"""
+    import manuscript_qc as mqc
+    import narrative_compiler as nc
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="长河纪事", protagonist="林舟", volumes=1, acts=1, chapters_per_act=10)
+        root = Path(root)
+        cfg_p = root / "novel.config.json"
+        cfg_data = json.loads(cfg_p.read_text(encoding="utf-8"))
+        cfg_data["qc"]["genre"] = "历史悬疑"
+        cfg_data["qc"]["target_audience"] = "长篇考据读者"
+        cfg_data["qc"]["core_selling_points"] = "密室智斗与账册推理"
+        cfg_data["guards"] = {"dead_guards": [{"name": "周老", "dead_after": 3}]}
+        cfg_p.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        assert config_loader.validate_config(cfg_data) == []
+        assert len(config_loader.validate_config({"qc": {"map_chunk_chars": 100, "tic_repeat_threshold": 1}})) == 2
+
+        cfg = config_loader.load_config(str(root))
+
+        # 1. Build a standalone 10-chapter raw .txt manuscript (skip ch5 to trigger sequence jump; ch9 anomalously short)
+        raw_parts = []
+        base_para = "河风掠过渡口石阶，许平生与林舟核对过渡船清册，又同陈墨商议夜航水纹。"
+        for ch_i in (1, 2, 3, 4, 6, 7, 8, 9, 10, 11):
+            lines = [f"第{ch_i}章 渡口风波{ch_i}", ""]
+            if ch_i == 9:
+                lines.append("这章被截断了，只有极短几十字，林舟站在渡口听着风声。")
+            else:
+                body = (base_para * 75)
+                if ch_i <= 6:
+                    body += "\n\n赵师兄和周老在栈桥旁清点盐引。"
+                if ch_i == 2:
+                    # Inject 3-char sub typo (许平声), 3-char swap typo (许生平), 2-char context typo (林周道)
+                    body += "\n\n许平声推开木门，许生平随即落座，林周道：“账册在柜底。”"
+                    # Inject intra-chapter tic hotspot (不由得 x6)
+                    body += "\n\n" + ("他不由得停步望向江面。" * 6)
+                    # Inject POV head-hop (outside quotes) + quoted safe mention (must NOT false-trigger) + Tell-Don't-Show + spam punct
+                    body += "\n\n陈墨心想这事绝不简单，他感到很害怕，心中非常愤怒！！！"
+                    body += "\n\n林舟道：“陈墨心想什么与我无关。”"
+                lines.append(body)
+            raw_parts.append("\n".join(lines))
+        mega_txt = root / "full_book.txt"
+        mega_txt.write_text("\n\n".join(raw_parts) + "\n", encoding="utf-8")
+
+        sw = mqc.sweep_manuscript(cfg, source=str(mega_txt), write_reports=True)
+        assert sw["source_mode"] == "single_file"
+        assert (root / sw["report_md"]).exists() and (root / sw["report_json"]).exists()
+        # Sequence jump ch4 -> ch6
+        assert any(j["after"] == 4 and j["before"] == 6 for j in sw["sequence"]["sequence_jumps"]), sw["sequence"]
+        # Statistical length outlier on ch9
+        assert any(o["chapter"] == 9 and o["kind"] == "ANOMALOUS_SHORT" for o in sw["length"]["statistical_outliers"]), sw["length"]
+        # Fuzzy entity drift catches 许平声, 许生平, and 林周
+        drifts = {(d["canonical"], d["suspect"]) for d in sw["entity_drift"]}
+        assert ("许平生", "许平声") in drifts and ("许平生", "许生平") in drifts, drifts
+        assert ("林舟", "林周") in drifts, drifts
+        # Intra-chapter tic heatmap catches 不由得 >= 5 in ch2
+        assert sw["tic_heatmap"]["hot_chapter_count"] >= 1
+        assert any(h["term"] == "不由得" for hc in sw["tic_heatmap"]["hot_chapters"] for h in hc["hotspots"]), sw["tic_heatmap"]
+        # POV head-hopping catches narrative 陈墨心想 (exactly 1 hit, NOT the quoted line!) & Tell-Don't-Show catches 感到很害怕/非常愤怒
+        assert sw["micro_signals"]["pov_drift_count"] == 1 and sw["micro_signals"]["pov_drift_alerts"][0]["actor"] == "陈墨", sw["micro_signals"]
+        assert sw["micro_signals"]["tell_dont_show_count"] >= 1, sw["micro_signals"]
+        assert sw["micro_signals"]["typography_warning_count"] >= 1, sw["micro_signals"]
+        # Character evaporation flags 赵师兄 (appeared ch1-6, vanished in last 40%) and does NOT flag dead 周老
+        evap_names = {e["name"] for e in sw["character_evaporation"]}
+        assert "赵师兄" in evap_names and "周老" not in evap_names, sw["character_evaporation"]
+        # Golden 10% selector populated
+        assert len(sw["golden_10"]["golden_first_3"]) == 3 and sw["golden_10"]["golden_count"] >= 3
+
+        # 2. CLI qc-chunk (5k test target) & qc-prompts export
+        r_chk = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "qc-chunk", "--project", str(root), "--source", str(mega_txt), "--chunk-chars", "6000", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        assert r_chk.returncode == 0, r_chk.stdout.decode("utf-8", "replace")
+        chk_res = json.loads(r_chk.stdout.decode("utf-8"))
+        assert chk_res["total_chapters"] == 10 and chk_res["batch_count"] >= 3 and (root / chk_res["manifest_path"]).exists()
+
+        r_prm = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "qc-prompts", "--project", str(root), "--source", str(mega_txt), "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        assert r_prm.returncode == 0, r_prm.stdout.decode("utf-8", "replace")
+        prm_res = json.loads(r_prm.stdout.decode("utf-8"))
+        assert len(prm_res["files"]) == 7
+        r2_txt = (root / prm_res["output_dir"] / "02_round2_character_experience.md").read_text(encoding="utf-8")
+        assert "长河纪事" in r2_txt and "历史悬疑" in r2_txt and "密室智斗与账册推理" in r2_txt
+
+        # 3. Narrative LSP yellow-line advisory diagnostics pass Verified AST while reporting POV/Tell/Tic warnings
+        p_yel = root / "ch2_yellow.md"
+        p_yel.write_text(
+            "# 第 2 章 试探\n\n"
+            + ("林舟站在廊下静听雨声，陈墨缓步走过回廊，两人隔案对坐查看册页。" * 85)
+            + "\n\n陈墨心想他一定早有防备，林舟感到很害怕。\n\n"
+            + ("他不由得抬头望了一眼窗外。" * 6) + "\n",
+            encoding="utf-8",
+        )
+        lsp_res = nc.emit_verified_ast(cfg, 1, 2, p_yel)
+        assert lsp_res["verified"] is True and lsp_res["route"] == "FORWARD_TO_06_DIFF_COMMIT", lsp_res
+        warn_codes = {d["code"] for d in lsp_res["diagnostics"] if d["severity"] == "warning"}
+        assert {"POV_HEAD_HOP", "TELL_DONT_SHOW", "TIC_HOTSPOT"}.issubset(warn_codes), lsp_res["diagnostics"]
+
+
 def main():
     tests = [
         test_python_compile,
@@ -614,6 +715,7 @@ def main():
         test_v2_narrative_control_theory,
         test_v2_living_artifacts_and_release_integration,
         test_v21_six_node_loop_and_retcon_branch,
+        test_v22_manuscript_qc_scope,
     ]
     for fn in tests:
         fn()

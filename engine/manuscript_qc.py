@@ -1,0 +1,1297 @@
+# -*- coding: utf-8 -*-
+"""Novel Forge v2.2 完本全书 0-Token 质检扫雷、5万字 Map 切片器与提示词工厂（纯 Python stdlib）。
+
+面向百万字—四百万字完本小说（既支持 novel-forge 项目结构，也支持独立单文件 .txt/.md 或散章目录），
+实现「二八分层 + Map-Reduce」工业级完本质检底座：
+1. 章节序列完整性（缺号/跳号/重号）与全书字数分布统计异常报警（中位数/均值/标准差 + 硬字数门）；
+2. 基础排版与标点硬伤扩展扫描（书名号/圆括号/直角引号/弯双引号/弯单引号配对、半角标点混用、连续感叹/问号、制表符、多余空行）；
+3. 人名/地名/专有名词形近漂移模糊检测（O(N) 通配符分桶 + 相邻字互换，毫秒级扫出如“许平生→许平声/许生平”）；
+4. 单章高频口头禅与水词热力图（可配置观察词表 + 自适应单章统计突发检测，仅提示不僵硬阻塞）；
+5. 微观质感 0-Token 探针（第三人称限知 POV 视角偏移初筛、Tell-Don't-Show 抽象情绪过度解释探针，精确 Lxxx 行号）；
+6. 正文级人物“蒸发”与戏份衰减雷达（前期高频出场却在后 25% 彻底消失且无死亡记录的角色）；
+7. 黄金 10% 精修队列自动遴选（黄金前 3 章 + 开篇前 30 章 + 各卷收尾高潮/张力峰值章 + 大结局后 20 章）与低密度灌水嫌疑雷达；
+8. 5 万字章节边界确定性 Map 切片器（SHA-256 缓存断点续跑）与本作定制化三轮漏斗/四阶段质检提示词包导出。
+"""
+import argparse
+import hashlib
+import json
+import math
+import re
+import statistics
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from config_loader import cn_to_num, expand_volume_spec, load_config, num_to_cn  # noqa: E402
+from ctx_lib import Outline  # noqa: E402
+import ctx_prose_review  # noqa: E402
+import narrative_telemetry as nt  # noqa: E402
+import prose_guards  # noqa: E402
+import world_kernel as wk  # noqa: E402
+
+CHAPTER_HEAD_RE = re.compile(
+    r"^\s*(?:#{1,3}\s*)?(?:第\s*([〇零一二三四五六七八九十百千万两\d]+)\s*[章回节])(?:\s*[:：\-—._]?\s*(.*))?$"
+)
+VOL_HEAD_RE = re.compile(
+    r"^\s*(?:#{1,2}\s*|={2,}\s*)?第\s*([〇零一二三四五六七八九十百\d]+)\s*卷(?:\s*[:：\-—]?\s*(.*?))?(?:\s*={2,})?$"
+)
+QUOTE_STRIP_RE = re.compile(r"“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|\"[^\"\n]*\"")
+HALF_PUNCT_EXT_RE = re.compile(r"[\u4e00-\u9fff][,;:!?()]|[,;:!?()][\u4e00-\u9fff]")
+SPAM_PUNCT_RE = re.compile(r"[！!]{2,}|[？?]{2,}|！？！|？！\?")
+BLANK_RUN_RE = re.compile(r"\n{4,}")
+
+INTERNAL_THOUGHT_RE = re.compile(
+    r"(?:心想|暗道|心中暗忖|心里盘算|暗自思忖|内心一震|心头一沉|心中大骇|暗自冷笑|暗想|心底涌起|心里暗骂|心中暗惊|心下盘算|暗自琢磨)"
+)
+TELL_EMOTION_RE = re.compile(
+    r"(?:非常愤怒|十分紧张|感到很害怕|气氛很紧张|心中十分高兴|无比绝望|顿时大怒|不由大喜|"
+    r"极其愤怒|很是得意|十分震惊|心里很慌|情绪非常激动|非常伤心|十分害怕|非常开心|感到十分愤怒|"
+    r"心中无比愤怒|气氛十分压抑|内心十分纠结|心中充满愤怒|无比激动)"
+)
+
+SPEAKER_MINE_RE = re.compile(
+    r"(?:^|[，。！？；：、\n\s“「])([\u4e00-\u9fff]{2,3})(?:沉声|冷声|低声|轻声|淡淡|微微|缓缓|连忙|急忙|冷冷|默默|笑着|叹着)?"
+    r"(?:说道|答道|问道|喝道|笑道|叹道|冷笑|道|说|点头|摇头|转身|起身|皱眉|开口|缓步|快步|大步|上前|退后|推开|伸手|抬手|站起|坐下|与|和|同)"
+)
+PARTNER_MINE_RE = re.compile(
+    r"(?:与|和|同)([\u4e00-\u9fff]{2,3})(?:核对|商议|交谈|同行|交手|并肩|对坐|一起|站在|坐在|走在|来到|回到|前往|在|道|说|笑|叹|问|答)"
+)
+PARTICLE_IN_NAME_RE = re.compile(
+    r"[的了着是有不这那们就都很太更最还要会能到把被让给向从为以而但却若如当于之其所与和同及或个些么呢吧啊吗呀哇哦哼唉]"
+)
+
+DEFAULT_TIC_WORDS = [
+    "不由得", "微微一笑", "深吸一口气", "眼神一冷", "脸色一变",
+    "此时此刻", "竟然", "忍不住", "不禁", "仿佛",
+    "一丝", "淡淡道", "嘴角微扬", "瞳孔一缩", "空气仿佛凝固",
+]
+
+GENERIC_NON_NAMES = {
+    "自己", "对方", "众人", "大家", "他们", "她们", "我们", "你们", "这人", "那人",
+    "此人", "来人", "黑衣", "白衣", "青衣", "老人", "老者", "少年", "少女", "青年",
+    "男子", "女子", "声音", "眼神", "目光", "眉头", "嘴角", "双手", "心里", "心中",
+    "身形", "身影", "此时", "片刻", "随即", "随后", "忽然", "突然", "只是", "却是",
+    "但是", "不过", "然而", "因为", "所以", "如果", "虽然", "什么", "怎么", "为什么",
+    "没有", "不是", "已经", "还是", "或者", "可以", "应该", "必须", "知道", "觉得",
+    "看见", "听到", "看着", "说着", "笑着", "问道", "答道", "抬头", "低头", "转头",
+    "回头", "上前", "退后", "走出", "走进", "开口", "闭口", "心中", "内心", "脸上",
+    "身上", "手中", "手里", "门口", "门外", "窗外", "身后", "身前", "身旁", "一旁",
+    "一边", "一面", "一时", "一刻", "半晌", "良久", "顿时", "立刻", "马上", "连忙",
+    "急忙", "缓缓", "轻轻", "慢慢", "静静", "冷冷", "淡淡", "微微", "默默", "悄悄",
+    "接着", "然后", "于是", "因此", "而且", "并且", "甚至", "竟然", "居然", "果然",
+    "似乎", "仿佛", "好像", "一样", "一般", "这样", "那样", "这里", "那里", "这个时候",
+    "不知道", "不可能", "忍不住", "不由得", "深吸一", "吸一口", "一口气", "下一刻",
+    "这一刻", "那一刻", "下一秒", "没想", "想到", "说话", "开口", "沉默", "叹气",
+    "脸色", "神色", "表情", "语气", "话音", "脚步", "身影", "气息", "力量", "速度",
+    "方向", "地方", "时候", "时间", "今天", "明天", "昨天", "今晚", "今夜", "次日",
+    "清晨", "午后", "黄昏", "夜晚", "深夜", "黎明", "天色", "天空", "大地", "空气",
+    "周围", "四周", "眼前", "面前", "背后", "头顶", "脚下", "心里", "脑海", "耳边",
+    "鼻尖", "指尖", "掌心", "胸口", "肩头", "背影", "视线", "动作", "反应", "情绪",
+    "记忆", "事情", "问题", "办法", "机会", "结果", "原因", "消息", "秘密", "真相",
+    "决定", "计划", "目标", "任务", "条件", "代价", "风险", "危险", "安全", "和平",
+}
+
+COMMON_BIGRAM_STOP = GENERIC_NON_NAMES | {
+    "一个", "两个", "三个", "几个", "一些", "一点", "一下", "一声", "一眼", "一步",
+    "一次", "一切", "一直", "一起", "一边", "一面", "一身", "一手", "一心", "一口",
+    "东西", "南北", "上下", "左右", "前后", "内外", "大小", "多少", "高低", "长短",
+    "自己", "别人", "他人", "旁人", "外人", "熟人", "故人", "亲人", "敌人", "友人",
+    "人们", "有人", "无人", "没人", "人人", "所有", "全部", "整个", "几乎", "完全",
+    "根本", "其实", "确实", "的确", "当然", "自然", "肯定", "一定", "必然", "或许",
+    "也许", "可能", "大概", "大约", "左右", "上下", "前后", "期间", "之内", "之外",
+    "之中", "之上", "之下", "之前", "之后", "以后", "以前", "以来", "为止", "开始",
+    "结束", "继续", "停止", "出现", "消失", "离开", "回来", "回去", "来到", "到达",
+    "进入", "走出", "走向", "走来", "走去", "走过", "站起", "坐下", "躺下", "转身",
+    "回头", "抬头", "低头", "伸手", "抬手", "挥手", "摆手", "握手", "放手", "松手",
+    "眼神", "目光", "脸色", "神色", "神情", "表情", "声音", "语气", "话语", "笑容",
+    "冷笑", "苦笑", "轻笑", "大笑", "微笑", "笑了", "说道", "问道", "答道", "说道",
+    "看着", "盯着", "望着", "扫了", "看了", "听见", "听到", "听完", "明白", "理解",
+    "相信", "怀疑", "担心", "害怕", "紧张", "愤怒", "高兴", "开心", "难过", "失望",
+}
+
+
+def _clean_body_lines(raw_text: str):
+    cleaned = prose_guards.END_STATE_BLOCK_RE.sub("", raw_text.replace("\r\n", "\n"))
+    raw_lines = cleaned.split("\n")
+    body = [ln.strip() for ln in raw_lines if ln.strip() and not ln.strip().startswith(("#", ">", "<!--"))]
+    return raw_lines, body
+
+
+def _cjk_char_count(paras) -> int:
+    return sum(len(re.sub(r"\s+", "", p)) for p in paras)
+
+
+def _split_single_manuscript(path: Path) -> list:
+    """将单文件全本 .txt / .md 按卷/章标题切分为标准化章节列表。"""
+    text = path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    lines = text.split("\n")
+    chapters = []
+    cur_vol = 1
+    cur_ch = None
+    cur_title = ""
+    cur_buf = []
+    cur_start_line = 1
+
+    def _flush():
+        nonlocal cur_ch, cur_title, cur_buf
+        if cur_ch is None and not any(x.strip() for x in cur_buf):
+            return
+        raw = "\n".join(cur_buf).strip()
+        if not raw:
+            return
+        raw_lines, body_paras = _clean_body_lines(raw)
+        ch_num = cur_ch if cur_ch is not None else (len(chapters) + 1)
+        chapters.append({
+            "global_idx": len(chapters) + 1,
+            "volume": cur_vol,
+            "chapter": ch_num,
+            "title": cur_title or f"第 {ch_num} 章",
+            "file": f"{path.name}:L{cur_start_line}",
+            "path": str(path),
+            "start_line": cur_start_line,
+            "lines": raw_lines,
+            "body_paras": body_paras,
+            "body": "\n".join(body_paras),
+            "chars": _cjk_char_count(body_paras),
+        })
+        cur_buf = []
+
+    for idx, ln in enumerate(lines, 1):
+        vm = VOL_HEAD_RE.match(ln)
+        if vm and not CHAPTER_HEAD_RE.match(ln):
+            vnum = cn_to_num(vm.group(1))
+            if vnum:
+                _flush()
+                cur_vol = vnum
+                cur_ch = None
+                cur_title = ""
+                cur_start_line = idx + 1
+                continue
+        cm = CHAPTER_HEAD_RE.match(ln)
+        if cm:
+            _flush()
+            cnum = cn_to_num(cm.group(1))
+            cur_ch = cnum if cnum is not None else (len(chapters) + 1)
+            t_tail = (cm.group(2) or "").strip()
+            cur_title = f"第 {cur_ch} 章 {t_tail}".strip()
+            cur_start_line = idx
+            cur_buf = [ln]
+            continue
+        cur_buf.append(ln)
+    _flush()
+
+    if not chapters and text.strip():
+        raw_lines, body_paras = _clean_body_lines(text)
+        chapters.append({
+            "global_idx": 1,
+            "volume": 1,
+            "chapter": 1,
+            "title": path.stem,
+            "file": path.name,
+            "path": str(path),
+            "start_line": 1,
+            "lines": raw_lines,
+            "body_paras": body_paras,
+            "body": "\n".join(body_paras),
+            "chars": _cjk_char_count(body_paras),
+        })
+    return chapters
+
+
+def load_manuscript_chapters(cfg, source=None, volumes=None) -> dict:
+    """加载完本全书章节：支持 novel-forge 项目、单文件全本 .txt/.md 或散章目录。"""
+    chapters = []
+    missing_chapters = []
+    duplicate_chapters = {}
+    sequence_jumps = []
+    mode = "project"
+
+    if source:
+        sp = Path(source)
+        if not sp.is_absolute():
+            cand = cfg.root / sp
+            sp = cand if cand.exists() else sp.resolve()
+        if sp.is_file():
+            mode = "single_file"
+            chapters = _split_single_manuscript(sp)
+        elif sp.is_dir():
+            mode = "directory"
+            files = sorted(
+                [p for p in sp.rglob("*") if p.is_file() and p.suffix.lower() in (".md", ".txt") and "台账" not in p.name],
+                key=lambda x: x.as_posix(),
+            )
+            by_ch = defaultdict(list)
+            for idx, fp in enumerate(files, 1):
+                m = re.search(r"第\s*([〇零一二三四五六七八九十百千万两\d]+)\s*章|ch[_\-]?(\d+)", fp.stem, flags=re.I)
+                cnum = cn_to_num(m.group(1)) if (m and m.group(1)) else (int(m.group(2)) if (m and m.group(2)) else idx)
+                by_ch[cnum].append(fp)
+            for cnum in sorted(by_ch):
+                flist = by_ch[cnum]
+                if len(flist) > 1:
+                    duplicate_chapters[f"v1_ch{cnum}"] = [p.name for p in flist]
+                fp = flist[0]
+                raw = fp.read_text(encoding="utf-8", errors="replace")
+                raw_lines, body_paras = _clean_body_lines(raw)
+                first_h = next((ln[2:].strip() for ln in raw_lines if ln.startswith("# ")), fp.stem)
+                chapters.append({
+                    "global_idx": len(chapters) + 1,
+                    "volume": 1,
+                    "chapter": cnum,
+                    "title": first_h,
+                    "file": fp.name,
+                    "path": str(fp),
+                    "start_line": 1,
+                    "lines": raw_lines,
+                    "body_paras": body_paras,
+                    "body": "\n".join(body_paras),
+                    "chars": _cjk_char_count(body_paras),
+                })
+        else:
+            raise FileNotFoundError(f"找不到完本输入源：{source}")
+    else:
+        vol_list = expand_volume_spec(volumes or f"1-{cfg.volume_count()}", max_vol=999)
+        for v in vol_list:
+            o = Outline(v, cfg)
+            pdir = cfg.prose_dir(v)
+            scanned_all = defaultdict(list)
+            if pdir.exists():
+                for fp in sorted(pdir.glob("*.md")):
+                    m = re.match(r"^第0*(\d+)章", fp.name)
+                    if m:
+                        scanned_all[int(m.group(1))].append(fp)
+            expected = sorted(o.chapters.keys()) if (o.ok and o.chapters) else sorted(scanned_all.keys())
+            for ch in expected:
+                flist = scanned_all.get(ch) or ctx_prose_review.find_prose_files(cfg, v, ch)
+                if not flist:
+                    missing_chapters.append({"volume": v, "chapter": ch})
+                    continue
+                if len(flist) > 1:
+                    duplicate_chapters[f"v{v}_ch{ch}"] = [p.name for p in flist]
+                fp = flist[0]
+                raw = fp.read_text(encoding="utf-8", errors="replace")
+                raw_lines, body_paras = _clean_body_lines(raw)
+                first_h = next((ln[2:].strip() for ln in raw_lines if ln.startswith("# ")), fp.stem)
+                chapters.append({
+                    "global_idx": len(chapters) + 1,
+                    "volume": v,
+                    "chapter": ch,
+                    "title": first_h,
+                    "file": cfg.rel_posix(fp),
+                    "path": str(fp),
+                    "start_line": 1,
+                    "lines": raw_lines,
+                    "body_paras": body_paras,
+                    "body": "\n".join(body_paras),
+                    "chars": _cjk_char_count(body_paras),
+                })
+
+    # Detect chapter number jumps within each volume
+    by_vol = defaultdict(list)
+    for c in chapters:
+        by_vol[c["volume"]].append(c["chapter"])
+    for v, chs in sorted(by_vol.items()):
+        seen = Counter(chs)
+        for ch_n, cnt in seen.items():
+            if cnt > 1 and f"v{v}_ch{ch_n}" not in duplicate_chapters:
+                duplicate_chapters[f"v{v}_ch{ch_n}"] = [f"同号出现 {cnt} 次"]
+        uniq = sorted(seen.keys())
+        for a, b in zip(uniq, uniq[1:]):
+            if b > a + 1:
+                sequence_jumps.append({"volume": v, "after": a, "before": b, "missing_count": b - a - 1})
+
+    return {
+        "mode": mode,
+        "chapters": chapters,
+        "missing_chapters": missing_chapters,
+        "duplicate_chapters": duplicate_chapters,
+        "sequence_jumps": sequence_jumps,
+    }
+
+
+def _collect_registered_entities(cfg, chapters: list):
+    """汇总项目已知人物/实体/道具与死亡名单（零硬编码，100% 配置与语料驱动）。"""
+    known = set()
+    dead_names = set()
+
+    prot = str((cfg.book or {}).get("protagonist") or "").strip()
+    if 2 <= len(prot) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", prot):
+        known.add(prot)
+    for al, full in ((cfg.names or {}).get("aliases") or {}).items():
+        for nm in (al, full):
+            nm = str(nm or "").strip()
+            if 2 <= len(nm) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", nm):
+                known.add(nm)
+
+    # Dead guards from config & vol ctx.json
+    for v in range(1, cfg.volume_count() + 1):
+        gcfg = prose_guards.load_guard_config(cfg, v)
+        for dg in (gcfg.get("dead_guards") or []):
+            nm = str(dg.get("name") or "").strip()
+            if nm:
+                dead_names.add(nm)
+                if 2 <= len(nm) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", nm):
+                    known.add(nm)
+        o = Outline(v, cfg)
+        if o.ok:
+            for row in o.people:
+                nm = re.sub(r"[（(〔\[「『].*$", "", str(row[0] or "")).strip()
+                for part in re.split(r"[／/·]", nm):
+                    part = part.strip()
+                    if 2 <= len(part) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", part):
+                        known.add(part)
+
+    # World kernel entities & items
+    if wk.has_world_ledger(cfg):
+        try:
+            conn, _, _ = wk.materialize(cfg)
+            for nm, alive in conn.execute("SELECT name, alive FROM entities").fetchall():
+                nm = str(nm or "").strip()
+                if 2 <= len(nm) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", nm):
+                    known.add(nm)
+                if alive == 0 and nm:
+                    dead_names.add(nm)
+            for nm, in conn.execute("SELECT name FROM items").fetchall():
+                nm = str(nm or "").strip()
+                if 2 <= len(nm) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", nm):
+                    known.add(nm)
+            conn.close()
+        except Exception:
+            pass
+
+    # Also auto-mine frequent 2-3 char speaker/actor/partner names from prose (works on raw standalone .txt!)
+    speaker_cnt = Counter()
+    for ch in chapters:
+        for pat in (SPEAKER_MINE_RE, PARTNER_MINE_RE):
+            for m in pat.finditer(ch["body"]):
+                cand = m.group(1)
+                if cand not in GENERIC_NON_NAMES and cand not in COMMON_BIGRAM_STOP and not PARTICLE_IN_NAME_RE.search(cand):
+                    speaker_cnt[cand] += 1
+    auto_mined = {nm for nm, cnt in speaker_cnt.items() if cnt >= 5}
+    return known, auto_mined, dead_names, speaker_cnt
+
+
+def detect_entity_drift(
+    chapters: list,
+    registered_names: set,
+    auto_mined_names: set = None,
+    min_canon_count: int = 4,
+    max_typo_count: int = 5,
+    max_ratio: float = 0.25,
+) -> list:
+    """O(N) 专名/人名形近漂移模糊检测：抓单字形近替换（如许平生→许平声）与邻字颠倒（如许平生→许生平）。"""
+    canon_pool = set(registered_names or set()) | set(auto_mined_names or set())
+    canon_pool = {
+        n for n in canon_pool
+        if 2 <= len(n) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", n) and n not in GENERIC_NON_NAMES
+    }
+    if not canon_pool or not chapters:
+        return []
+
+    # Build O(1) wildcard-mask lookup & adjacent-transposition lookup ONLY for canonical names
+    # For each canonical name of length L:
+    # - sub_buckets[(L, pos, masked)] -> [canon_name]  (for L>=3, any pos; for L==2, pos=1 same surname OR pos=0 same given name)
+    # - swap_buckets[swapped_form] -> [canon_name]
+    sub_buckets = defaultdict(list)
+    swap_buckets = defaultdict(list)
+    lengths_needed = set()
+    canon_counts = Counter()
+
+    # First pass: exact counts of canonical names
+    for ch in chapters:
+        body = ch["body"]
+        for nm in canon_pool:
+            c = body.count(nm)
+            if c:
+                canon_counts[nm] += c
+
+    active_canons = {
+        nm for nm in canon_pool
+        if (nm in (registered_names or set()) and canon_counts[nm] >= 2)
+        or canon_counts[nm] >= min_canon_count
+    }
+    if not active_canons:
+        return []
+
+    for nm in sorted(active_canons):
+        L = len(nm)
+        lengths_needed.add(L)
+        for pos in range(L):
+            mask = nm[:pos] + "*" + nm[pos + 1:]
+            sub_buckets[(L, pos, mask)].append(nm)
+        for pos in range(L - 1):
+            if nm[pos] != nm[pos + 1]:
+                swapped = nm[:pos] + nm[pos + 1] + nm[pos] + nm[pos + 2:]
+                if swapped != nm and swapped not in active_canons:
+                    swap_buckets[swapped].append(nm)
+
+    # Second pass: scan CJK spans & probe buckets (only track rare suspect variants)
+    suspect_hits = defaultdict(list)  # (canon, suspect, kind) -> [(vol, ch, file, line_no, snippet)]
+    suspect_total = Counter()
+    cjk_span_re = re.compile(r"[\u4e00-\u9fff]{2,}")
+
+    # For 2-char names, require speaker/action context to avoid noisy everyday bigrams like “林中/木舟”
+    two_char_ctx_re = re.compile(
+        r"(?:^|[，。！？；\s“「])([\u4e00-\u9fff]{2})(?:道|说|笑|叹|问|答|喝|点头|摇头|转身|起身|皱眉|冷声|低声|轻声|淡淡|开口|上前|伸手|抬手|走来|走出|看着|盯着|望着|心里|心中|一愣|一惊|微微|缓缓|连忙)"
+    )
+
+    for ch in chapters:
+        for line_idx, raw_ln in enumerate(ch["lines"], 1):
+            if line_idx == 1 and raw_ln.strip().startswith("#"):
+                continue
+            # 2-char context-anchored candidates
+            if 2 in lengths_needed:
+                for m in two_char_ctx_re.finditer(raw_ln):
+                    tok = m.group(1)
+                    if tok in active_canons or tok in COMMON_BIGRAM_STOP:
+                        continue
+                    # Check transposition first
+                    for cn in swap_buckets.get(tok, ()):
+                        key = (cn, tok, "邻字颠倒")
+                        suspect_total[key] += 1
+                        if len(suspect_hits[key]) < 5:
+                            suspect_hits[key].append({
+                                "volume": ch["volume"], "chapter": ch["chapter"],
+                                "file": ch["file"], "line": line_idx, "snippet": raw_ln.strip()[:46],
+                            })
+                    # Same-surname substitution (e.g. 林舟 -> 林周): keep pos=1 masked (same first char)
+                    for cn in sub_buckets.get((2, 1, tok[0] + "*"), ()):
+                        if cn != tok:
+                            key = (cn, tok, "形近/同姓笔误")
+                            suspect_total[key] += 1
+                            if len(suspect_hits[key]) < 5:
+                                suspect_hits[key].append({
+                                    "volume": ch["volume"], "chapter": ch["chapter"],
+                                    "file": ch["file"], "line": line_idx, "snippet": raw_ln.strip()[:46],
+                                })
+
+            # 3-4 char general CJK scan (very low false-positive rate!)
+            long_lens = [L for L in lengths_needed if L >= 3]
+            if long_lens:
+                for sm in cjk_span_re.finditer(raw_ln):
+                    span = sm.group(0)
+                    slen = len(span)
+                    for L in long_lens:
+                        if slen < L:
+                            continue
+                        for i in range(slen - L + 1):
+                            tok = span[i:i + L]
+                            if tok in active_canons or tok in GENERIC_NON_NAMES:
+                                continue
+                            if tok in swap_buckets:
+                                for cn in swap_buckets[tok]:
+                                    key = (cn, tok, "邻字颠倒")
+                                    suspect_total[key] += 1
+                                    if len(suspect_hits[key]) < 5:
+                                        suspect_hits[key].append({
+                                            "volume": ch["volume"], "chapter": ch["chapter"],
+                                            "file": ch["file"], "line": line_idx, "snippet": raw_ln.strip()[:46],
+                                        })
+                                continue
+                            for pos in range(L):
+                                mask = tok[:pos] + "*" + tok[pos + 1:]
+                                cns = sub_buckets.get((L, pos, mask))
+                                if not cns:
+                                    continue
+                                for cn in cns:
+                                    if cn == tok:
+                                        continue
+                                    key = (cn, tok, "单字漂移")
+                                    suspect_total[key] += 1
+                                    if len(suspect_hits[key]) < 5:
+                                        suspect_hits[key].append({
+                                            "volume": ch["volume"], "chapter": ch["chapter"],
+                                            "file": ch["file"], "line": line_idx, "snippet": raw_ln.strip()[:46],
+                                        })
+
+    findings = []
+    seen_pairs = set()
+    for (cn, tok, kind), cnt in suspect_total.most_common():
+        if cnt > max_typo_count:
+            continue
+        c_cnt = canon_counts[cn]
+        if c_cnt <= cnt or (cnt / max(1, c_cnt)) > max_ratio:
+            continue
+        if (cn, tok) in seen_pairs:
+            continue
+        seen_pairs.add((cn, tok))
+        findings.append({
+            "canonical": cn,
+            "canonical_count": c_cnt,
+            "suspect": tok,
+            "suspect_count": cnt,
+            "kind": kind,
+            "hits": suspect_hits[(cn, tok, kind)],
+        })
+    findings.sort(key=lambda x: (-x["canonical_count"], x["suspect_count"]))
+    return findings[:80]
+
+
+def detect_tic_heatmap(chapters: list, watch_words=None, threshold: int = 5, auto_burst_threshold: int = 7, entity_names=None) -> dict:
+    """单章高频口头禅与水词热力图（仅作风格提示，不作跨题材禁词硬阻塞）。"""
+    words = [str(w).strip() for w in (watch_words if watch_words is not None else DEFAULT_TIC_WORDS) if str(w).strip()]
+    ent_set = set(entity_names or set())
+    hot_chapters = []
+    global_watch_counts = Counter()
+
+    for ch in chapters:
+        body = ch["body"]
+        watch_hits = []
+        for w in words:
+            c = body.count(w)
+            if c > 0:
+                global_watch_counts[w] += c
+            if c >= threshold:
+                watch_hits.append({"term": w, "count": c, "source": "watch"})
+        watch_hits.sort(key=lambda x: -x["count"])
+
+        # Adaptive intra-chapter 3-4 char burst detector (catches author-specific tics not in watch list)
+        clean = re.sub(r"[^\u4e00-\u9fff]", "", body)
+        bursts = Counter()
+        for n in (4, 3):
+            for i in range(max(0, len(clean) - n + 1)):
+                g = clean[i:i + n]
+                if g not in ent_set and g not in GENERIC_NON_NAMES and g not in words:
+                    bursts[g] += 1
+        existing_terms = {h["term"] for h in watch_hits}
+        burst_hits = []
+        for g, c in bursts.most_common(40):
+            if c < auto_burst_threshold:
+                break
+            if any(g in e or e in g for e in existing_terms) or any(e in g for e in ent_set if len(e) >= 2):
+                continue
+            # Avoid sliding-window overlap spam (skip if shares >=2 consecutive chars with an already-kept burst)
+            if any(any(g[k:k + 2] in b["term"] for k in range(len(g) - 1)) for b in burst_hits):
+                continue
+            burst_hits.append({"term": g, "count": c, "source": "burst"})
+            existing_terms.add(g)
+            if len(burst_hits) >= 4:
+                break
+
+        hits = watch_hits[:6] + burst_hits
+        if hits:
+            hot_chapters.append({
+                "volume": ch["volume"],
+                "chapter": ch["chapter"],
+                "file": ch["file"],
+                "hotspots": hits,
+            })
+
+    return {
+        "threshold": threshold,
+        "hot_chapter_count": len(hot_chapters),
+        "global_top_tics": [{"term": w, "total": c} for w, c in global_watch_counts.most_common(15) if c > 0],
+        "hot_chapters": hot_chapters[:60],
+    }
+
+
+def detect_micro_prose_signals(
+    chapters: list,
+    pov_mode: str = "third_limited",
+    default_pov: str = "",
+    known_cast: set = None,
+) -> dict:
+    """单章微观质感 0-Token 探针：POV 视角偏移初筛 + Tell-Don't-Show 抽象情绪 + 排版标点硬伤。"""
+    pov_alerts = []
+    tell_alerts = []
+    typo_blockers = []
+    typo_warnings = []
+
+    other_cast = sorted(
+        [n for n in (known_cast or set()) if n and n != default_pov and 2 <= len(n) <= 4],
+        key=len, reverse=True,
+    )
+    pov_re = None
+    if pov_mode == "third_limited" and other_cast:
+        cast_pat = "|".join(re.escape(n) for n in other_cast[:120])
+        pov_re = re.compile(rf"({cast_pat})[^。！？；\n]{{0,12}}({INTERNAL_THOUGHT_RE.pattern})")
+
+    for ch in chapters:
+        raw_text = "\n".join(ch["lines"])
+        # 1. Pairing checks (including single curly quotes ‘’)
+        for op, cl, label in (("《", "》", "书名号"), ("（", "）", "圆括号"), ("「", "」", "直角引号"), ("‘", "’", "弯单引号")):
+            if raw_text.count(op) != raw_text.count(cl):
+                typo_blockers.append({
+                    "volume": ch["volume"], "chapter": ch["chapter"], "file": ch["file"], "line": 1,
+                    "code": "UNPAIRED_PUNCT", "message": f"{label}不成对（{raw_text.count(op)}/{raw_text.count(cl)}）",
+                })
+        # Double curly quotes paragraph state machine
+        in_q = False
+        for i, para in enumerate(ch["body_paras"], 1):
+            o, c = para.count("“"), para.count("”")
+            if in_q and para.startswith("“"):
+                o -= 1
+            if c > o + (1 if in_q else 0):
+                typo_blockers.append({
+                    "volume": ch["volume"], "chapter": ch["chapter"], "file": ch["file"], "line": i,
+                    "code": "UNPAIRED_QUOTE", "message": f"第 {i} 段弯双引号多闭",
+                })
+            in_q = (o + (1 if in_q else 0)) > c
+        if in_q:
+            typo_blockers.append({
+                "volume": ch["volume"], "chapter": ch["chapter"], "file": ch["file"], "line": len(ch["lines"]),
+                "code": "UNPAIRED_QUOTE", "message": "章末仍有未闭合弯双引号",
+            })
+
+        if BLANK_RUN_RE.search(raw_text):
+            typo_warnings.append({
+                "volume": ch["volume"], "chapter": ch["chapter"], "file": ch["file"], "line": 1,
+                "code": "EXCESS_BLANKS", "message": "存在连续 3 行以上多余空行",
+            })
+
+        for ln_no, raw_ln in enumerate(ch["lines"], 1):
+            if ln_no == 1 and raw_ln.strip().startswith("#"):
+                continue
+            if "\t" in raw_ln:
+                typo_warnings.append({
+                    "volume": ch["volume"], "chapter": ch["chapter"], "file": ch["file"], "line": ln_no,
+                    "code": "TAB_CHAR", "message": f"L{ln_no:03d}: 含制表符 \\t",
+                })
+            hm = HALF_PUNCT_EXT_RE.search(raw_ln)
+            if hm:
+                typo_blockers.append({
+                    "volume": ch["volume"], "chapter": ch["chapter"], "file": ch["file"], "line": ln_no,
+                    "code": "HALFWIDTH_PUNCT", "message": f"L{ln_no:03d}: 中文旁半角标点「{hm.group(0)}」",
+                })
+            sm = SPAM_PUNCT_RE.search(raw_ln)
+            if sm:
+                typo_warnings.append({
+                    "volume": ch["volume"], "chapter": ch["chapter"], "file": ch["file"], "line": ln_no,
+                    "code": "REPEAT_PUNCT", "message": f"L{ln_no:03d}: 连续感叹/问号「{sm.group(0)}」",
+                })
+
+            # Strip quoted dialogue before POV & Tell-Don't-Show checks
+            narr = QUOTE_STRIP_RE.sub("", raw_ln)
+            if pov_re:
+                pm = pov_re.search(narr)
+                if pm:
+                    pov_alerts.append({
+                        "volume": ch["volume"], "chapter": ch["chapter"], "file": ch["file"], "line": ln_no,
+                        "actor": pm.group(1), "trigger": pm.group(2), "snippet": raw_ln.strip()[:48],
+                    })
+            tm = TELL_EMOTION_RE.search(narr)
+            if tm:
+                tell_alerts.append({
+                    "volume": ch["volume"], "chapter": ch["chapter"], "file": ch["file"], "line": ln_no,
+                    "phrase": tm.group(0), "snippet": raw_ln.strip()[:48],
+                })
+
+    return {
+        "pov_drift_count": len(pov_alerts),
+        "pov_drift_alerts": pov_alerts[:80],
+        "tell_dont_show_count": len(tell_alerts),
+        "tell_dont_show_alerts": tell_alerts[:80],
+        "typography_blocker_count": len(typo_blockers),
+        "typography_blockers": typo_blockers[:80],
+        "typography_warning_count": len(typo_warnings),
+        "typography_warnings": typo_warnings[:80],
+    }
+
+
+def detect_length_outliers(chapters: list, min_chars: int = 2000, max_chars: int = 8000) -> dict:
+    """全书章节字数统计分布与异常章检测（兼顾硬门控 + 统计学离群值）。"""
+    if not chapters:
+        return {"stats": {}, "hard_violations": [], "statistical_outliers": []}
+    counts = [c["chars"] for c in chapters]
+    mean_c = round(statistics.mean(counts), 1)
+    med_c = round(statistics.median(counts), 1)
+    std_c = round(statistics.pstdev(counts), 1) if len(counts) >= 2 else 0.0
+    sorted_c = sorted(counts)
+    p10 = sorted_c[int(len(sorted_c) * 0.1)]
+    p90 = sorted_c[min(len(sorted_c) - 1, int(len(sorted_c) * 0.9))]
+
+    hard_violations = []
+    stat_outliers = []
+    for c in chapters:
+        n = c["chars"]
+        if min_chars > 0 and n < min_chars:
+            hard_violations.append({"volume": c["volume"], "chapter": c["chapter"], "file": c["file"], "chars": n, "kind": "UNDER_MIN", "limit": min_chars})
+        elif max_chars > 0 and n > max_chars:
+            hard_violations.append({"volume": c["volume"], "chapter": c["chapter"], "file": c["file"], "chars": n, "kind": "OVER_MAX", "limit": max_chars})
+
+        if len(chapters) >= 4 and med_c > 0:
+            if n < med_c * 0.55 or (std_c > 150 and n < mean_c - 2.2 * std_c):
+                stat_outliers.append({"volume": c["volume"], "chapter": c["chapter"], "file": c["file"], "chars": n, "median": med_c, "kind": "ANOMALOUS_SHORT"})
+            elif n > med_c * 1.85 or (std_c > 150 and n > mean_c + 2.2 * std_c):
+                stat_outliers.append({"volume": c["volume"], "chapter": c["chapter"], "file": c["file"], "chars": n, "median": med_c, "kind": "ANOMALOUS_LONG"})
+
+    return {
+        "stats": {
+            "total_chapters": len(chapters),
+            "total_chars": sum(counts),
+            "mean": mean_c,
+            "median": med_c,
+            "std": std_c,
+            "min": sorted_c[0],
+            "p10": p10,
+            "p90": p90,
+            "max": sorted_c[-1],
+        },
+        "hard_violations": hard_violations[:80],
+        "statistical_outliers": stat_outliers[:80],
+    }
+
+
+def detect_character_evaporation(
+    chapters: list,
+    cast_names: set,
+    dead_names: set = None,
+    min_chapters: int = 5,
+    vanish_tail_ratio: float = 0.25,
+) -> list:
+    """正文级人物“蒸发”雷达：前期高频登场却在全书末尾 ≥25% 彻底无交代消失的存活角色。"""
+    n_total = len(chapters)
+    if n_total < 8 or not cast_names:
+        return []
+    dead = set(dead_names or set())
+    cutoff_idx = int(n_total * (1.0 - vanish_tail_ratio))
+    appearances = defaultdict(list)
+
+    for ch in chapters:
+        body = ch["body"]
+        for nm in cast_names:
+            if nm in body:
+                appearances[nm].append(ch["global_idx"])
+
+    evaporated = []
+    for nm, idxs in appearances.items():
+        if nm in dead or len(idxs) < min_chapters:
+            continue
+        last_idx = idxs[-1]
+        if last_idx <= cutoff_idx:
+            last_ch = chapters[last_idx - 1]
+            evaporated.append({
+                "name": nm,
+                "chapter_count": len(idxs),
+                "first_global_idx": idxs[0],
+                "last_global_idx": last_idx,
+                "last_seen": f"卷{last_ch['volume']} ch{last_ch['chapter']} ({last_ch['file']})",
+                "silent_tail_chapters": n_total - last_idx,
+                "silent_tail_pct": round(100.0 * (n_total - last_idx) / n_total, 1),
+            })
+    evaporated.sort(key=lambda x: (-x["chapter_count"], -x["silent_tail_chapters"]))
+    return evaporated[:40]
+
+
+def select_golden_10_and_filler_risks(chapters: list, cfg) -> dict:
+    """二八分层自动遴选器：选出需 AI 精修的黄金 10%（黄金前 3 章/开篇前 30 章/各卷收尾高潮/大结局后 20 章）及低密度灌水嫌疑章。"""
+    n_total = len(chapters)
+    if n_total == 0:
+        return {"golden_first_3": [], "golden_queue": [], "micro_batches": [], "filler_suspects": []}
+
+    open_cap = int((cfg.qc or {}).get("golden_opening_chapters", 30))
+    end_cap = int((cfg.qc or {}).get("golden_ending_chapters", 20))
+    open_n = min(open_cap, max(3, int(math.ceil(n_total * 0.10)))) if n_total > 3 else n_total
+    end_n = min(end_cap, max(2, int(math.ceil(n_total * 0.05)))) if n_total > 5 else n_total
+
+    signals = []
+    by_vol = defaultdict(list)
+    for ch in chapters:
+        sig = nt.measure_chapter_signals(ch["body"], is_text=True)
+        sig["global_idx"] = ch["global_idx"]
+        sig["volume"] = ch["volume"]
+        sig["chapter"] = ch["chapter"]
+        sig["file"] = ch["file"]
+        signals.append(sig)
+        by_vol[ch["volume"]].append((ch, sig))
+
+    reasons = defaultdict(list)
+    # 1. Golden first 3 & opening window
+    for ch in chapters[:3]:
+        reasons[ch["global_idx"]].append("黄金前3章(开篇留存测试)")
+    for ch in chapters[3:open_n]:
+        reasons[ch["global_idx"]].append(f"开篇前{open_n}章")
+
+    # 2. Each volume's climax tail (last 3) + climax_ranges + peak tension chapter
+    for v, items in sorted(by_vol.items()):
+        for ch, _ in items[-3:]:
+            reasons[ch["global_idx"]].append(f"卷{v}收尾高潮")
+        for ch, _ in items:
+            if prose_guards.is_climax_chapter(cfg, v, ch["chapter"]):
+                reasons[ch["global_idx"]].append(f"卷{v}配置高潮区")
+        if items:
+            peak_ch, peak_sig = max(items, key=lambda pair: pair[1]["vector"]["tension"])
+            if peak_sig["vector"]["tension"] >= 45.0:
+                reasons[peak_ch["global_idx"]].append(f"卷{v}张力峰值({peak_sig['vector']['tension']:.0f})")
+
+    # 3. Finale closing chapters
+    for ch in chapters[max(0, n_total - end_n):]:
+        reasons[ch["global_idx"]].append(f"大结局后{end_n}章")
+
+    # Build deduplicated Golden queue ordered by global_idx
+    golden_queue = []
+    for ch in chapters:
+        rs = list(dict.fromkeys(reasons.get(ch["global_idx"], [])))
+        if rs:
+            golden_queue.append({
+                "global_idx": ch["global_idx"],
+                "volume": ch["volume"],
+                "chapter": ch["chapter"],
+                "title": ch["title"],
+                "file": ch["file"],
+                "chars": ch["chars"],
+                "reasons": rs,
+            })
+
+    # Group golden queue into 3-5 chapter batches for Round 3 micro-polish (4 chars per batch target)
+    micro_batches = []
+    cur_batch = []
+    cur_chars = 0
+    for item in golden_queue:
+        if cur_batch and (len(cur_batch) >= 4 or cur_chars + item["chars"] > 16000):
+            micro_batches.append(cur_batch)
+            cur_batch = []
+            cur_chars = 0
+        cur_batch.append(item)
+        cur_chars += item["chars"]
+    if cur_batch:
+        micro_batches.append(cur_batch)
+
+    # Low-density filler suspects: simultaneously flat tension, weak hook, low action, low dialogue
+    filler_suspects = []
+    for sig in signals:
+        v = sig["vector"]
+        if sig["chars"] >= 1500 and v["tension"] <= 28.0 and v["hook_intensity"] <= 35.0 and v["action_density"] <= 15.0 and v["dialogue_intensity"] <= 25.0:
+            filler_suspects.append({
+                "global_idx": sig["global_idx"],
+                "volume": sig["volume"],
+                "chapter": sig["chapter"],
+                "file": sig["file"],
+                "chars": sig["chars"],
+                "tension": v["tension"],
+                "hook_intensity": v["hook_intensity"],
+                "info_density": v["info_density"],
+            })
+
+    return {
+        "golden_first_3": [c["file"] for c in chapters[:3]],
+        "golden_count": len(golden_queue),
+        "golden_ratio_pct": round(100.0 * len(golden_queue) / n_total, 1),
+        "golden_queue": golden_queue,
+        "micro_batches": micro_batches,
+        "filler_suspect_count": len(filler_suspects),
+        "filler_suspects": filler_suspects[:60],
+    }
+
+
+def chunk_manuscript(cfg, chapters: list, out_dir=None, target_chars: int = None) -> dict:
+    """5 万字章节边界确定性 Map 切片器（零破坏章节边界 + SHA-256 增量缓存清单）。"""
+    chunk_size = max(5000, int(target_chars or (cfg.qc or {}).get("map_chunk_chars", 50000)))
+    dest = Path(out_dir) if out_dir else (cfg.path("reports_dir") / "qc" / "chunks")
+    if not dest.is_absolute():
+        dest = cfg.root / dest
+    dest.mkdir(parents=True, exist_ok=True)
+
+    batches = []
+    cur_chs = []
+    cur_chars = 0
+
+    def _emit():
+        nonlocal cur_chs, cur_chars
+        if not cur_chs:
+            return
+        idx = len(batches) + 1
+        c_first, c_last = cur_chs[0], cur_chs[-1]
+        fname = f"batch_{idx:03d}_v{c_first['volume']}ch{c_first['chapter']:04d}-v{c_last['volume']}ch{c_last['chapter']:04d}.md"
+        fpath = dest / fname
+        parts = [
+            f"# Map 建账切片 #{idx:03d}（共 {len(cur_chs)} 章｜约 {cur_chars:,} 字｜卷{c_first['volume']} 第{c_first['chapter']}章 — 卷{c_last['volume']} 第{c_last['chapter']}章）",
+            "",
+        ]
+        for ch in cur_chs:
+            parts.append(f"## [卷{ch['volume']} 第{ch['chapter']}章] {ch['title']}")
+            parts.append("")
+            parts.append(ch["body"])
+            parts.append("")
+        content = "\n".join(parts).rstrip() + "\n"
+        sha = hashlib.sha256(content.encode("utf-8")).hexdigest()[:24]
+        if not fpath.exists() or hashlib.sha256(fpath.read_bytes()).hexdigest()[:24] != sha:
+            fpath.write_text(content, encoding="utf-8", newline="\n")
+        batches.append({
+            "batch_id": idx,
+            "file": cfg.rel_posix(fpath),
+            "abs_path": str(fpath),
+            "chapter_count": len(cur_chs),
+            "chars": cur_chars,
+            "start": {"volume": c_first["volume"], "chapter": c_first["chapter"], "global_idx": c_first["global_idx"]},
+            "end": {"volume": c_last["volume"], "chapter": c_last["chapter"], "global_idx": c_last["global_idx"]},
+            "sha256": sha,
+        })
+        cur_chs = []
+        cur_chars = 0
+
+    for ch in chapters:
+        if cur_chs and cur_chars + ch["chars"] > chunk_size:
+            _emit()
+        cur_chs.append(ch)
+        cur_chars += ch["chars"]
+    _emit()
+
+    manifest = {
+        "schema": "novel-forge.map_chunks.v1",
+        "target_chars": chunk_size,
+        "total_chapters": len(chapters),
+        "total_chars": sum(c["chars"] for c in chapters),
+        "batch_count": len(batches),
+        "batches": batches,
+    }
+    mpath = dest / "chunks_manifest.json"
+    mpath.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    manifest["manifest_path"] = cfg.rel_posix(mpath)
+    return manifest
+
+
+def export_qc_prompt_kit(cfg, out_dir=None, total_chars: int = 0, total_chapters: int = 0) -> dict:
+    """导出针对本作参数校准的完整完本质检提示词包（三轮漏斗法 + 400万字四阶段 Map-Reduce）。"""
+    dest = Path(out_dir) if out_dir else (cfg.path("reports_dir") / "qc" / "prompts")
+    if not dest.is_absolute():
+        dest = cfg.root / dest
+    dest.mkdir(parents=True, exist_ok=True)
+
+    title = str((cfg.book or {}).get("title") or "未命名长篇")
+    prot = str((cfg.book or {}).get("protagonist") or "主角")
+    genre = str((cfg.qc or {}).get("genre") or "通用长篇")
+    audience = str((cfg.qc or {}).get("target_audience") or "核心目标读者")
+    selling = str((cfg.qc or {}).get("core_selling_points") or "剧情张力、世界观自洽与人物弧光")
+    tone = str((cfg.qc or {}).get("reader_risk_tone") or "克制写实、逻辑自洽")
+    scale_mode = "四阶段 Map-Reduce 工业级模式（推荐，>20万字）" if total_chars >= 200000 or total_chapters >= 60 else "三轮漏斗法（中短篇/单卷）"
+
+    files_spec = {
+        "README_执行指南.md": (
+            f"# 《{title}》完本质检提示词执行指南\n\n"
+            f"- 作品基线：主角 `{prot}`｜题材 `{genre}`｜目标读者 `{audience}`｜核心卖点 `{selling}`\n"
+            f"- 实测规模：{total_chapters} 章 / {total_chars:,} 字 → 建议模式：**{scale_mode}**\n\n"
+            "## 三条实操避坑铁律\n"
+            "1. **独立开启新对话窗口**：各轮次/各卷务必分独立窗口运行，防止上下文注意力稀释与“顺从偏见”。\n"
+            "2. **原文核对防 AI 幻觉**：所有“吃书/未回收伏笔”均须先按章号回查原文核实，绝不盲目删改。\n"
+            "3. **保留作者“毛边感”**：微观精修只采纳逻辑、视角、重复词与标点修正，有个人特色的句式果断保留。\n\n"
+            "## 文件清单\n"
+            "- `01_round1_macro_logic.md` — 第一轮：全局逻辑与伏笔排雷（宏观一审）\n"
+            "- `02_round2_character_experience.md` — 第二轮：人物弧光与阅读体验审读（中观二审）\n"
+            "- `03_round3_micro_polish.md` — 第三轮：逐章精修与文本质感质检（微观三审，每次 3–5 章）\n"
+            "- `04_mapreduce_stage1_map.md` — 百万字 Stage 1：5 万字切片建账（Map 降维提取）\n"
+            "- `05_mapreduce_stage2_reduce.md` — 百万字 Stage 2：全书状态总账六大绝症终审（Reduce）\n"
+            "- `06_mapreduce_stage3_volume_exam.md` — 百万字 Stage 3：单卷节奏与爽感体检（单卷账本+开篇3章+高潮3章）\n"
+        ),
+        "01_round1_macro_logic.md": (
+            f"# 第一轮：全局逻辑与伏笔排雷（《{title}》宏观一审）\n\n"
+            "## 角色设定\n"
+            "你是一位以严苛、严谨著称的资深小说终审编辑，擅长从长篇文本中精准揪出逻辑硬伤、设定冲突和结构漏洞。\n\n"
+            "## 核心任务\n"
+            f"我将提供《{title}》已完本正文（或整卷内容）。请你通读全文，**严禁客套、严禁空泛夸奖**，只输出客观的缺陷诊断报告。\n\n"
+            "## 质检维度（逐项核查）\n"
+            "1. **世界观与设定冲突（吃书）**：力量体系、规则、物品功能、地理距离、组织架构是否前后自相矛盾？\n"
+            "2. **时间线与空间逻辑**：事件先后顺序、季节/天气变化、赶路耗时、伤势恢复速度是否合理？有无断手后双持之类的穿帮？\n"
+            "3. **伏笔与支线回收**：列出明显埋下但直到结局仍未回收的伏笔、中途莫名消失的重要配角或道具。\n"
+            "4. **剧情因果与机械降神**：核心冲突解决是否依赖巧合、反派降智、或毫无铺垫的新外挂？\n"
+            "5. **宏观节奏与结构**：哪些章节明显“灌水”（删掉不影响主线与人物）？高潮前铺垫是否足够？结局是否仓促或跑题？\n\n"
+            "## 输出要求\n"
+            "- 必须用 Markdown 表格输出：`| 问题类型 | 严重程度(高/中/低) | 具体章回与位置 | 冲突细节（引用或精准概括前后原文） | 具体修改方向 |`。\n"
+            "- 无明显硬伤的维度直接注明“未发现明显硬伤”，严禁凑数。\n"
+            "- 最后用不超过 300 字总结本书在**结构层面最致命的 3 个硬伤**。\n"
+        ),
+        "02_round2_character_experience.md": (
+            f"# 第二轮：人物弧光与阅读体验审读（《{title}》中观二审）\n\n"
+            "## 角色设定\n"
+            "你是一位深谙读者心理的毒舌出版/网文主编。目标是评估作品能否留住读者，找出所有会导致“弃书”或“出戏”的体验痛点。\n\n"
+            "## 作品基本信息（已由 novel.config.json 自动校准）\n"
+            f"- 书名与主角：《{title}》（主角：{prot}）\n"
+            f"- 题材类型：{genre}\n"
+            f"- 目标读者：{audience}\n"
+            f"- 核心卖点：{selling}\n"
+            f"- 叙事基调：{tone}\n\n"
+            "## 质检维度\n"
+            "1. **开篇留存测试（黄金前 3 章）**：是否迅速建立核心悬念或主角魅力？入戏是否太慢？设定倾倒是否过密劝退？\n"
+            "2. **人物一致性与 OOC**：主角与核心配角行为是否始终符合性格底色与核心动机？指出强行降智、变圣母或突然黑化的桥段。\n"
+            "3. **配角立体度**：反派、盟友、感情线对象是否沦为工具人？反派动机是否站得住脚？\n"
+            "4. **情绪价值与爽点/痛点兑现**：期待感管理如何？高潮爆发是否到位，还是铺垫过长导致泄气？\n"
+            "5. **潜在雷点排查**：以目标读者视角指出可能引发不适、三观争议或弃书冲动的情节（贴合本作基调，勿用异题材标准误杀）。\n\n"
+            "## 输出要求\n"
+            "- 每一条批评必须定位到具体章节、人物事件，说明“为什么读者在这里会出戏/想弃书”。\n"
+            "- 为核心人物各用一句话总结“开局状态 → 核心转折 → 结局状态”，评估弧光完整性。\n"
+            "- 给出 **3 个最具性价比的修改建议**（改动成本低、观感提升大）。\n"
+        ),
+        "03_round3_micro_polish.md": (
+            f"# 第三轮：逐章精修与文本质感质检（《{title}》微观三审 · 每次仅喂 3–5 章）\n\n"
+            "## 角色设定\n"
+            "你是一位文字洁癖极重的资深文字编辑，专注于打磨阅读流畅度、画面感与文学质感。\n"
+            "**纪律**：保留作者个人“毛边感”与文风指纹，只修硬伤、视角穿帮、抽象干瘪与高频重复，绝不把文本洗成四平八稳的翻译腔。\n\n"
+            "## 质检清单\n"
+            "1. **视角偏移（POV 混乱）**：第三人称限制视角或第一人称下，是否突兀跳入他人内心独白？\n"
+            "2. **过度解释（Tell, Don't Show）**：标出用抽象形容词总结情绪而非动作/神态/环境呈现的段落。\n"
+            "3. **对话同质化与播音腔**：各角色说话是否像同一个人？有无违背时代/身份的书面语或翻译腔？\n"
+            "4. **高频词与句式重复**：揪出短距离反复出现的口头禅、惯用动词与雷同句式。\n"
+            "5. **冗余与信息密度**：标出可删减的废话段、重复交代的已知信息与拖沓过渡。\n"
+            "6. **基础硬伤**：错别字、病句、标点误用、人名/称呼笔误。\n\n"
+            "## 输出格式（按章节顺序）\n"
+            "1. **问题清单**：`[原文摘录]` → `[问题类型]` → `[修改示范（直接给出重写后的句子）]`。\n"
+            "2. **本章微调建议**：2–3 句话评价本章节奏感与章末钩子是否合格。\n"
+        ),
+        "04_mapreduce_stage1_map.md": (
+            f"# 百万字 Stage 1：切片建账提示词（《{title}》Map 降维提取 · 每批 5 万字）\n\n"
+            "## 角色\n"
+            "你是一名极其严谨的小说档案管理员，负责将长篇正文转化为零遗漏的结构化状态账本，供后续全局逻辑查错。\n\n"
+            "## 核心原则\n"
+            "- **绝对忠于原文**：只记正文明确出现的信息，严禁脑补或润色。\n"
+            "- **强制锚点**：每条记录必须精确标注所属章号（如 `[第142章]`）。\n"
+            "- **信息压缩**：忽略纯打斗过程和日常水字数，只提“状态变化”与“硬设定”。\n\n"
+            "## 提取格式\n"
+            "### 1. 主线事件与时间线\n- `[章号]` 时间锚点（年/季/耗时）｜地点｜核心事件（限 1 句话概括因果）\n"
+            "### 2. 核心人物状态变更（只记发生变化的项）\n"
+            "- 实力/境界/职位变更、身体/生死状态、关键关系变动、持有关键道具/资产\n"
+            "### 3. 新抛出/被改写的核心设定\n- `[章号]` 设定名称：具体规则、限制条件、代价、冷却或数值\n"
+            "### 4. 伏笔与悬念追踪\n- **[新埋伏笔]** `[章号]` 简述悬念\n- **[回收伏笔]** `[章号]` 回收了此前哪个悬念与结果\n"
+            "### 5. 本批次疑似局部异常（如有）\n- `[章号]` 本批内部前后矛盾、人名笔误或时间错乱\n"
+        ),
+        "05_mapreduce_stage2_reduce.md": (
+            f"# 百万字 Stage 2：全局对账排雷提示词（《{title}》Reduce 宏观终审）\n\n"
+            "## 角色\n"
+            "你是一位专攻百万字超长篇的逻辑审计总监。我将提供全书的《全书状态总账》（若总账 >15 万字，可拆“人物与战力线”“伏笔与设定线”分两次跑）。\n\n"
+            "## 必查的 6 类超长篇绝症\n"
+            "1. **战力与数值通胀/吃书**：前中后期同类境界、技能、道具标准打架或早期设定被遗忘/推翻。\n"
+            "2. **人物“蒸发”与“诈尸”**：前期重点刻画却中后期无结局彻底消失的重要配角；或已死/重伤/异地人物无理由登场。\n"
+            "3. **烂尾伏笔清单**：比对所有 `[新埋伏笔]` 与 `[回收伏笔]`，列出直到结局都无下文的坑，按主线影响排序。\n"
+            "4. **时间线与年龄账目错乱**：全书跨度、角色年龄增长、历史事件距今年份算术错误。\n"
+            "5. **“换地图复读机”检测**：指出哪几卷的冲突骨架、反派套路、升级流程高度雷同引发审美疲劳。\n"
+            "6. **核心设定与结局自洽性**：大结局终极真相或最终决战是否与前几百章底层世界观根本冲突？\n\n"
+            "## 输出规范\n"
+            "- 分 6 块以表格输出：`| 严重度(S/A/B) | 涉及章节区间 | 冲突详情（并列前后矛盾点） | 最小成本修补方案 |`。\n"
+            "- **最小成本原则**：优先给出“局部加一两段补丁/微调台词即可圆回来”的修补方案，除非无解，勿建议重写整卷。\n"
+        ),
+        "06_mapreduce_stage3_volume_exam.md": (
+            f"# 百万字 Stage 3：单卷节奏与爽感体检（《{title}》中观抽检）\n\n"
+            "## 输入材料\n每卷独立窗口输入：**该卷状态账本 + 该卷开篇 3 章 + 该卷最高潮 3 章**（第 1 卷额外执行黄金前 3 章留存测试）。\n\n"
+            "## 诊断维度\n"
+            "1. **本卷存在价值**：若将本卷砍掉 30% 篇幅，主线是否受损？指出无效注水或支线跑偏区间。\n"
+            "2. **期待感与高潮兑现**：高潮爆发力是否配得上前期铺垫？有无前期拉满、结局泄气？\n"
+            "3. **人物弧光与 OOC**：对比主角卷初与卷末状态，是否有实质成长或心境变化？有无强行降智？\n"
+            "4. **单卷反派评估**：核心反派压迫感够不够？动机是否脸谱化？\n\n"
+            "## 输出要求\n"
+            "- 精确到章节区间，给出本卷 **阅读体验评分（1–10 分）** 与最致命的 2 个扣分项。\n"
+            "- 给出可直接落地的**删减/增补清单**。\n"
+        ),
+    }
+
+    written = []
+    for fname, content in files_spec.items():
+        fp = dest / fname
+        fp.write_text(content, encoding="utf-8", newline="\n")
+        written.append(cfg.rel_posix(fp))
+    return {"output_dir": cfg.rel_posix(dest), "files": written}
+
+
+def sweep_manuscript(cfg, source=None, volumes=None, write_reports: bool = True) -> dict:
+    """完本全书 0-Token 综合扫雷引擎（覆盖 90% 自动化机械排查 + 黄金 10% 分流 + 人物蒸发 + 形近漂移 + 微观探针）。"""
+    loaded = load_manuscript_chapters(cfg, source=source, volumes=volumes)
+    chapters = loaded["chapters"]
+
+    min_c = int((cfg.style or {}).get("prose_chars_min", 2000))
+    max_c = int((cfg.style or {}).get("prose_chars_max", 8000))
+    pov_mode = str((cfg.book or {}).get("pov_mode") or "third_limited")
+    prot = str((cfg.book or {}).get("protagonist") or "")
+    watch_words = (cfg.qc or {}).get("tic_watch_words")
+    tic_thresh = int((cfg.qc or {}).get("tic_repeat_threshold", 5))
+
+    registered_names, auto_mined_names, dead_names, _ = _collect_registered_entities(cfg, chapters)
+    all_cast = registered_names | auto_mined_names
+
+    length_report = detect_length_outliers(chapters, min_chars=min_c, max_chars=max_c)
+    name_drift = detect_entity_drift(chapters, registered_names, auto_mined_names)
+    tic_heatmap = detect_tic_heatmap(chapters, watch_words=watch_words, threshold=tic_thresh, entity_names=all_cast)
+    micro_signals = detect_micro_prose_signals(chapters, pov_mode=pov_mode, default_pov=prot, known_cast=all_cast)
+    evaporation = detect_character_evaporation(chapters, all_cast, dead_names=dead_names)
+    golden = select_golden_10_and_filler_risks(chapters, cfg)
+
+    world_violations = []
+    if wk.has_world_ledger(cfg):
+        try:
+            conn, world_violations, _ = wk.materialize(cfg)
+            conn.close()
+        except Exception:
+            pass
+
+    hard_blocker_count = (
+        len(loaded["missing_chapters"])
+        + len(loaded["duplicate_chapters"])
+        + len(loaded["sequence_jumps"])
+        + len(length_report["hard_violations"])
+        + micro_signals["typography_blocker_count"]
+        + len(world_violations)
+    )
+    advisory_count = (
+        len(length_report["statistical_outliers"])
+        + len(name_drift)
+        + tic_heatmap["hot_chapter_count"]
+        + micro_signals["pov_drift_count"]
+        + micro_signals["tell_dont_show_count"]
+        + micro_signals["typography_warning_count"]
+        + len(evaporation)
+        + golden["filler_suspect_count"]
+    )
+
+    total_chars = length_report["stats"].get("total_chars", 0)
+    recommended_mode = "MAP_REDUCE_4STAGE" if (total_chars >= 200000 or len(chapters) >= 60) else "FUNNEL_3ROUND"
+
+    report = {
+        "schema": "novel-forge.manuscript_sweep.v1",
+        "title": str((cfg.book or {}).get("title") or "未命名长篇"),
+        "source_mode": loaded["mode"],
+        "recommended_qc_mode": recommended_mode,
+        "ok_hard_gates": hard_blocker_count == 0 and len(chapters) > 0,
+        "hard_blocker_count": hard_blocker_count,
+        "advisory_count": advisory_count,
+        "sequence": {
+            "missing_chapters": loaded["missing_chapters"],
+            "duplicate_chapters": loaded["duplicate_chapters"],
+            "sequence_jumps": loaded["sequence_jumps"],
+        },
+        "length": length_report,
+        "entity_drift": name_drift,
+        "tic_heatmap": tic_heatmap,
+        "micro_signals": micro_signals,
+        "character_evaporation": evaporation,
+        "golden_10": golden,
+        "world_kernel_violations": world_violations,
+        "cast_discovered_count": len(all_cast),
+    }
+
+    if write_reports:
+        qdir = cfg.path("reports_dir") / "qc"
+        qdir.mkdir(parents=True, exist_ok=True)
+        jpath = qdir / "manuscript-sweep.json"
+        mpath = qdir / "manuscript-sweep.md"
+        jpath.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        mpath.write_text(_format_sweep_markdown(report), encoding="utf-8", newline="\n")
+        report["report_json"] = cfg.rel_posix(jpath)
+        report["report_md"] = cfg.rel_posix(mpath)
+    return report
+
+
+def _format_sweep_markdown(r: dict) -> str:
+    st = r["length"].get("stats") or {}
+    lines = [
+        f"# 《{r['title']}》完本全书 0-Token 扫雷与二八分层报告",
+        "",
+        f"- 建议质检模式：**{r['recommended_qc_mode']}**｜总章数：{st.get('total_chapters', 0)}｜总字数：{st.get('total_chars', 0):,}",
+        f"- 字数分布：均值 {st.get('mean', 0)}｜中位数 {st.get('median', 0)}｜标准差 {st.get('std', 0)}｜最小 {st.get('min', 0)}｜最大 {st.get('max', 0)}",
+        f"- 硬阻塞项：{r['hard_blocker_count']} 条｜风格/体验提示项：{r['advisory_count']} 条｜已识别实体：{r['cast_discovered_count']} 个",
+        "",
+        "## 一、序列完整性与字数异常",
+        f"- 缺章：{len(r['sequence']['missing_chapters'])}｜重复章号：{len(r['sequence']['duplicate_chapters'])}｜跳号断层：{len(r['sequence']['sequence_jumps'])}",
+        f"- 硬字数超界：{len(r['length']['hard_violations'])} 章｜统计学离群章：{len(r['length']['statistical_outliers'])} 章",
+    ]
+    for o in r["length"]["statistical_outliers"][:15]:
+        lines.append(f"  - [{o['kind']}] 卷{o['volume']} ch{o['chapter']}（{o['file']}）：{o['chars']} 字（全书中位 {o['median']}）")
+
+    lines += ["", f"## 二、人名/专名形近漂移嫌疑（{len(r['entity_drift'])} 组）"]
+    for d in r["entity_drift"][:25]:
+        h0 = d["hits"][0] if d["hits"] else {}
+        loc = f"卷{h0.get('volume')} ch{h0.get('chapter')} L{h0.get('line', 0):03d}" if h0 else ""
+        lines.append(f"- `{d['canonical']}`（{d['canonical_count']}次）↔ 疑似笔误 **`{d['suspect']}`**（{d['suspect_count']}次｜{d['kind']}｜首见 {loc}：`{h0.get('snippet', '')}`）")
+
+    th = r["tic_heatmap"]
+    lines += ["", f"## 三、单章高频口头禅与水词热力图（命中 {th['hot_chapter_count']} 章，阈值 ≥{th['threshold']} 次/章）"]
+    if th["global_top_tics"]:
+        lines.append("- 全书高频观察词：" + "、".join(f"「{x['term']}」×{x['total']}" for x in th["global_top_tics"][:12]))
+    for hc in th["hot_chapters"][:20]:
+        tags = "、".join(f"「{x['term']}」×{x['count']}" for x in hc["hotspots"][:5])
+        lines.append(f"- 卷{hc['volume']} ch{hc['chapter']}（{hc['file']}）：{tags}")
+
+    ms = r["micro_signals"]
+    lines += [
+        "",
+        "## 四、微观文本质感与排版扫描（0-Token 探针）",
+        f"- 排版/标点硬伤：{ms['typography_blocker_count']} 处｜排版提示（连续感叹/问号、Tab、空行）：{ms['typography_warning_count']} 处",
+        f"- POV 限知视角偏移嫌疑：{ms['pov_drift_count']} 处｜Tell-Don't-Show 抽象情绪过度解释：{ms['tell_dont_show_count']} 处",
+    ]
+    for p in ms["pov_drift_alerts"][:15]:
+        lines.append(f"  - [POV] 卷{p['volume']} ch{p['chapter']} L{p['line']:03d}（非视点「{p['actor']}」+{p['trigger']}）：{p['snippet']}")
+    for t in ms["tell_dont_show_alerts"][:15]:
+        lines.append(f"  - [Tell] 卷{t['volume']} ch{t['chapter']} L{t['line']:03d}（{t['phrase']}）：{t['snippet']}")
+
+    lines += ["", f"## 五、正文级人物“蒸发”预警（{len(r['character_evaporation'])} 人）"]
+    for ev in r["character_evaporation"][:20]:
+        lines.append(f"- `{ev['name']}`：前中期出场 {ev['chapter_count']} 章，末次出现于 {ev['last_seen']}，此后末尾 {ev['silent_tail_chapters']} 章（{ev['silent_tail_pct']}%）彻底消失")
+
+    g = r["golden_10"]
+    lines += [
+        "",
+        f"## 六、二八分层：黄金 10% 精修队列（共 {g['golden_count']} 章，占全书 {g['golden_ratio_pct']}%，切为 {len(g['micro_batches'])} 批）",
+        f"- 黄金前三章：{', '.join(g['golden_first_3'])}",
+        f"- 低密度/灌水嫌疑章：{g['filler_suspect_count']} 章",
+    ]
+    for item in g["golden_queue"][:30]:
+        lines.append(f"- 卷{item['volume']} ch{item['chapter']}《{item['title']}》（{item['chars']} 字）— {'、'.join(item['reasons'])}")
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    ap = argparse.ArgumentParser(description="Novel Forge 完本全书 0-Token 扫雷、Map 切片器与质检提示词工厂")
+    ap.add_argument("--project", default=None)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p1 = sub.add_parser("sweep", help="运行全书 0-Token 扫雷与二八分层（支持项目/单文件TXT/散章目录）")
+    p1.add_argument("--source", default=None, help="可选：独立全本 .txt/.md 或散章目录路径")
+    p1.add_argument("--volumes", default=None, help="卷范围，如 1-3")
+    p1.add_argument("--no-write", action="store_true")
+    p1.add_argument("--json", action="store_true")
+
+    p2 = sub.add_parser("chunk", help="按 5 万字章节边界切片供百万字 Map 建账")
+    p2.add_argument("--source", default=None)
+    p2.add_argument("--volumes", default=None)
+    p2.add_argument("--chunk-chars", type=int, default=None)
+    p2.add_argument("--out", default=None)
+    p2.add_argument("--json", action="store_true")
+
+    p3 = sub.add_parser("prompts", help="导出本作校准后的三轮漏斗 + 四阶段 Map-Reduce 完本质检提示词包")
+    p3.add_argument("--out", default=None)
+    p3.add_argument("--source", default=None)
+    p3.add_argument("--volumes", default=None)
+    p3.add_argument("--json", action="store_true")
+
+    a = ap.parse_args()
+    cfg = load_config(a.project)
+
+    if a.cmd == "sweep":
+        res = sweep_manuscript(cfg, source=a.source, volumes=a.volumes, write_reports=not a.no_write)
+        if a.json:
+            print(json.dumps(res, ensure_ascii=False, indent=1))
+        else:
+            st = res["length"].get("stats") or {}
+            print(
+                f"完本 0-Token 扫雷完成：{st.get('total_chapters', 0)} 章 / {st.get('total_chars', 0):,} 字"
+                f"｜推荐模式={res['recommended_qc_mode']}｜硬阻塞 {res['hard_blocker_count']}｜提示 {res['advisory_count']}"
+                f"｜形近漂移 {len(res['entity_drift'])}｜人物蒸发 {len(res['character_evaporation'])}"
+                f"｜黄金精修 {res['golden_10']['golden_count']} 章"
+            )
+            if res.get("report_md"):
+                print(f"报告：{res['report_md']}")
+        sys.exit(0 if res["ok_hard_gates"] else 2)
+
+    if a.cmd == "chunk":
+        loaded = load_manuscript_chapters(cfg, source=a.source, volumes=a.volumes)
+        res = chunk_manuscript(cfg, loaded["chapters"], out_dir=a.out, target_chars=a.chunk_chars)
+        if a.json:
+            print(json.dumps(res, ensure_ascii=False, indent=1))
+        else:
+            print(f"Map 切片完成：{res['total_chapters']} 章 / {res['total_chars']:,} 字 → {res['batch_count']} 批（每批约 {res['target_chars']:,} 字）→ {res['manifest_path']}")
+        return
+
+    if a.cmd == "prompts":
+        tot_ch, tot_c = 0, 0
+        try:
+            loaded = load_manuscript_chapters(cfg, source=a.source, volumes=a.volumes)
+            tot_ch = len(loaded["chapters"])
+            tot_c = sum(c["chars"] for c in loaded["chapters"])
+        except Exception:
+            pass
+        res = export_qc_prompt_kit(cfg, out_dir=a.out, total_chars=tot_c, total_chapters=tot_ch)
+        if a.json:
+            print(json.dumps(res, ensure_ascii=False, indent=1))
+        else:
+            print(f"完本质检提示词包已导出（{len(res['files'])} 份）→ {res['output_dir']}")
+
+
+if __name__ == "__main__":
+    main()

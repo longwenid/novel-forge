@@ -166,7 +166,19 @@ DEFAULT_CONFIG = {
         ],
         "series_b_allowed_baseline": 0,
         "read_chunk_chars": 36000,
+        "genre": "通用长篇",
+        "target_audience": "核心目标读者群",
+        "core_selling_points": "剧情张力、世界观自洽与人物弧光",
         "reader_risk_tone": "克制写实、逻辑自洽（可在 novel.config.json 的 qc.reader_risk_tone 中自定义本作基调）",
+        "tic_watch_words": [
+            "不由得", "微微一笑", "深吸一口气", "眼神一冷", "脸色一变",
+            "此时此刻", "竟然", "忍不住", "不禁", "仿佛",
+            "一丝", "淡淡道", "嘴角微扬", "瞳孔一缩", "空气仿佛凝固",
+        ],
+        "tic_repeat_threshold": 5,
+        "map_chunk_chars": 50000,
+        "golden_opening_chapters": 30,
+        "golden_ending_chapters": 20,
     },
     "budget": {
         "guard_enabled": True,
@@ -537,6 +549,15 @@ def validate_config(raw_cfg):
                         re.compile(rg["pattern"])
                     except re.error as ex:
                         errors.append(f"guards.custom_regex_guards[{i}].pattern 正则非法：{ex}")
+    qc = raw_cfg.get("qc")
+    if qc is not None:
+        if not isinstance(qc, dict):
+            errors.append("qc 必须为对象")
+        else:
+            for k_int, lo_v in (("tic_repeat_threshold", 2), ("map_chunk_chars", 5000), ("golden_opening_chapters", 1), ("golden_ending_chapters", 1)):
+                val = qc.get(k_int)
+                if val is not None and (not isinstance(val, int) or isinstance(val, bool) or val < lo_v):
+                    errors.append(f"qc.{k_int} 必须为 >={lo_v} 的整数，当前：{val!r}")
     return errors
 
 

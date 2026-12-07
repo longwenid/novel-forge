@@ -753,9 +753,11 @@ def format_action_lock_markdown(lock_data: dict) -> str:
 
 
 def emit_verified_ast(cfg, volume: int, chapter: int, prose_path, contract: dict = None) -> dict:
-    """05 · 叙事静态检查器（Narrative LSP）：输出 LSP 行级诊断或放行标准化 Verified AST。"""
+    """05 · 叙事静态检查器（Narrative LSP）：输出红线（阻塞打回 04）与黄线（文风/POV/过度解释/口头禅提示），放行 Verified AST。"""
+    import manuscript_qc as mqc
     import narrative_telemetry as nt
     import prose_guards
+    import style_profiler
 
     p = Path(prose_path)
     if not p.exists():
@@ -785,6 +787,46 @@ def emit_verified_ast(cfg, volume: int, chapter: int, prose_path, contract: dict
     max_c = int((cfg.style or {}).get("prose_chars_max", 8000))
     if bool((cfg.style or {}).get("enforce_prose_chars", True)) and not (min_c <= sig["chars"] <= max_c):
         diagnostics.append({"line": 1, "severity": "error", "code": "WORD_COUNT_GATE", "message": f"净字数 {sig['chars']} 超出 [{min_c}, {max_c}] 区间"})
+
+    # Yellow-line advisory diagnostics (non-blocking): POV drift, Tell-Don't-Show, intra-chapter tics, style baseline drift
+    raw_lines, body_paras = mqc._clean_body_lines(raw)
+    ch_obj = {
+        "global_idx": 1, "volume": volume, "chapter": chapter, "title": title,
+        "file": p.name, "lines": raw_lines, "body_paras": body_paras,
+        "body": "\n".join(body_paras), "chars": sig["chars"],
+    }
+    reg_names, mined_names, _, _ = mqc._collect_registered_entities(cfg, [ch_obj])
+    pov_name = str((contract or {}).get("pov") or (cfg.book or {}).get("protagonist") or "")
+    micro = mqc.detect_micro_prose_signals(
+        [ch_obj],
+        pov_mode=str((cfg.book or {}).get("pov_mode") or "third_limited"),
+        default_pov=pov_name,
+        known_cast=reg_names | mined_names,
+    )
+    for pa in micro["pov_drift_alerts"][:10]:
+        diagnostics.append({
+            "line": pa["line"], "severity": "warning", "code": "POV_HEAD_HOP",
+            "message": f"疑似限知视角偏移：非视点「{pa['actor']}」直连内心词「{pa['trigger']}」",
+        })
+    for ta in micro["tell_dont_show_alerts"][:10]:
+        diagnostics.append({
+            "line": ta["line"], "severity": "warning", "code": "TELL_DONT_SHOW",
+            "message": f"抽象情绪过度解释「{ta['phrase']}」，建议改为动作/神态/感官呈现",
+        })
+    tic_res = mqc.detect_tic_heatmap(
+        [ch_obj],
+        watch_words=(cfg.qc or {}).get("tic_watch_words"),
+        threshold=int((cfg.qc or {}).get("tic_repeat_threshold", 5)),
+        entity_names=reg_names | mined_names,
+    )
+    if tic_res["hot_chapters"]:
+        for hs in tic_res["hot_chapters"][0]["hotspots"][:5]:
+            diagnostics.append({
+                "line": 1, "severity": "warning", "code": "TIC_HOTSPOT",
+                "message": f"单章高频口头禅/水词「{hs['term']}」重复 {hs['count']} 次",
+            })
+    for da in style_profiler.evaluate_drift(style_profiler.measure_text(raw, cfg), cfg):
+        diagnostics.append({"line": 1, "severity": "warning", "code": "STYLE_DRIFT", "message": da})
 
     has_error = any(d["severity"] == "error" for d in diagnostics)
     if has_error:

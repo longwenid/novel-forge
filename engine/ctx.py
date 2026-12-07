@@ -41,6 +41,7 @@ import ctx_packs  # noqa: E402
 import ctx_prose_review  # noqa: E402
 import init_project  # noqa: E402
 import living_artifacts  # noqa: E402
+import manuscript_qc as mqc  # noqa: E402
 import narrative_compiler as nc  # noqa: E402
 import narrative_telemetry as nt  # noqa: E402
 import prose_guards  # noqa: E402
@@ -785,6 +786,48 @@ def cmd_retcon_branch(a, cfg):
     sys.exit(0 if res.get("ok") else 2)
 
 
+def cmd_qc_sweep(a, cfg):
+    res = mqc.sweep_manuscript(cfg, source=a.source, volumes=a.volumes, write_reports=not a.no_write)
+    if a.json:
+        out(json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        st = res["length"].get("stats") or {}
+        out(
+            "完本 0-Token 扫雷：%d 章 / %d 字｜模式=%s｜硬阻塞 %d｜提示 %d｜形近漂移 %d｜人物蒸发 %d｜黄金10%% %d 章 → %s"
+            % (
+                st.get("total_chapters", 0), st.get("total_chars", 0), res["recommended_qc_mode"],
+                res["hard_blocker_count"], res["advisory_count"], len(res["entity_drift"]),
+                len(res["character_evaporation"]), res["golden_10"]["golden_count"], res.get("report_md", "内存模式"),
+            )
+        )
+    sys.exit(0 if res["ok_hard_gates"] else 2)
+
+
+def cmd_qc_chunk(a, cfg):
+    loaded = mqc.load_manuscript_chapters(cfg, source=a.source, volumes=a.volumes)
+    res = mqc.chunk_manuscript(cfg, loaded["chapters"], out_dir=a.out, target_chars=a.chunk_chars)
+    if a.json:
+        out(json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        out("Map 切片完成：%d 章 / %d 字 → %d 批（每批约 %d 字）→ %s" % (
+            res["total_chapters"], res["total_chars"], res["batch_count"], res["target_chars"], res["manifest_path"]))
+
+
+def cmd_qc_prompts(a, cfg):
+    tot_ch, tot_c = 0, 0
+    try:
+        loaded = mqc.load_manuscript_chapters(cfg, source=a.source, volumes=a.volumes)
+        tot_ch = len(loaded["chapters"])
+        tot_c = sum(c["chars"] for c in loaded["chapters"])
+    except Exception:
+        pass
+    res = mqc.export_qc_prompt_kit(cfg, out_dir=a.out, total_chars=tot_c, total_chapters=tot_ch)
+    if a.json:
+        out(json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        out("完本质检提示词包已导出（%d 份）→ %s" % (len(res["files"]), res["output_dir"]))
+
+
 def cmd_audit(a, cfg):
     ctx = load_ctx(cfg, a.volume)
     sizes, named, groups, people_n, hits, failed = [], Counter(), Counter(), [], Counter(), []
@@ -1038,6 +1081,28 @@ def main():
     p.add_argument("--delete", action="store_true", help="模拟删除该历史锚点事件")
     p.add_argument("--export-branch", default=None, help="导出平行分支 JSONL 路径")
     p.set_defaults(fn=cmd_retcon_branch)
+
+    p = sub.add_parser("qc-sweep", help="[v2.2] 完本全书 0-Token 扫雷（跳号/字数离群/形近漂移/口头禅热力图/POV/过度解释/人物蒸发/黄金10%）")
+    p.add_argument("--source", default=None, help="可选：独立完本 .txt/.md 或散章目录路径")
+    p.add_argument("--volumes", default=None, help="卷范围，如 1-3")
+    p.add_argument("--no-write", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_qc_sweep)
+
+    p = sub.add_parser("qc-chunk", help="[v2.2] 百万字完本 5 万字章节边界确定性 Map 切片（供建账续跑）")
+    p.add_argument("--source", default=None)
+    p.add_argument("--volumes", default=None)
+    p.add_argument("--chunk-chars", type=int, default=None)
+    p.add_argument("--out", default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_qc_chunk)
+
+    p = sub.add_parser("qc-prompts", help="[v2.2] 导出针对本作参数校准的三轮漏斗 + 四阶段 Map-Reduce 完本质检提示词包")
+    p.add_argument("--source", default=None)
+    p.add_argument("--volumes", default=None)
+    p.add_argument("--out", default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_qc_prompts)
 
     # Allow --project before OR after subcommand
     argv = sys.argv[1:]

@@ -27,6 +27,7 @@ from ctx_lib import Outline, read_text  # noqa: E402
 import check_prose  # noqa: E402
 import ctx_prose_review  # noqa: E402
 import living_artifacts  # noqa: E402
+import manuscript_qc  # noqa: E402
 import prose_guards  # noqa: E402
 import world_kernel as wk  # noqa: E402
 
@@ -172,6 +173,36 @@ def run_final_qc(cfg, vol_list):
         for wv in w_violations:
             blockers.append(f"[世界内核不变量] {wv}")
 
+    # 3. v2.2 完本全书深度 0-Token 扫雷摘要（形近漂移/口头禅热力图/POV/Tell-Don't-Show/字数离群/人物蒸发/黄金10%队列）
+    sweep_summary = {}
+    if total_chapters > 0:
+        vol_spec_str = ",".join(str(v) for v in vol_list)
+        sw = manuscript_qc.sweep_manuscript(cfg, volumes=vol_spec_str, write_reports=True)
+        sweep_summary = {
+            "recommended_qc_mode": sw["recommended_qc_mode"],
+            "report_md": sw.get("report_md", ""),
+            "entity_drift_count": len(sw["entity_drift"]),
+            "tic_hot_chapters": sw["tic_heatmap"]["hot_chapter_count"],
+            "pov_drift_count": sw["micro_signals"]["pov_drift_count"],
+            "tell_dont_show_count": sw["micro_signals"]["tell_dont_show_count"],
+            "length_outliers": len(sw["length"]["statistical_outliers"]),
+            "character_evaporation_count": len(sw["character_evaporation"]),
+            "golden_10_chapters": sw["golden_10"]["golden_count"],
+            "filler_suspect_count": sw["golden_10"]["filler_suspect_count"],
+        }
+        for d in sw["entity_drift"][:12]:
+            warnings.append(f"[形近漂移嫌疑] {d['canonical']}({d['canonical_count']}次) ↔ {d['suspect']}({d['suspect_count']}次｜{d['kind']})")
+        for ev in sw["character_evaporation"][:8]:
+            warnings.append(f"[人物蒸发预警] {ev['name']} 前中期出场 {ev['chapter_count']} 章，末尾 {ev['silent_tail_pct']}% 消失（末见 {ev['last_seen']}）")
+        for o_item in sw["length"]["statistical_outliers"][:8]:
+            warnings.append(f"[字数离群] 卷{o_item['volume']} ch{o_item['chapter']} {o_item['chars']} 字（全书中位 {o_item['median']}｜{o_item['kind']}）")
+        if sw["micro_signals"]["pov_drift_count"]:
+            warnings.append(f"[POV 偏移嫌疑] 共 {sw['micro_signals']['pov_drift_count']} 处，详见 {sw.get('report_md', 'manuscript-sweep.md')}")
+        if sw["micro_signals"]["tell_dont_show_count"]:
+            warnings.append(f"[抽象情绪过度解释] 共 {sw['micro_signals']['tell_dont_show_count']} 处，详见 {sw.get('report_md', 'manuscript-sweep.md')}")
+        if sw["tic_heatmap"]["hot_chapter_count"]:
+            warnings.append(f"[单章口头禅热力] 共 {sw['tic_heatmap']['hot_chapter_count']} 章命中阈值，详见 {sw.get('report_md', 'manuscript-sweep.md')}")
+
     qc = dict(
         ok=len(blockers) == 0 and total_chapters > 0,
         title=cfg.book.get("title", "未命名长篇"),
@@ -183,6 +214,7 @@ def run_final_qc(cfg, vol_list):
         blockers=blockers,
         warnings=warnings,
         volume_stats=volumes_report,
+        manuscript_sweep=sweep_summary,
     )
     return qc, collected_volumes
 
@@ -215,6 +247,21 @@ def write_qc_reports(cfg, qc):
         lines += ["", "## 阻塞项清单（须清零后再发布）", ""]
         for b in qc["blockers"][:80]:
             lines.append(f"- {b}")
+    sw = qc.get("manuscript_sweep") or {}
+    if sw:
+        lines += [
+            "",
+            "## 完本全书深度 0-Token 体检摘要（提示层，不阻塞发布）",
+            "",
+            f"- 推荐深审模式：`{sw.get('recommended_qc_mode', '')}`｜完整扫雷报告：`{sw.get('report_md', '')}`",
+            f"- 人名形近漂移：{sw.get('entity_drift_count', 0)} 组｜人物蒸发预警：{sw.get('character_evaporation_count', 0)} 人｜字数离群：{sw.get('length_outliers', 0)} 章",
+            f"- POV 偏移嫌疑：{sw.get('pov_drift_count', 0)} 处｜抽象情绪过度解释：{sw.get('tell_dont_show_count', 0)} 处｜单章口头禅热力：{sw.get('tic_hot_chapters', 0)} 章",
+            f"- 二八分层黄金 10% 精修队列：{sw.get('golden_10_chapters', 0)} 章｜低密度灌水嫌疑：{sw.get('filler_suspect_count', 0)} 章",
+        ]
+    if qc.get("warnings"):
+        lines += ["", "## 提示项清单（供精修与主编审读参考）", ""]
+        for w in qc["warnings"][:60]:
+            lines.append(f"- {w}")
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return md_path, json_path
 

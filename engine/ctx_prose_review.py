@@ -82,22 +82,26 @@ def scan_prose_dir(pdir):
     return out
 
 
-def find_prose_file(cfg, volume, chapter):
+def find_prose_files(cfg, volume, chapter):
+    """返回指定卷章号匹配到的全部正文文件（用于检测同章号重复文件 DUPS）。"""
     pdir = cfg.prose_dir(volume)
     ch = int(chapter)
-    ch_cn = num_to_cn(ch)
-    for pat in (
-        "第%03d章_*.md" % ch,
-        "第%d章_*.md" % ch,
-        "第%03d章.md" % ch,
-        "第%d章.md" % ch,
-        "第%s章_*.md" % ch_cn,
-        "第%s章.md" % ch_cn,
-    ):
-        hits = sorted(glob.glob(str(pdir / pat)))
-        if hits:
-            return Path(hits[0])
-    return None
+    if not pdir.exists():
+        return []
+    pat = re.compile(r"^第([〇零一二三四五六七八九十百千\d]+)章(?:[_\-\s].*)?\.md$")
+    hits = []
+    for fp in sorted(pdir.iterdir(), key=lambda x: x.name):
+        if not fp.is_file() or fp.suffix.lower() != ".md":
+            continue
+        m = pat.match(fp.name)
+        if m and cn_to_num(m.group(1)) == ch:
+            hits.append(fp)
+    return hits
+
+
+def find_prose_file(cfg, volume, chapter):
+    hits = find_prose_files(cfg, volume, chapter)
+    return hits[0] if hits else None
 
 
 def build_prose_review_pack(ctx, chapter, prose_path=None, check_summary=""):

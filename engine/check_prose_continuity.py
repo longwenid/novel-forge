@@ -20,6 +20,7 @@ from config_loader import load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline, read_text  # noqa: E402
 import check_prose_ext  # noqa: E402
 import ctx_prose_review  # noqa: E402
+import prose_guards  # noqa: E402
 
 DIALOG_RE = re.compile(r"“([^“”]{1,300})”")
 
@@ -34,18 +35,29 @@ def run_check(cfg, volume, lo, hi):
     o = Outline(volume, cfg)
     currencies = cfg.style.get("currency_units") or ["元"]
     files, missing_ch = [], []
+    duplicate_ch = {}
+    guard_violations = []
+    guard_cfg = prose_guards.load_guard_config(cfg, volume)
     num_mismatches = []
     dialog_stats = []
     alias_hits = defaultdict(lambda: defaultdict(int))
     aliases = cfg.names.get("aliases") or {}
 
     for ch in range(lo, hi + 1):
-        pf = ctx_prose_review.find_prose_file(cfg, volume, ch)
-        if not pf or not pf.exists():
+        found = ctx_prose_review.find_prose_files(cfg, volume, ch)
+        if not found:
             missing_ch.append(ch)
             continue
+        if len(found) > 1:
+            duplicate_ch[str(ch)] = [p.name for p in found]
+        pf = found[0]
         files.append(str(pf))
-        body = "\n".join(check_prose_ext.body_lines(read_text(pf)))
+        raw_text = read_text(pf)
+        raw_lines = raw_text.split("\n")
+        g_issues, g_lines = prose_guards.run_guards(raw_lines, ch, guard_cfg)
+        if g_issues:
+            guard_violations.append(dict(chapter=ch, file=pf.name, issues=g_issues, issue_lines=sorted(g_lines)))
+        body = "\n".join(check_prose_ext.body_lines(raw_text))
 
         # 1. 数字抽对（细纲 vs 正文）
         if o.ok and ch in o.chapters:
@@ -80,6 +92,8 @@ def run_check(cfg, volume, lo, hi):
         range=[lo, hi],
         checked_chapters=len(files),
         missing_chapters=missing_ch,
+        duplicate_chapters=duplicate_ch,
+        guard_violations=guard_violations,
         numeric_mismatches=num_mismatches,
         dialog_stats=dialog_stats,
         dialog_avg_len_span=dlg_drift,
@@ -111,7 +125,13 @@ def main():
     print("======== 卷%s ch%d—%d 正文批量连续性体检（实测 %d 章）========" % (
         num_to_cn(a.volume), a.from_ch, a.to_ch, res["checked_chapters"]))
     if res["missing_chapters"]:
-        print("缺正文成品章：%s" % res["missing_chapters"])
+        print("缺正文成品章（MISSING）：%s" % res["missing_chapters"])
+    if res["duplicate_chapters"]:
+        print("重复章号文件（DUPS）：%s" % json.dumps(res["duplicate_chapters"], ensure_ascii=False))
+    if res["guard_violations"]:
+        print("硬守卫违规（死人复活/声纹/算术/旧称残留，共 %d 章）：" % len(res["guard_violations"]))
+        for gv in res["guard_violations"]:
+            print("  ✗ ch%d（%s）：%s" % (gv["chapter"], gv["file"], "；".join(gv["issues"])))
     print("① 细纲↔正文数字抽对（未在正文原样出现的细纲数字，供核对是否换写法或漏写）：")
     if res["numeric_mismatches"]:
         for item in res["numeric_mismatches"]:

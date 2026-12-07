@@ -380,11 +380,14 @@ def cmd_check(a, cfg):
     if a.chapter not in o.chapters:
         sys.exit("第 %d 章不在细纲里" % a.chapter)
     ch = o.chapters[a.chapter]
+    dup_files = []
     if a.file:
         files = [a.file]
     else:
-        pf = ctx_prose_review.find_prose_file(cfg, a.volume, a.chapter)
-        files = [str(pf)] if pf else []
+        found = ctx_prose_review.find_prose_files(cfg, a.volume, a.chapter)
+        if len(found) > 1:
+            dup_files = [p.name for p in found]
+        files = [str(found[0])] if found else []
     if not files:
         sys.exit("找不到第 %d 章正文（目录：%s）" % (a.chapter, cfg.prose_dir(a.volume)))
 
@@ -405,6 +408,8 @@ def cmd_check(a, cfg):
     guard_cfg = prose_guards.load_guard_config(cfg, a.volume)
     supp_issues = []
     issue_lines = set()
+    if dup_files:
+        supp_issues.append("重复章号文件（DUPS）：第 %d 章命中 %d 个文件（%s），请仅保留唯一成品" % (a.chapter, len(dup_files), "、".join(dup_files)))
     for f in files:
         lines = io.open(f, encoding="utf-8").read().replace("\r\n", "\n").split("\n")
         want = "# 第 %d 章 %s" % (a.chapter, ch["name"])

@@ -144,6 +144,7 @@ DEFAULT_CONFIG = {
         "max_prose_sentence_alert": 60,
         "prose_chars_min": 2000,
         "prose_chars_max": 8000,
+        "enforce_prose_chars": True,
         "outline_plot_min": 250,
         "outline_plot_max": 500,
         "arch_event_min": 60,

@@ -18,7 +18,7 @@ DIALOG = re.compile(r'[“"]([^”"]{1,400})[”"]')
 SENT = re.compile(r"[^。！？…；]*[。！？…；]")
 
 
-def check_file(path, banned, hook, cfg, min_c, max_c):
+def check_file(path, banned, hook, cfg, min_c, max_c, enforce_chars=True):
     text = io.open(path, encoding="utf-8").read().replace("\r\n", "\n")
     lines = text.split("\n")
     title = next((l for l in lines if l.startswith("# ")), "")
@@ -48,6 +48,11 @@ def check_file(path, banned, hook, cfg, min_c, max_c):
     errors = []
     if not title:
         errors.append("缺标题行（# 第 N 章 章名）")
+    if enforce_chars:
+        if min_c > 0 and chars < min_c:
+            errors.append("字数不足：%d < 固定下限 %d" % (chars, min_c))
+        elif max_c > 0 and chars > max_c:
+            errors.append("字数超限：%d > 固定上限 %d" % (chars, max_c))
     if hits:
         errors.append("禁用词命中 %d 处" % len(hits))
     if hook and not hook_ok:
@@ -84,12 +89,14 @@ def main():
     ap.add_argument("--hook", help="章末钩子原句")
     ap.add_argument("--min", type=int, default=None)
     ap.add_argument("--max", type=int, default=None)
+    ap.add_argument("--no-char-gate", action="store_true", help="将字数超界降级为仅提示，不阻塞退出码")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
 
     cfg = load_config(a.project)
     min_c = a.min if a.min is not None else int(cfg.style.get("prose_chars_min", 2000))
     max_c = a.max if a.max is not None else int(cfg.style.get("prose_chars_max", 8000))
+    enforce_chars = (not a.no_char_gate) and bool(cfg.style.get("enforce_prose_chars", True))
     banned = list(cfg.style.get("outline_banned") or []) + list(cfg.style.get("prose_banned") or [])
     words_file = Path(a.words) if a.words else cfg.path("banned_words")
     if words_file.exists():
@@ -99,7 +106,7 @@ def main():
                 banned.append(w)
     banned = list(dict.fromkeys(banned))
 
-    results = [check_file(p, banned, a.hook, cfg, min_c, max_c) for p in a.files]
+    results = [check_file(p, banned, a.hook, cfg, min_c, max_c, enforce_chars=enforce_chars) for p in a.files]
     any_bad = any(not r["ok"] for r in results)
 
     if a.json:

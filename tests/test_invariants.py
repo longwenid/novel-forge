@@ -136,6 +136,66 @@ def test_plugin_neutrality_and_doc_links():
         assert "unpkg.com" not in html and "jsdelivr.net" not in html and "cdnjs.cloudflare.com" not in html
 
 
+def test_b1d47aba_regressions():
+    """回归测试：硬字数门控（2000-8000）、同章号重复文件 DUPS、批量连续性联动 prose_guards。"""
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="回归测试", protagonist="林舟", volumes=1, acts=1, chapters_per_act=3)
+        root = Path(root)
+        # Configure guards (dead_guards + voice_rules)
+        cfg_p = root / "novel.config.json"
+        cfg_data = json.loads(cfg_p.read_text(encoding="utf-8"))
+        cfg_data["guards"] = {
+            "dead_guards": [{"name": "周老", "dead_after": 1}],
+            "voice_rules": [{"name": "冷锋", "forbidden_terms": ["本座"]}],
+        }
+        cfg_p.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        ol = root / "outlines" / "第一卷细纲.md"
+        ol.parent.mkdir(parents=True, exist_ok=True)
+        ol.write_text(
+            "# 第一卷细纲\n\n"
+            "### 第 1 章《启程》\n- **时间地点**：2025-01-01，港口\n- **在场人物**：林舟\n"
+            "- **剧情**：测试。\n- **线索**：—\n- **人物状态**：正常。\n- **章末钩子**：风停了。\n\n"
+            "### 第 2 章《暗流》\n- **时间地点**：2025-01-02，港口\n- **在场人物**：林舟、冷锋\n"
+            "- **剧情**：测试。\n- **线索**：—\n- **人物状态**：正常。\n- **章末钩子**：潮涨了。\n",
+            encoding="utf-8",
+        )
+        pdir = root / "prose" / "第一卷"
+        pdir.mkdir(parents=True, exist_ok=True)
+        ch1 = pdir / "第001章_启程.md"
+
+        # 1. Hard word-count gate: <2000 fails, >8000 fails, 2400 passes
+        ch1.write_text("# 第 1 章 启程\n\n太短的正文。\n\n风停了。\n", encoding="utf-8")
+        r_short = subprocess.run([sys.executable, "-X", "utf8", str(ENGINE_DIR / "check_prose.py"), "--project", str(root), str(ch1), "--json"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert r_short.returncode != 0 and not json.loads(r_short.stdout.decode("utf-8"))["ok"]
+
+        ch1.write_text("# 第 1 章 启程\n\n" + ("海风吹过栈桥上的铁锚与缆绳。" * 650) + "\n\n风停了。\n", encoding="utf-8")
+        r_long = subprocess.run([sys.executable, "-X", "utf8", str(ENGINE_DIR / "check_prose.py"), "--project", str(root), str(ch1), "--json"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert r_long.returncode != 0 and not json.loads(r_long.stdout.decode("utf-8"))["ok"]
+
+        ch1.write_text("# 第 1 章 启程\n\n" + ("海风吹过栈桥上的铁锚与缆绳。" * 180) + "\n\n风停了。\n", encoding="utf-8")
+        r_ok = subprocess.run([sys.executable, "-X", "utf8", str(ENGINE_DIR / "check_prose.py"), "--project", str(root), str(ch1), "--json"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert r_ok.returncode == 0 and json.loads(r_ok.stdout.decode("utf-8"))["ok"]
+
+        # 2. Duplicate chapter files (DUPS) caught by ctx.py check and check_prose_continuity.py
+        (pdir / "第001章_旧标题残留.md").write_text("# 第 1 章 旧标题残留\n\n旧稿。\n", encoding="utf-8")
+        r_dup = subprocess.run([sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "check", "--project", str(root), "--volume", "1", "--chapter", "1", "--json"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        dup_payload = json.loads(r_dup.stdout.decode("utf-8"))
+        assert r_dup.returncode != 0 and any("DUPS" in x for x in dup_payload["supp_issues"]), dup_payload
+
+        # 3. Batch continuity check catches DUPS, MISSING (ch3), and prose_guards (dead_guards + voice_rules in ch2)
+        ch2 = pdir / "第002章_暗流.md"
+        ch2.write_text(
+            "# 第 2 章 暗流\n\n周老走上前说道：“准备出发。”\n\n冷锋冷笑：“本座绝不退让。”\n\n潮涨了。\n",
+            encoding="utf-8",
+        )
+        r_cont = subprocess.run([sys.executable, "-X", "utf8", str(ENGINE_DIR / "check_prose_continuity.py"), "--project", str(root), "--volume", "1", "--from", "1", "--to", "3", "--json"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        cont = json.loads(r_cont.stdout.decode("utf-8"))
+        assert "1" in cont["duplicate_chapters"], cont
+        assert 3 in cont["missing_chapters"], cont
+        assert len(cont["guard_violations"]) == 1 and cont["guard_violations"][0]["chapter"] == 2, cont
+
+
 def main():
     tests = [
         test_python_compile,
@@ -143,6 +203,7 @@ def main():
         test_readonly_authority_guard,
         test_budget_guard_enforcement,
         test_plugin_neutrality_and_doc_links,
+        test_b1d47aba_regressions,
     ]
     for fn in tests:
         fn()

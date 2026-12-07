@@ -48,7 +48,7 @@ def load_guard_config(cfg, volume: int) -> dict:
             if items:
                 merged[key].extend(items)
 
-    _merge_from(getattr(cfg, "raw", {}) or {})
+    _merge_from(getattr(cfg, "data", None) or getattr(cfg, "raw", None) or {})
     vol_ctx = cfg.volume_work_dir(volume) / "ctx.json"
     if vol_ctx.exists():
         try:

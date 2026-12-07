@@ -40,8 +40,12 @@ import ctx_integ  # noqa: E402
 import ctx_packs  # noqa: E402
 import ctx_prose_review  # noqa: E402
 import init_project  # noqa: E402
+import living_artifacts  # noqa: E402
+import narrative_compiler as nc  # noqa: E402
+import narrative_telemetry as nt  # noqa: E402
 import prose_guards  # noqa: E402
 import style_profiler  # noqa: E402
+import world_kernel as wk  # noqa: E402
 
 
 def out(*xs):
@@ -131,6 +135,15 @@ def build_chapters(ctx, lo, hi, include_prev_tail=True):
         prev_tail_block = (
             "\n\n### 上一章终态核对（第 %d 章 END_STATE；硬状态唯一承接源）\n\n- %s" % (prev_es_ch, prev_es_txt)
         ) + prev_tail_block
+
+    # v2 事件溯源世界内核：若项目启用 ledger/events，自动注入 KV-Cache 冻结前缀哈希 + 最小因果光锥 + 认知迷雾锁 + 伏笔雷达
+    if wk.has_world_ledger(cfg):
+        lc = nc.compile_light_cone(
+            cfg, V, lo,
+            pov=str(cfg.book.get("protagonist") or ""),
+            present_actors=[p["display"] for p in present],
+        )
+        prev_tail_block = "\n\n### 世界内核因果光锥与认知迷雾（0-Token MVCC）\n\n" + lc["markdown"] + prev_tail_block
 
     # 下章预告 Lookahead（仅作章末钩子衔接参考，严禁提前写出下章正文）
     outline_body = "\n\n".join(ch["raw"] for ch in chs)
@@ -228,6 +241,10 @@ def cmd_chapter(a, cfg):
     es_path = prose_guards.end_states_path(cfg, a.volume)
     if es_path.exists():
         deps.append(es_path)
+    if wk.has_world_ledger(cfg):
+        deps.extend(sorted(wk.events_dir(cfg).glob("*.jsonl")))
+        if wk.world_rules_path(cfg).exists():
+            deps.append(wk.world_rules_path(cfg))
     ckey = cfg.cache_key("chapter", deps, extra=f"v={a.volume}:{lo}-{hi}:pt={not a.no_prev_tail}:la={cfg.budget.get('include_lookahead', True)}")
     if not a.force and not a.stdout and cfg.cache_hit(path, ckey):
         text = path.read_text(encoding="utf-8")
@@ -566,6 +583,148 @@ def cmd_dashboard(a, cfg):
     sys.exit(r.returncode)
 
 
+def cmd_world_init(a, cfg):
+    created = wk.init_world_ledger(cfg, force=a.force)
+    if a.json:
+        out(json.dumps({"ok": True, "created": created}, ensure_ascii=False, indent=1))
+    else:
+        out("v2 世界内核初始化完成：%s" % (", ".join(created) if created else "已存在（未覆盖）"))
+
+
+def cmd_world_state(a, cfg):
+    tick = a.tick if a.tick is not None else (wk.chapter_to_tick(cfg, a.volume, a.chapter) if a.chapter is not None else None)
+    conn, violations, _ = wk.materialize(cfg, up_to_tick=tick)
+    snap = wk.snapshot_dict(conn, tick=tick, pov=a.pov)
+    conn.close()
+    snap["violations"] = violations
+    snap["ok"] = len(violations) == 0
+    if a.json:
+        out(json.dumps(snap, ensure_ascii=False, indent=1))
+    else:
+        out("MVCC 切面 tick=%s｜实体 %d｜道具 %d｜事实 %d｜伏笔 %d｜违规 %d" % (
+            tick, len(snap["entities"]), len(snap["items"]), len(snap["facts"]), len(snap["foreshadowing"]), len(violations)))
+        for v in violations[:20]:
+            out("  ✗ " + v)
+    sys.exit(0 if snap["ok"] else 2)
+
+
+def cmd_world_event(a, cfg):
+    payload = json.loads(Path(a.file).read_text(encoding="utf-8"))
+    if isinstance(payload, dict) and ("require" in payload or "ensure" in payload):
+        res = nc.dry_run_contract(cfg, payload)
+        if a.commit and res["ok"] and res["risk_level"] != "RED":
+            evs = list(payload.get("ensure") or []) + list(payload.get("emergent") or [])
+            res["committed"] = wk.append_events(cfg, evs, volume=int(payload.get("volume", 1)))
+        if a.json:
+            out(json.dumps(res, ensure_ascii=False, indent=1))
+        else:
+            out("契约预演：%s｜风险=%s｜动作=%s" % ("PASS" if res["ok"] else "BLOCKED", res["risk_level"], res["merge_action"]))
+            for v in res["violations"]:
+                out("  ✗ " + v)
+        sys.exit(0 if res["ok"] else 2)
+    evs = payload if isinstance(payload, list) else [payload]
+    if a.dry_run:
+        conn, violations, _ = wk.materialize(cfg, extra_events=evs)
+        conn.close()
+        res = {"ok": len(violations) == 0, "dry_run": True, "violations": violations}
+    else:
+        conn, violations, _ = wk.materialize(cfg, extra_events=evs)
+        conn.close()
+        if violations and not a.force:
+            res = {"ok": False, "committed": [], "violations": violations}
+        else:
+            res = {"ok": True, "committed": wk.append_events(cfg, evs), "violations": violations}
+    out(json.dumps(res, ensure_ascii=False, indent=1))
+    sys.exit(0 if res["ok"] else 2)
+
+
+def cmd_world_tick(a, cfg):
+    gen = wk.run_offscreen_world_tick(cfg, a.tick, volume=a.volume, chapter=a.chapter, dry_run=a.dry_run)
+    out(json.dumps({"ok": True, "tick": a.tick, "dry_run": a.dry_run, "generated": gen}, ensure_ascii=False, indent=1))
+
+
+def cmd_retcon_impact(a, cfg):
+    res = nc.analyze_retcon_impact(cfg, a.event)
+    if a.json:
+        out(json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        if not res.get("ok"):
+            sys.exit(res.get("error", "分析失败"))
+        out("改纲蝴蝶效应 [%s]：波及 %d 章（安全免动 %d 章，波及比 %.1f%%）" % (
+            a.event, len(res["affected_chapters"]), len(res["proven_safe_chapters"]), res["blast_radius_ratio"] * 100))
+        for sp in res["surgical_plan"]:
+            out("  → 卷%d 第%d章：%s" % (sp["volume"], sp["chapter"], ", ".join(sp["events"])))
+    sys.exit(0 if res.get("ok") else 2)
+
+
+def cmd_pacing(a, cfg):
+    pdir = cfg.prose_dir(a.volume)
+    scanned = ctx_prose_review.scan_prose_dir(pdir)
+    chs = sorted(c for c in scanned if c >= a.from_ch and (a.to_ch is None or c <= a.to_ch))
+    sigs = []
+    for c in chs:
+        s = nt.measure_chapter_signals(scanned[c])
+        s["chapter"] = c
+        sigs.append(s)
+    total_v = cfg.volume_total_chapters(a.volume)
+    pid = nt.compute_pacing_pid(sigs, total_chapters=total_v)
+    cur_tick = wk.chapter_to_tick(cfg, a.volume, chs[-1] if chs else 1)
+    radar = nt.scan_foreshadowing_radar(cfg, cur_tick)
+    lane = nt.route_chapter_lane(cfg, a.volume, (chs[-1] + 1) if chs else 1, pid.get("directives"), radar.get("alerts"))
+    arc_check = {"ok": True, "alerts": []}
+    if wk.has_world_ledger(cfg):
+        conn, _, _ = wk.materialize(cfg)
+        arc_rows = [
+            dict(zip(("id", "volume", "act", "conflict_type", "win_mechanism", "arena_type", "emotional_core", "ending_valence"), r))
+            for r in conn.execute("SELECT id, volume, act, conflict_type, win_mechanism, arena_type, emotional_core, ending_valence FROM arc_tags ORDER BY volume, act").fetchall()
+        ]
+        conn.close()
+        if arc_rows:
+            arc_check = nt.check_arc_repetition(arc_rows)
+    res = {"volume": a.volume, "chapters_analyzed": len(sigs), "pid": pid, "foreshadowing_radar": radar, "arc_repetition": arc_check, "next_chapter_lane": lane, "signals": sigs[-10:]}
+    if a.json:
+        out(json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        out("卷%s 节奏 PID（已分析 %d 章）：%s｜下章建议车道：Lane %s（%s）" % (
+            num_to_cn(a.volume), len(sigs), pid.get("status"), lane["lane"], "；".join(lane["reasons"])))
+        for d in pid.get("directives") or []:
+            out("  [%s] %s → %s" % (d["code"], d["reason"], d["action"]))
+
+
+def cmd_voice_test(a, cfg):
+    pdir = cfg.prose_dir(a.volume)
+    scanned = ctx_prose_review.scan_prose_dir(pdir)
+    files = [scanned[c] for c in sorted(scanned) if c >= a.from_ch and (a.to_ch is None or c <= a.to_ch)]
+    cast = [x.strip() for x in re.split(r"[，,\s]+", a.cast) if x.strip()]
+    res = nt.analyze_voices_and_build_blind_test(files, cast)
+    out(json.dumps(res, ensure_ascii=False, indent=1))
+
+
+def cmd_economy_sim(a, cfg):
+    spec = json.loads(Path(a.spec).read_text(encoding="utf-8")) if a.spec else {"chapters": a.chapters, "trials": a.trials}
+    res = nt.simulate_economy_power(spec)
+    out(json.dumps(res, ensure_ascii=False, indent=1))
+    sys.exit(0 if res["ok"] else 2)
+
+
+def cmd_taste_mine(a, cfg):
+    before_txt = Path(a.before).read_text(encoding="utf-8")
+    after_txt = Path(a.after).read_text(encoding="utf-8")
+    res = nt.mine_author_taste(cfg, before_txt, after_txt, source_label=Path(a.after).name, save=not a.dry_run)
+    out(json.dumps(res, ensure_ascii=False, indent=1))
+
+
+def cmd_wiki(a, cfg):
+    res = living_artifacts.build_antispoiler_wiki(cfg, out_path=a.out)
+    out(json.dumps(res, ensure_ascii=False, indent=1) if a.json else f"防剧透动态百科已编译：{res['path']}（{res['event_count']} 事件，最高进度 Ch.{res['max_tick']}）")
+
+
+def cmd_companion(a, cfg):
+    pf = a.file or ctx_prose_review.find_prose_file(cfg, a.volume, a.chapter)
+    res = living_artifacts.export_companion_manifest(cfg, a.volume, a.chapter, prose_path=pf, out_path=a.out)
+    out(json.dumps(res, ensure_ascii=False, indent=1) if a.json else f"多模态伴生资产已导出：{res['output_path']}（在场视觉卡 {len(res['visual_cast_state'])}，对白 {res['dialogue_cues_count']} 句）")
+
+
 def cmd_audit(a, cfg):
     ctx = load_ctx(cfg, a.volume)
     sizes, named, groups, people_n, hits, failed = [], Counter(), Counter(), [], Counter(), []
@@ -714,6 +873,79 @@ def main():
     p.add_argument("--open", action="store_true", help="在默认浏览器打开看板")
     p.add_argument("--json", action="store_true", help="输出 JSON 元数据")
     p.set_defaults(fn=cmd_dashboard)
+
+    # --- Novel Forge v2 Commands (0-Token World Kernel / Control Theory / Living Artifacts) ---
+    p = sub.add_parser("world-init", help="[v2] 初始化事件溯源世界内核 ledger/events/ 与 world_rules.json")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_world_init)
+
+    p = sub.add_parser("world-state", help="[v2] MVCC 时间旅行查询任意 tick 切面状态与 POV 三层认知图谱")
+    p.add_argument("--tick", type=int, default=None)
+    p.add_argument("--volume", type=int, default=1)
+    p.add_argument("--chapter", type=int, default=None)
+    p.add_argument("--pov", default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_world_state)
+
+    p = sub.add_parser("world-event", help="[v2] 预演/提交章节契约（REQUIRE/ENSURE）或原子事件 JSON")
+    p.add_argument("file", help="契约或事件 JSON 文件路径")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--commit", action="store_true", help="契约预演通过且非 RED 时自动落盘追加到 events/*.jsonl")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_world_event)
+
+    p = sub.add_parser("world-tick", help="[v2] 运行幕后世界时钟（推进到周期的势力 GOAP 议程）")
+    p.add_argument("--tick", type=int, required=True)
+    p.add_argument("--volume", type=int, default=1)
+    p.add_argument("--chapter", type=int, default=None)
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_world_tick)
+
+    p = sub.add_parser("retcon-impact", help="[v2] Event DAG 改纲蝴蝶效应静态分析与安全章数学证明")
+    p.add_argument("--event", required=True, help="拟修改的源事件 ID（如 E00005）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_retcon_impact)
+
+    p = sub.add_parser("pacing", help="[v2] 0-Token 分形节奏 PID 诊断 + 伏笔雷达 + 副本去重 + 下章三车道路由")
+    p.add_argument("--volume", type=int, required=True)
+    p.add_argument("--from", dest="from_ch", type=int, default=1)
+    p.add_argument("--to", dest="to_ch", type=int, default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_pacing)
+
+    p = sub.add_parser("voice-test", help="[v2] 0-Token 角色对白 JS 散度体检与去名盲测声纹题生成器")
+    p.add_argument("--volume", type=int, required=True)
+    p.add_argument("--cast", required=True, help="逗号分隔的角色名列表")
+    p.add_argument("--from", dest="from_ch", type=int, default=1)
+    p.add_argument("--to", dest="to_ch", type=int, default=None)
+    p.set_defaults(fn=cmd_voice_test)
+
+    p = sub.add_parser("economy-sim", help="[v2] 战力与经济防通胀蒙特卡洛仿真沙箱")
+    p.add_argument("--spec", default=None, help="仿真参数 JSON 文件")
+    p.add_argument("--chapters", type=int, default=300)
+    p.add_argument("--trials", type=int, default=100)
+    p.set_defaults(fn=cmd_economy_sim)
+
+    p = sub.add_parser("taste-mine", help="[v2] 对比 AI 初稿与作者改稿沉淀味蕾偏好到 ledger/taste_bank.jsonl")
+    p.add_argument("--before", required=True)
+    p.add_argument("--after", required=True)
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_taste_mine)
+
+    p = sub.add_parser("wiki", help="[v2] 编译单文件离线防剧透动态读者百科 HTML")
+    p.add_argument("--out", default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_wiki)
+
+    p = sub.add_parser("companion", help="[v2] 导出指定卷章的多模态伴生资产清单 JSON（视觉状态+配乐+对白分轨）")
+    p.add_argument("--volume", type=int, required=True)
+    p.add_argument("--chapter", type=int, required=True)
+    p.add_argument("--file", default=None)
+    p.add_argument("--out", default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_companion)
 
     # Allow --project before OR after subcommand
     argv = sys.argv[1:]

@@ -57,8 +57,10 @@ sys.path.insert(0, str(engine))
 from config_loader import load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline  # noqa: E402
 import ctx_prose_review  # noqa: E402
+import narrative_telemetry as nt  # noqa: E402
 import prose_guards  # noqa: E402
 import workshop_telemetry as wt  # noqa: E402
+import world_kernel as wk  # noqa: E402
 
 cfg = load_config(str(project_root))
 volume = int(args["volume"])
@@ -72,6 +74,7 @@ do_review = args.get("review", True) is not False
 overwrite = bool(args.get("overwrite", False))
 cont_interval = int(args.get("continuity_interval", cfg.budget.get("continuity_audit_interval", 10)))
 writer_model = args.get("writer_model") or cfg.budget.get("writer_model", "inherit")
+climax_model = args.get("climax_model") or cfg.budget.get("climax_model", "pro")
 reviewer_model = args.get("reviewer_model") or cfg.budget.get("reviewer_model", "inherit")
 
 DRAFT_SCHEMA = {
@@ -137,23 +140,38 @@ written_in_batch = 0
 batch_idx = 0
 rows = []
 skipped = []
+v_signals = []
 
 for ch in range(from_ch, to_ch + 1):
     if ch not in o.chapters:
         log(f"跳过 ch{ch}（细纲无此章）")
         continue
     existing = ctx_prose_review.find_prose_file(cfg, volume, ch)
-    if existing and existing.exists() and not overwrite:
+    if not overwrite and prose_guards.is_chapter_completed(cfg, volume, ch, existing, require_review=do_review):
         skipped.append(ch)
+        if existing and existing.exists():
+            _sig = nt.measure_chapter_signals(existing)
+            _sig["chapter"] = ch
+            v_signals.append(_sig)
         tracker.state["active_run"]["run_completed"] = int(tracker.state["active_run"].get("run_completed", 0)) + 1
         tracker.record_zero_op(1)
         tracker.flush(render_html=False)
-        log(f"ch{ch:03d} 已有成品 {existing.name}，跳过（断点续跑）")
+        log(f"ch{ch:03d} 已通过状态机验收 {existing.name}，跳过（断点续跑）")
         continue
 
     ch_meta = o.chapters[ch]
-    # 1. 0-token 增量生成章包（自动带上一章最新末 4 段衔接窗）
-    tracker.set_phase(1, f"1. 章包生成（ch{ch:03d}）", role="Python 打包引擎", model="0-token", volume=volume, chapter=ch, chapter_title=ch_meta["name"])
+    cur_tick = wk.chapter_to_tick(cfg, volume, ch)
+    if wk.has_world_ledger(cfg):
+        wk.run_offscreen_world_tick(cfg, cur_tick, volume=volume, chapter=ch, dry_run=False)
+    pid_now = nt.compute_pacing_pid(v_signals, total_chapters=cfg.volume_total_chapters(volume)) if v_signals else {"directives": []}
+    radar_now = nt.scan_foreshadowing_radar(cfg, cur_tick) if wk.has_world_ledger(cfg) else {"alerts": []}
+    lane_info = nt.route_chapter_lane(cfg, volume, ch, pid_now.get("directives"), radar_now.get("alerts"))
+    is_climax = (lane_info["lane"] == "S")
+    cur_writer_model = climax_model if is_climax else writer_model
+    cur_batch_limit = min(batch, int(lane_info["batch_size"]))
+
+    # 1. 0-token 增量生成章包（自动带上一章最新末 4 段衔接窗 + v2 世界内核因果光锥）
+    tracker.set_phase(1, f"1. 章包生成（ch{ch:03d} Lane {lane_info['lane']}）", role="Python 打包引擎", model="0-token", volume=volume, chapter=ch, chapter_title=ch_meta["name"])
     tracker.update_chapter(volume, ch, status="packing", title=ch_meta["name"])
     rc, out_p = run_py(engine / "ctx.py", ["--project", str(project_root), "chapter", "--volume", str(volume), "--chapter", str(ch)], project_root)
     tracker.record_zero_op(1)
@@ -164,33 +182,35 @@ for ch in range(from_ch, to_ch + 1):
         rows.append(dict(ch=ch, chars=0, gate="章包失败", verdict="跳过", findings=0, path=""))
         continue
 
-    if writer is None or written_in_batch >= batch:
+    if writer is None or written_in_batch >= cur_batch_limit or is_climax:
         if writer is not None:
             del writer
         batch_idx += 1
         written_in_batch = 0
-        writer = agent(WRITER_SYS, role=f"Writer v{volume}-b{batch_idx}", model=writer_model)
-        log(f"启用新写手上下文（批 {batch_idx}，上限 {batch} 章防上下文滚雪球）")
+        writer = agent(WRITER_SYS, role=f"Writer v{volume}-L{lane_info['lane']}-b{batch_idx}", model=cur_writer_model)
+        log(f"启用新写手上下文（Lane {lane_info['lane']}，批 {batch_idx}，上限 {cur_batch_limit} 章）")
 
     target_path = cfg.prose_file_path(volume, ch, ch_meta["name"])
     pack_path = cfg.volume_work_dir(volume) / "ctx" / f"ch{ch:03d}.md"
     pack_chars = len(pack_path.read_text(encoding="utf-8")) if pack_path.exists() else 0
     tracker.update_chapter(volume, ch, status="drafting", pack_chars=pack_chars, cache_hit=("命中增量缓存" in out_p))
-    tracker.set_phase(2, f"2. 写手写稿（ch{ch:03d}）", role=f"Writer v{volume}-b{batch_idx}", model=writer_model, volume=volume, chapter=ch, chapter_title=ch_meta["name"])
+    tracker.set_phase(2, f"2. 写手写稿（ch{ch:03d} Lane {lane_info['lane']}）", role=f"Writer v{volume}-L{lane_info['lane']}-b{batch_idx}", model=cur_writer_model, volume=volume, chapter=ch, chapter_title=ch_meta["name"])
 
+    pid_hint = (" 本章节奏 PID 调控指令：" + "；".join(f"[{d['code']}]{d['action']}" for d in pid_now["directives"][:2]) + "。") if pid_now.get("directives") else ""
     draft = await writer(
         f"请阅读章包 `{pack_path.as_posix()}`，将第 {ch} 章正文写入 `{target_path.as_posix()}`"
-        f"（标题行：`# 第 {ch} 章 {ch_meta['name']}`）。写完直接 finish 返回 {{path, chars, gap_note, end_state}}，不跑终端。",
+        f"（标题行：`# 第 {ch} 章 {ch_meta['name']}`）。{pid_hint}写完直接 finish 返回 {{path, chars, gap_note, end_state}}，不跑终端。",
         schema=DRAFT_SCHEMA,
     )
     stripped_es = prose_guards.strip_end_state_from_file(target_path)
     ch_end_state = (draft.get("end_state") or "").strip() or stripped_es
     if ch_end_state:
         prose_guards.save_end_state(cfg, volume, ch, ch_end_state)
+    prose_guards.save_chapter_status(cfg, volume, ch, "drafted", False, draft.get("chars", 0), target_path)
     written_in_batch += 1
     d_in = wt.estimate_tokens(pack_chars) + 650 + (written_in_batch - 1) * 1400
     d_out = wt.estimate_tokens(draft.get("chars", 3000)) + 260
-    tracker.record_llm_call(writer_model, d_in, d_out, volume=volume, chapter=ch)
+    tracker.record_llm_call(cur_writer_model, d_in, d_out, volume=volume, chapter=ch)
 
     # 2. 0-token 机械门 + 局部修正（至多 2 轮）
     tracker.set_phase(3, f"3. 机械门校验（ch{ch:03d}）", role="Python 机械门", model="0-token", volume=volume, chapter=ch)
@@ -267,6 +287,16 @@ for ch in range(from_ch, to_ch + 1):
         l.strip() for l in target_path.read_text(encoding="utf-8").splitlines()
         if l.strip() and not l.startswith("#")
     )) if target_path.exists() else draft["chars"]
+    if target_path.exists():
+        _sig = nt.measure_chapter_signals(target_path)
+        _sig["chapter"] = ch
+        v_signals.append(_sig)
+    final_stage = ("reviewed" if do_review else "gate_passed") if gate_ok else "warning"
+    prose_guards.save_chapter_status(cfg, volume, ch, final_stage, gate_ok, actual_chars, target_path)
+    if is_climax and writer is not None:
+        del writer
+        writer = None
+        written_in_batch = 0
     row = dict(ch=ch, chars=actual_chars, gate="清零" if gate_ok else "残留", verdict=verdict[:28], findings=len(findings), path=cfg.rel_posix(target_path))
     rows.append(row)
     tracker.update_chapter(

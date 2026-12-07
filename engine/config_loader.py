@@ -47,6 +47,8 @@ DEFAULT_CONFIG = {
         "canon_pattern": "work/canon/vol{vol}.md",
         "reports_dir": "work/reports",
         "release_dir": "release",
+        "ledger_dir": "ledger",
+        "world_rules": "ledger/world_rules.json",
         "backups_dir": "work/backups",
         "baseline_file": "work/baseline.json",
         "cache_dir": "work/.cache",
@@ -469,7 +471,7 @@ def validate_config(raw_cfg):
     errors = []
     if not isinstance(raw_cfg, dict):
         return ["顶层配置必须为 JSON 对象"]
-    allowed_top = set(DEFAULT_CONFIG.keys()) | {"guards"}
+    allowed_top = set(DEFAULT_CONFIG.keys()) | {"guards", "world_rules", "v2"}
     for k in raw_cfg:
         if k not in allowed_top:
             errors.append(f"未知顶层配置段：{k}（允许：{', '.join(sorted(allowed_top))}）")

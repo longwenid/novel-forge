@@ -26,7 +26,9 @@ from config_loader import expand_volume_spec, load_config, num_to_cn, validate_c
 from ctx_lib import Outline, read_text  # noqa: E402
 import check_prose  # noqa: E402
 import ctx_prose_review  # noqa: E402
+import living_artifacts  # noqa: E402
 import prose_guards  # noqa: E402
+import world_kernel as wk  # noqa: E402
 
 
 def _sha256_file(path: Path) -> str:
@@ -162,6 +164,13 @@ def run_final_qc(cfg, vol_list):
             blockers=vol_blockers,
         ))
         collected_volumes.append(dict(volume=v, volume_cn=vcn, chapters=vol_chapters_data))
+
+    # 2. v2 Event-Sourced World Kernel full-timeline invariant verification (0-Token, optional when ledger exists)
+    if wk.has_world_ledger(cfg):
+        conn, w_violations, _ = wk.materialize(cfg)
+        conn.close()
+        for wv in w_violations:
+            blockers.append(f"[世界内核不变量] {wv}")
 
     qc = dict(
         ok=len(blockers) == 0 and total_chapters > 0,
@@ -399,6 +408,19 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0")
     txt_path.write_text("\n".join(txt_lines).rstrip() + "\n", encoding="utf-8", newline="\n")
     _build_epub3(epub_path, book_title, version, now_iso, collected, qc["total_chapters"], qc["total_chars"])
 
+    artifacts = {
+        "markdown": {"path": cfg.rel_posix(md_path), "bytes": md_path.stat().st_size, "sha256": _sha256_file(md_path)},
+        "txt": {"path": cfg.rel_posix(txt_path), "bytes": txt_path.stat().st_size, "sha256": _sha256_file(txt_path)},
+        "epub": {"path": cfg.rel_posix(epub_path), "bytes": epub_path.stat().st_size, "sha256": _sha256_file(epub_path)},
+        "qc_report": {"path": cfg.rel_posix(qc_md), "sha256": _sha256_file(qc_md)},
+    }
+    wiki_rel = None
+    if wk.has_world_ledger(cfg):
+        wiki_res = living_artifacts.build_antispoiler_wiki(cfg)
+        wiki_p = cfg.root / wiki_res["path"]
+        wiki_rel = wiki_res["path"]
+        artifacts["antispoiler_wiki"] = {"path": wiki_rel, "bytes": wiki_p.stat().st_size, "sha256": _sha256_file(wiki_p)}
+
     manifest = dict(
         title=book_title,
         version=version,
@@ -409,16 +431,11 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0")
         total_chapters=qc["total_chapters"],
         total_chars=qc["total_chars"],
         volume_stats=qc["volume_stats"],
-        artifacts={
-            "markdown": {"path": cfg.rel_posix(md_path), "bytes": md_path.stat().st_size, "sha256": _sha256_file(md_path)},
-            "txt": {"path": cfg.rel_posix(txt_path), "bytes": txt_path.stat().st_size, "sha256": _sha256_file(txt_path)},
-            "epub": {"path": cfg.rel_posix(epub_path), "bytes": epub_path.stat().st_size, "sha256": _sha256_file(epub_path)},
-            "qc_report": {"path": cfg.rel_posix(qc_md), "sha256": _sha256_file(qc_md)},
-        },
+        artifacts=artifacts,
     )
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
-    return dict(
+    out_res = dict(
         published=True,
         check_only=False,
         qc_passed=qc["ok"],
@@ -432,6 +449,9 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0")
         manifest=cfg.rel_posix(manifest_path),
         qc_report=cfg.rel_posix(qc_md),
     )
+    if wiki_rel:
+        out_res["wiki"] = wiki_rel
+    return out_res
 
 
 def main():

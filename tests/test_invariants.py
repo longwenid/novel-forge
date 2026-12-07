@@ -272,6 +272,251 @@ def test_end_to_end_release_pipeline():
         assert prose_guards.is_climax_chapter(cfg_obj, 1, 2) and not prose_guards.is_climax_chapter(cfg_obj, 1, 5)
 
 
+def test_v2_world_kernel_and_epistemic_fog():
+    """v2 世界内核测试：事件溯源 MVCC 时间旅行、硬约束断言、三层认知图谱（含误判与读者视角）、幕后世界时钟。"""
+    import world_kernel as wk
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="雾港编年", protagonist="林舟", volumes=2, acts=2, chapters_per_act=10)
+        cfg = config_loader.load_config(str(root))
+        wk.init_world_ledger(cfg)
+        # Configure travel physics & custom tier assertion
+        rules = wk.load_world_rules(cfg)
+        rules["travel_matrix"] = {"雾港<->北境": 5}
+        rules["max_power_jump_per_chapter"] = 2
+        wk.world_rules_path(cfg).write_text(json.dumps(rules, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        wk.append_events(cfg, [
+            {"tick": 1, "volume": 1, "chapter": 1, "type": "ENTITY_UPSERT", "actor": "林舟", "payload": {"id": "林舟", "name": "林舟", "location": "雾港", "power_tier": 1, "resources": {"银币": 100}}},
+            {"tick": 1, "volume": 1, "chapter": 1, "type": "ENTITY_UPSERT", "actor": "周老", "payload": {"id": "周老", "name": "周老", "location": "雾港", "power_tier": 3}},
+            {"tick": 1, "volume": 1, "chapter": 1, "type": "ITEM_UPSERT", "actor": "林舟", "target": "信物玉佩", "payload": {"id": "信物玉佩", "name": "信物玉佩", "owner": "林舟"}},
+            {"tick": 2, "volume": 1, "chapter": 2, "type": "FACT_ASSERT", "target": "F_MOLE", "payload": {"fact_id": "F_MOLE", "summary": "内鬼是港务副官", "truth_value": "副官", "known_by": ["周老"], "reader_knows": True, "leak_keywords": ["副官是内鬼"]}},
+            {"tick": 2, "volume": 1, "chapter": 2, "type": "BELIEF_SET", "actor": "林舟", "target": "F_MOLE", "payload": {"fact_id": "F_MOLE", "state": "BELIEVES_FALSE", "believed_value": "林舟误以为内鬼是船长"}},
+            {"tick": 3, "volume": 1, "chapter": 3, "type": "ENTITY_DIE", "target": "周老", "payload": {}},
+            {"tick": 4, "volume": 1, "chapter": 4, "type": "ITEM_CONSUME", "actor": "林舟", "target": "信物玉佩", "payload": {"item_id": "信物玉佩", "owner": "林舟"}},
+            {"tick": 5, "volume": 1, "chapter": 5, "type": "FACTION_UPSERT", "actor": "黑帆会", "payload": {"id": "黑帆会", "name": "黑帆会", "goal": "夺港", "cadence": 5, "last_tick": 5, "resources": 100, "agenda": [{"summary": "黑帆会暗中封锁外海航道", "resource_cost": 20, "public_rumor": "外海商船三日未归"}]}},
+        ])
+
+        # MVCC time-travel: at tick=2 周老 is alive & 玉佩 unconsumed; at tick=5 周老 is dead & 玉佩 consumed
+        c2, v2, _ = wk.materialize(cfg, up_to_tick=2)
+        s2 = wk.snapshot_dict(c2, tick=2, pov="林舟")
+        c2.close()
+        assert not v2 and s2["entities"]["周老"]["alive"] is True and s2["items"]["信物玉佩"]["consumed"] is False
+        assert len(s2["epistemic_view"]["false_beliefs"]) == 1 and len(s2["epistemic_view"]["dramatic_irony"]) == 1
+
+        c5, v5, _ = wk.materialize(cfg, up_to_tick=5)
+        s5 = wk.snapshot_dict(c5, tick=5)
+        c5.close()
+        assert not v5 and s5["entities"]["周老"]["alive"] is False and s5["items"]["信物玉佩"]["consumed"] is True
+
+        # World invariant checks on bad candidate events (dry-run via extra_events)
+        bad_evs = [
+            {"event_id": "BAD1", "tick": 6, "volume": 1, "chapter": 6, "type": "ENTITY_MOVE", "actor": "周老", "payload": {"to": "北境"}},
+            {"event_id": "BAD2", "tick": 6, "volume": 1, "chapter": 6, "type": "ITEM_TRANSFER", "actor": "林舟", "target": "信物玉佩", "payload": {"item_id": "信物玉佩", "from_owner": "林舟", "to_owner": "路人"}},
+            {"event_id": "BAD3", "tick": 2, "volume": 1, "chapter": 2, "type": "ENTITY_MOVE", "actor": "林舟", "payload": {"to": "北境"}},
+            {"event_id": "BAD4", "tick": 6, "volume": 1, "chapter": 6, "type": "POWER_SET", "target": "林舟", "payload": {"power_tier": 6}},
+            {"event_id": "BAD5", "tick": 6, "volume": 1, "chapter": 6, "type": "RESOURCE_DELTA", "actor": "林舟", "payload": {"resource": "银币", "delta": -999}},
+        ]
+        cb, vb, _ = wk.materialize(cfg, extra_events=bad_evs)
+        cb.close()
+        joined = "\n".join(vb)
+        for tag in ("NO_DEAD_ACTOR", "NO_CONSUMED_ITEM", "TRAVEL_TIME_PHYSICS", "POWER_JUMP_CEILING", "NON_NEGATIVE_RESOURCE"):
+            assert tag in joined, f"未捕获硬约束 {tag}：{vb}"
+
+        # Off-screen world clock ticks at tick=10 (cadence=5 from last_tick=5)
+        gen = wk.run_offscreen_world_tick(cfg, current_tick=10, volume=1, chapter=10, dry_run=False)
+        assert len(gen) == 2 and gen[0]["type"] == "OFFSCREEN_TICK" and gen[1]["type"] == "FACT_ASSERT", gen
+        c10, _, _ = wk.materialize(cfg, up_to_tick=10)
+        epi10 = wk.query_epistemic_view(c10, "林舟")
+        c10.close()
+        assert any(f["fact_id"] == "OFF_黑帆会_P1" for f in epi10["forbidden_secrets"]), epi10
+
+
+def test_v2_contract_compiler_and_retcon_dag():
+    """v2 契约编译器测试：REQUIRE/ENSURE 预演、GREEN/RED 风险合入、写后泄密行号定位、KV 冻结前缀稳定、Event DAG 蝴蝶效应与安全章证明。"""
+    import narrative_compiler as nc
+    import world_kernel as wk
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="星轨迷局", protagonist="林舟", volumes=1, acts=1, chapters_per_act=10)
+        cfg = config_loader.load_config(str(root))
+        wk.init_world_ledger(cfg)
+        wk.append_events(cfg, [
+            {"event_id": "E00010", "tick": 1, "volume": 1, "chapter": 1, "type": "ITEM_UPSERT", "actor": "林舟", "target": "密钥", "payload": {"id": "密钥", "name": "密钥", "owner": "林舟"}},
+            {"event_id": "E00011", "tick": 1, "volume": 1, "chapter": 1, "type": "FACT_ASSERT", "target": "S_VAULT", "payload": {"fact_id": "S_VAULT", "summary": "金库在钟楼地底", "known_by": ["反派甲"], "leak_keywords": ["钟楼地底藏金库"]}},
+            {"event_id": "E00012", "tick": 4, "volume": 1, "chapter": 4, "type": "ITEM_TRANSFER", "actor": "林舟", "target": "密钥", "payload": {"item_id": "密钥", "from_owner": "林舟", "to_owner": "同伴乙"}, "depends_on": ["E00010"]},
+            {"event_id": "E00013", "tick": 6, "volume": 1, "chapter": 6, "type": "ENTITY_UPSERT", "actor": "酒馆老板", "payload": {"id": "酒馆老板", "name": "酒馆老板", "location": "码头"}},
+            {"event_id": "E00014", "tick": 9, "volume": 1, "chapter": 9, "type": "ITEM_CONSUME", "actor": "同伴乙", "target": "密钥", "payload": {"item_id": "密钥", "owner": "同伴乙"}},
+        ])
+
+        # 1. Contract dry-run: bad REQUIRE (林舟 does NOT know S_VAULT at tick 2) -> RED / HALT
+        bad_c = {"volume": 1, "chapter": 2, "pov": "林舟", "require": [{"kind": "knows_fact", "actor": "林舟", "fact_id": "S_VAULT"}], "ensure": []}
+        res_bad = nc.dry_run_contract(cfg, bad_c)
+        assert not res_bad["ok"] and res_bad["risk_level"] == "RED" and res_bad["merge_action"] == "HALT_FOR_AUTHOR", res_bad
+
+        # Valid contract at tick 2 -> GREEN / AUTO_COMMIT
+        good_c = {
+            "volume": 1, "chapter": 2, "pov": "林舟",
+            "require": [{"kind": "owns_item", "actor": "林舟", "item_id": "密钥"}],
+            "ensure": [{"type": "STATE_SET", "actor": "林舟", "target": "林舟", "payload": {"key": "戒备", "value": True, "verify_keywords": ["握紧密钥"]}}],
+        }
+        res_good = nc.dry_run_contract(cfg, good_c)
+        assert res_good["ok"] and res_good["risk_level"] == "GREEN" and res_good["merge_action"] == "AUTO_COMMIT", res_good
+
+        # 2. Post-draft reconciliation catches POV epistemic leak with exact line number
+        p_leak = Path(root) / "draft_leak.md"
+        p_leak.write_text("# 第 2 章 试探\n\n林舟握紧密钥走入雾中。\n\n他心想钟楼地底藏金库一定有机关。\n", encoding="utf-8")
+        rec_leak = nc.reconcile_prose_contract(cfg, p_leak, good_c)
+        assert not rec_leak["ok"] and 5 in rec_leak["issue_lines"] and any("EPISTEMIC_LEAK" in e for e in rec_leak["errors"]), rec_leak
+
+        p_clean = Path(root) / "draft_clean.md"
+        p_clean.write_text("# 第 2 章 试探\n\n林舟握紧密钥走入雾中，只听见钟楼传来沉闷钟声。\n", encoding="utf-8")
+        rec_clean = nc.reconcile_prose_contract(cfg, p_clean, good_c)
+        assert rec_clean["ok"], rec_clean
+
+        # 3. KV-Cache frozen prefix stability across different chapters in the same volume
+        lc2 = nc.compile_light_cone(cfg, 1, 2, pov="林舟", present_actors=["林舟"])
+        lc8 = nc.compile_light_cone(cfg, 1, 8, pov="林舟", present_actors=["林舟"])
+        assert lc2["frozen_prefix_sha256"] == lc8["frozen_prefix_sha256"], "同卷冻结前缀哈希必须保持稳定以复用 KV-Cache"
+        assert "S_VAULT" in lc2["markdown"]
+
+        # 4. Event DAG Butterfly Impact Analysis + Proven-Safe Chapter Proof
+        imp = nc.analyze_retcon_impact(cfg, "E00010")
+        assert imp["ok"]
+        aff_chs = {c["chapter"] for c in imp["affected_chapters"]}
+        safe_chs = {c["chapter"] for c in imp["proven_safe_chapters"]}
+        assert {1, 4, 9}.issubset(aff_chs), imp
+        assert 6 in safe_chs and 6 not in aff_chs, imp
+
+
+def test_v2_narrative_control_theory():
+    """v2 叙事控制论测试：0-Token 分形节奏 PID、副本骨架去重、伏笔 TTL 雷达、声纹盲测、经济防通胀仿真、三车道路由、味蕾学习。"""
+    import narrative_telemetry as nt
+    import world_kernel as wk
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="长夜行舟", protagonist="林舟", volumes=1, acts=2, chapters_per_act=10)
+        cfg = config_loader.load_config(str(root))
+        wk.init_world_ledger(cfg)
+
+        # 1. Fractal Pacing PID: 4 high-tension combat chapters -> FORCE_DECOMPRESSION; 3 flat chapters -> MANDATE_ESCALATION_OR_PAYOFF
+        tense_txt = "# 第 1 章 死战\n\n" + ("刀劈！剑斩！他跃起闪避，猛冲撞开铁门，拔刀刺向敌胸！血腥味扑面！" * 25)
+        tense_sig = nt.measure_chapter_signals(tense_txt, is_text=True)
+        pid_hot = nt.compute_pacing_pid([dict(tense_sig, chapter=i) for i in range(1, 5)], total_chapters=20)
+        assert any(d["code"] == "FORCE_DECOMPRESSION" for d in pid_hot["directives"]), pid_hot
+
+        flat_txt = "# 第 1 章 闲叙\n\n" + ("午后的街道十分安静，行人缓缓走过青石路面，茶馆里飘着淡淡茶香，一切照常进行着。" * 25)
+        flat_sig = nt.measure_chapter_signals(flat_txt, is_text=True)
+        pid_flat = nt.compute_pacing_pid([dict(flat_sig, chapter=i) for i in range(1, 4)], total_chapters=20)
+        assert any(d["code"] == "MANDATE_ESCALATION_OR_PAYOFF" for d in pid_flat["directives"]), pid_flat
+
+        # 2. Arc Archetype Anti-Formula Fingerprinter
+        rep = nt.check_arc_repetition([
+            {"id": "v1_a1", "conflict_type": "擂台", "win_mechanism": "正面碾压", "arena_type": "广场", "emotional_core": "扬眉吐气", "ending_valence": "大胜"},
+            {"id": "v1_a2", "conflict_type": "擂台", "win_mechanism": "正面碾压", "arena_type": "广场", "emotional_core": "复仇", "ending_valence": "大胜"},
+        ])
+        assert not rep["ok"] and any(a["kind"] == "ADJACENT_FORMULA_REPEAT" for a in rep["alerts"]), rep
+
+        # 3. Chekhov's Gun TTL & Subtle Echo Radar
+        wk.append_events(cfg, [
+            {"tick": 1, "volume": 1, "chapter": 1, "type": "FORESHADOW_PLANT", "target": "C_BELL", "payload": {"id": "C_BELL", "summary": "裂纹古钟", "target_min_tick": 40, "target_max_tick": 60, "ttl": 15, "weight": 2.0}},
+        ])
+        r25 = nt.scan_foreshadowing_radar(cfg, 25)
+        r45 = nt.scan_foreshadowing_radar(cfg, 45)
+        r65 = nt.scan_foreshadowing_radar(cfg, 65)
+        assert r25["alerts"][0]["state"] == "NEEDS_SUBTLE_ECHO", r25
+        assert r45["alerts"][0]["state"] == "WINDOW_OPEN", r45
+        assert r65["alerts"][0]["state"] == "CRITICAL_OVERDUE", r65
+
+        # 4. Voice stylometry & Blind Dialogue Attribution challenge
+        vp = Path(root) / "voice_sample.md"
+        vp.write_text(
+            "# 第 1 章 对谈\n\n"
+            "林舟低声道：“先查账册。”\n林舟冷声道：“少废话。”\n林舟答道：“三刻后动身。”\n"
+            "掌柜笑道：“客官莫急，这码头上的规矩向来是银货两讫，咱们慢慢商量便是。”\n"
+            "掌柜叹道：“老朽在这港口守了三十年，什么大风大浪没见过，何必动气呢。”\n"
+            "掌柜说道：“若是肯加两成船费，今夜子时前老朽替您把货全装上舱。”\n",
+            encoding="utf-8",
+        )
+        vres = nt.analyze_voices_and_build_blind_test([vp], ["林舟", "掌柜"])
+        assert vres["ok"] and len(vres["blind_challenge"]["items"]) == 6 and vres["blind_challenge"]["pass_threshold_accuracy"] == 0.80, vres
+
+        # 5. Power & Economy Anti-Inflation Monte Carlo Simulator
+        sim_bad = nt.simulate_economy_power({"chapters": 200, "trials": 30, "inflow_per_ch_mean": 5000, "sink_rate": 0.01, "tier_gain_prob_per_ch": 0.3, "tier_gain_step": 1.0, "max_power_tier": 10})
+        assert not sim_bad["ok"] and any(a["code"] == "HYPERINFLATION" for a in sim_bad["alerts"]) and any(a["code"] == "POWER_CEILING_BREACH" for a in sim_bad["alerts"]), sim_bad
+
+        # 6. Three-Lane Router (Lane S/A/B)
+        cfg.budget["climax_ranges"] = {"1": [[18, 20]]}
+        assert nt.route_chapter_lane(cfg, 1, 19)["lane"] == "S"
+        assert nt.route_chapter_lane(cfg, 1, 2)["lane"] == "A"
+        assert nt.route_chapter_lane(cfg, 1, 7)["lane"] == "B"
+
+        # 7. Git-Diff Author Taste Miner
+        taste = nt.mine_author_taste(
+            cfg,
+            "# 第 1 章\n\n他的眼神中闪过一丝不易察觉的震惊，空气仿佛凝固了。\n林舟说道：“我们现在必须立刻出发去港口。”\n",
+            "# 第 1 章\n\n林舟指节微顿。\n林舟道：“走，去港口。”\n",
+            source_label="ch001.md",
+            save=True,
+        )
+        assert taste["rewrite_pairs"] and (Path(root) / taste["saved_to"]).exists(), taste
+
+
+def test_v2_living_artifacts_and_release_integration():
+    """v2 防剧透百科、多模态伴生资产与完本发布联锁测试（含世界内核违规阻断 + 正式版同步编译 Wiki + EPUB 3）。"""
+    import living_artifacts as la
+    import world_kernel as wk
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="潮汐法典", protagonist="林舟", volumes=1, acts=1, chapters_per_act=1)
+        root = Path(root)
+        cfg = config_loader.load_config(str(root))
+        ol = root / "outlines" / "第一卷细纲.md"
+        ol.parent.mkdir(parents=True, exist_ok=True)
+        ol.write_text(
+            "# 第一卷细纲\n\n### 第 1 章《潮声》\n- **时间地点**：2025-01-01，港口\n- **在场人物**：林舟\n"
+            "- **剧情**：潮声。\n- **线索**：—\n- **人物状态**：正常。\n- **章末钩子**：钟声响了。\n",
+            encoding="utf-8",
+        )
+        pdir = root / "prose" / "第一卷"
+        pdir.mkdir(parents=True, exist_ok=True)
+        ch1 = pdir / "第001章_潮声.md"
+        ch1.write_text("# 第 1 章 潮声\n\n" + ("林舟道：“收锚。”海风掠过甲板与铁链。" * 150) + "\n\n钟声响了。\n", encoding="utf-8")
+
+        wk.init_world_ledger(cfg)
+        wk.append_events(cfg, [
+            {"tick": 1, "volume": 1, "chapter": 1, "type": "INJURY_ADD", "target": "林舟", "payload": {"injury": "左眉擦伤"}},
+            {"tick": 1, "volume": 1, "chapter": 1, "type": "ITEM_UPSERT", "actor": "林舟", "target": "青铜罗盘", "payload": {"id": "青铜罗盘", "name": "青铜罗盘", "owner": "林舟"}},
+            {"tick": 1, "volume": 1, "chapter": 1, "type": "FACT_ASSERT", "target": "F1", "payload": {"fact_id": "F1", "summary": "罗盘指向沉船", "reader_knows": True, "leak_keywords": ["绝密内测词"]}},
+        ])
+
+        # 1. Companion asset manifest exports active injuries + props + audio BPM + dialogue cues
+        comp = la.export_companion_manifest(cfg, 1, 1, prose_path=ch1)
+        assert (root / comp["output_path"]).exists()
+        assert comp["visual_cast_state"][0]["active_injuries_visual"] == ["左眉擦伤"]
+        assert "青铜罗盘" in comp["visual_cast_state"][0]["carried_props"]
+        assert comp["dialogue_cues_count"] >= 1
+
+        # 2. Clean publish succeeds and emits MD + TXT + EPUB 3 + Anti-Spoiler Wiki (offline, no external CDN, leak_keywords stripped)
+        r_ok = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "publish", "--project", str(root), "--volumes", "1", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        pub = json.loads(r_ok.stdout.decode("utf-8"))
+        assert r_ok.returncode == 0 and pub["published"] and pub.get("wiki"), pub
+        wiki_html = (root / pub["wiki"]).read_text(encoding="utf-8")
+        assert "tickSlider" in wiki_html and "绝密内测词" not in wiki_html
+        assert "unpkg.com" not in wiki_html and "jsdelivr.net" not in wiki_html and "cdnjs.cloudflare.com" not in wiki_html
+
+        # 3. Inject world invariant violation (consume item twice) -> publish must be BLOCKED by world kernel gate!
+        wk.append_events(cfg, [
+            {"tick": 1, "volume": 1, "chapter": 1, "type": "ITEM_CONSUME", "actor": "林舟", "target": "青铜罗盘", "payload": {"item_id": "青铜罗盘", "owner": "林舟"}},
+            {"tick": 2, "volume": 1, "chapter": 2, "type": "ITEM_CONSUME", "actor": "林舟", "target": "青铜罗盘", "payload": {"item_id": "青铜罗盘", "owner": "林舟"}},
+        ])
+        r_blk = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "publish", "--project", str(root), "--volumes", "1", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        blk = json.loads(r_blk.stdout.decode("utf-8"))
+        assert r_blk.returncode != 0 and not blk["published"] and any("世界内核不变量" in b for b in blk["blockers"]), blk
+
+
 def main():
     tests = [
         test_python_compile,
@@ -281,6 +526,10 @@ def main():
         test_plugin_neutrality_and_doc_links,
         test_b1d47aba_regressions,
         test_end_to_end_release_pipeline,
+        test_v2_world_kernel_and_epistemic_fog,
+        test_v2_contract_compiler_and_retcon_dag,
+        test_v2_narrative_control_theory,
+        test_v2_living_artifacts_and_release_integration,
     ]
     for fn in tests:
         fn()

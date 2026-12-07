@@ -62,8 +62,10 @@ sys.path.insert(0, str(engine))
 from config_loader import expand_volume_spec, load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline  # noqa: E402
 import ctx_prose_review  # noqa: E402
+import narrative_telemetry as nt  # noqa: E402
 import prose_guards  # noqa: E402
 import workshop_telemetry as wt  # noqa: E402
+import world_kernel as wk  # noqa: E402
 
 cfg = load_config(str(project_root))
 vol_spec = str(args.get("volumes") or f"1-{cfg.volume_count()}")
@@ -275,6 +277,7 @@ if do_write_prose:
         b_idx = 0
         v_rows = []
         v_skipped = 0
+        v_signals = []
 
         for ch in range(lo, hi + 1):
             if ch not in o.chapters:
@@ -282,14 +285,25 @@ if do_write_prose:
             existing = ctx_prose_review.find_prose_file(cfg, v, ch)
             if prose_guards.is_chapter_completed(cfg, v, ch, existing, require_review=do_review):
                 v_skipped += 1
+                if existing and existing.exists():
+                    _sig = nt.measure_chapter_signals(existing)
+                    _sig["chapter"] = ch
+                    v_signals.append(_sig)
                 tracker.state["active_run"]["run_completed"] = int(tracker.state["active_run"].get("run_completed", 0)) + 1
                 tracker.record_zero_op(1)
                 tracker.flush(render_html=False)
                 continue
             ch_meta = o.chapters[ch]
-            is_climax = prose_guards.is_climax_chapter(cfg, v, ch)
+            cur_tick = wk.chapter_to_tick(cfg, v, ch)
+            if wk.has_world_ledger(cfg):
+                wk.run_offscreen_world_tick(cfg, cur_tick, volume=v, chapter=ch, dry_run=False)
+            pid_now = nt.compute_pacing_pid(v_signals, total_chapters=cfg.volume_total_chapters(v)) if v_signals else {"directives": []}
+            radar_now = nt.scan_foreshadowing_radar(cfg, cur_tick) if wk.has_world_ledger(cfg) else {"alerts": []}
+            lane_info = nt.route_chapter_lane(cfg, v, ch, pid_now.get("directives"), radar_now.get("alerts"))
+            is_climax = (lane_info["lane"] == "S")
             cur_writer_model = climax_model if is_climax else writer_model
-            tracker.set_phase(3, f"卷{vcn} ch{ch:03d} {'高潮精写' if is_climax else '写稿'}", role="Python 打包引擎", model="0-token", volume=v, chapter=ch, chapter_title=ch_meta["name"])
+            cur_batch_limit = min(batch, int(lane_info["batch_size"]))
+            tracker.set_phase(3, f"卷{vcn} ch{ch:03d} [Lane {lane_info['lane']}]", role="Python 打包引擎", model="0-token", volume=v, chapter=ch, chapter_title=ch_meta["name"])
             tracker.update_chapter(v, ch, status="packing", title=ch_meta["name"])
             rc, out_p = run_py(engine / "ctx.py", ["--project", str(project_root), "chapter", "--volume", str(v), "--chapter", str(ch)], project_root)
             tracker.record_zero_op(1)
@@ -297,20 +311,23 @@ if do_write_prose:
                 log(f"卷{vcn} ch{ch} 章包失败：{out_p}")
                 tracker.update_chapter(v, ch, status="warning", gate="章包失败")
                 continue
-            if writer is None or in_batch >= batch or is_climax:
+            if writer is None or in_batch >= cur_batch_limit or is_climax:
                 if writer is not None:
                     del writer
                 b_idx += 1
                 in_batch = 0
-                writer = agent(WRITER_SYS, role=f"Writer v{v}-{'climax' if is_climax else 'b' + str(b_idx)}", model=cur_writer_model)
+                writer = agent(WRITER_SYS, role=f"Writer v{v}-L{lane_info['lane']}-b{b_idx}", model=cur_writer_model)
 
             target_path = cfg.prose_file_path(v, ch, ch_meta["name"])
             pack_path = cfg.volume_work_dir(v) / "ctx" / f"ch{ch:03d}.md"
             pack_chars = len(pack_path.read_text(encoding="utf-8")) if pack_path.exists() else 0
             tracker.update_chapter(v, ch, status="drafting", pack_chars=pack_chars, cache_hit=("命中增量缓存" in out_p))
-            tracker.set_phase(3, f"卷{vcn} ch{ch:03d} {'高潮精写' if is_climax else '写稿'}", role=f"Writer v{v}-{'climax' if is_climax else 'b' + str(b_idx)}", model=cur_writer_model, volume=v, chapter=ch, chapter_title=ch_meta["name"])
+            tracker.set_phase(3, f"卷{vcn} ch{ch:03d} [Lane {lane_info['lane']}]", role=f"Writer v{v}-L{lane_info['lane']}-b{b_idx}", model=cur_writer_model, volume=v, chapter=ch, chapter_title=ch_meta["name"])
+            pid_hint = ""
+            if pid_now.get("directives"):
+                pid_hint = " 本章节奏 PID 调控指令：" + "；".join(f"[{d['code']}]{d['action']}" for d in pid_now["directives"][:2]) + "。"
             draft = await writer(
-                f"阅读 `{pack_path.as_posix()}`，将第 {ch} 章正文写入 `{target_path.as_posix()}`（首行 `# 第 {ch} 章 {ch_meta['name']}`），直接 finish。",
+                f"阅读 `{pack_path.as_posix()}`，将第 {ch} 章正文写入 `{target_path.as_posix()}`（首行 `# 第 {ch} 章 {ch_meta['name']}`）。{pid_hint}直接 finish。",
                 schema=DRAFT_SCHEMA,
             )
             in_batch += 1
@@ -389,6 +406,10 @@ if do_write_prose:
                     gate_ok, gd = run_gate()
 
             chars = len("".join(l.strip() for l in target_path.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#"))) if target_path.exists() else draft["chars"]
+            if target_path.exists():
+                _sig = nt.measure_chapter_signals(target_path)
+                _sig["chapter"] = ch
+                v_signals.append(_sig)
             final_stage = ("reviewed" if do_review else "gate_passed") if gate_ok else "warning"
             prose_guards.save_chapter_status(cfg, v, ch, final_stage, gate_ok, chars, target_path)
             if is_climax and writer is not None:

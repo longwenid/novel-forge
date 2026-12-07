@@ -356,19 +356,22 @@ if do_volume_exam and chapters:
     for v in vol_keys:
         v_chs = by_vol[v]
         open_chs = v_chs[:3]
+        open_keys = {(c["volume"], c["chapter"]) for c in open_chs}
         mid_troughs = mqc.pick_volume_mid_troughs(v_chs, count=2)
-        climax_chs = v_chs[-3:] if len(v_chs) > 3 else []
+        mid_keys = {(mt["chapter_obj"]["volume"], mt["chapter_obj"]["chapter"]) for mt in mid_troughs}
+        climax_chs = [c for c in (v_chs[-3:] if len(v_chs) > 3 else []) if (c["volume"], c["chapter"]) not in open_keys and (c["volume"], c["chapter"]) not in mid_keys]
+        pack_parts_desc = "账本 + 开篇正文" + (" + 中段最低张力抽样" if mid_troughs else "") + (" + 收尾高潮正文" if climax_chs else "")
         v_pack = vol_exam_dir / f"vol{v}_exam_pack.md"
         v_lines = [
-            f"# 《{book_title}》第{num_to_cn(v)}卷 4 拼体验体检材料包（共 {len(v_chs)} 章）",
+            f"# 《{book_title}》第{num_to_cn(v)}卷 体验体检材料包（共 {len(v_chs)} 章｜{pack_parts_desc}）",
             "",
             f"- 题材：{genre}｜目标读者：{audience}｜核心卖点：{selling}｜叙事基调：{tone}",
             "",
             "## 一、本卷状态账本摘录",
             "",
-            ("\n\n".join(ledger_by_vol.get(v) or []))[:30000] or "（未跑 Map 账本，以下结合 4 拼正文抽样体检）",
+            ("\n\n".join(ledger_by_vol.get(v) or []))[:30000] or "（未跑 Map 账本，以下结合抽样正文体检）",
             "",
-            "## 二、本卷开篇 3 章正文",
+            f"## 二、本卷开篇正文（前 {len(open_chs)} 章）",
             "",
         ]
         for c in open_chs:
@@ -384,19 +387,25 @@ if do_volume_exam and chapters:
                     "",
                 ]
         if climax_chs:
-            v_lines += ["## 四、本卷收尾/高潮 3 章正文", ""]
+            sec_no = "四" if mid_troughs else "三"
+            v_lines += [f"## {sec_no}、本卷收尾/高潮正文（去重后 {len(climax_chs)} 章）", ""]
             for c in climax_chs:
                 v_lines += [f"### {c['title']}", "", c["body"][:6000], ""]
         v_pack.write_text("\n".join(v_lines) + "\n", encoding="utf-8", newline="\n")
 
         first3_clause = "（第 1 卷必查：黄金前 3 章是否迅速立住核心悬念与主角魅力、入戏是否太慢、设定抛得是否过密劝退）" if v == vol_keys[0] else ""
+        mid_clause = (
+            "明确判断第③节中段抽样究竟是“健康呼吸留白”还是“无效注水/弃书低谷”"
+            if mid_troughs
+            else "本卷篇幅较短未单列中段抽样，请直接结合全卷已附正文与账本判断节奏紧凑度及是否存在冗余段落"
+        )
         vp = (
             f"你是深谙读者心理的毒舌出版/网文主编（独立新窗口，严禁废话，每条批评须定位具体章回并说明为何让读者出戏/弃书）。\n"
-            f"请阅读第{num_to_cn(v)}卷 4 拼体检包：`{v_pack.as_posix()}`（含账本 + 开篇 3 章 + 中段最低张力抽样 + 高潮 3 章）。\n"
+            f"请阅读第{num_to_cn(v)}卷体检包：`{v_pack.as_posix()}`（含{pack_parts_desc}，已自动去重）。\n"
             f"作品基线：题材={genre}｜目标读者={audience}｜卖点={selling}｜基调={tone}（勿用无关题材套路误杀）。\n"
             f"诊断维度：\n"
             f"1. 开篇留存{first3_clause}；\n"
-            f"2. 本卷存在价值与中段检视（砍掉 30% 是否伤主线？明确判断第③节中段抽样究竟是“健康呼吸留白”还是“无效注水/弃书低谷”）；\n"
+            f"2. 本卷存在价值与中段检视（砍掉 30% 是否伤主线？{mid_clause}）；\n"
             f"3. 期待感与高潮兑现（铺垫 vs 爆发力，有无泄气）；\n"
             f"4. 人物弧光（开局→核心转折→卷末）与 OOC/强行降智/圣母/黑化及潜在雷点；\n"
             f"5. 单卷反派压迫感与配角立体度；\n"

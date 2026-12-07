@@ -14,10 +14,12 @@ import copy
 import datetime
 import io
 import json
+import math
 import os
 import re
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 ENGINE_DIR = Path(__file__).resolve().parent
@@ -27,6 +29,7 @@ sys.path.insert(0, str(ENGINE_DIR))
 from config_loader import BookConfig, load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline  # noqa: E402
 import ctx_prose_review  # noqa: E402
+import narrative_compiler as nc  # noqa: E402
 import narrative_telemetry as nt  # noqa: E402
 import world_kernel as wk  # noqa: E402
 
@@ -422,8 +425,266 @@ def _map_active_v2_node(st: dict) -> int:
     return 1
 
 
+def _summarize_dag_event(ev: dict) -> str:
+    et = str(ev.get("type") or "EVENT").upper()
+    actor = str(ev.get("actor") or "").strip()
+    target = str(ev.get("target") or "").strip()
+    p = ev.get("payload") or {}
+    if p.get("summary"):
+        return str(p["summary"])[:42]
+    if et == "RESOURCE_DELTA":
+        return f"{actor} {p.get('resource', '')} {float(p.get('delta', 0)):+g}"
+    if et == "ENTITY_UPSERT":
+        loc = p.get("location") or ""
+        return f"建档 {actor or target}" + (f" @ {loc}" if loc else "")
+    if et == "ENTITY_MOVE":
+        return f"{actor} 移至 {p.get('to') or p.get('location') or target}"
+    if et == "ENTITY_DIE":
+        return f"{target or actor} 阵亡/退场"
+    if et == "BELIEF_SET":
+        return f"{actor} 对 {p.get('fact_id') or target}: {p.get('state', '')}"
+    if et == "FORESHADOW_PLANT":
+        return f"埋设伏笔 {p.get('id') or target}"
+    if et == "FORESHADOW_PAYOFF":
+        return f"回收伏笔 {p.get('id') or target}"
+    if et == "FACTION_UPSERT":
+        return f"势力 {p.get('name') or actor}"
+    if et == "OFFSCREEN_TICK":
+        return f"幕后推进 {p.get('faction_name') or actor} P{p.get('new_phase', '')}"
+    return f"{et} {actor or target}".strip()[:42]
+
+
+def _build_epistemic_matrix(conn, snap: dict, protagonist: str = "") -> dict:
+    """从 SQLite MVCC 切面编译三层认知迷雾矩阵（事实 × 角色 + 读者视角）。"""
+    facts_map = snap.get("facts") or {}
+    entities_map = snap.get("entities") or {}
+    belief_rows = conn.execute(
+        "SELECT actor, fact_id, state, believed_value, updated_tick FROM beliefs ORDER BY updated_tick, actor"
+    ).fetchall()
+    reader_map = {
+        r[0]: str(r[1] or "UNKNOWN").upper()
+        for r in conn.execute("SELECT fact_id, state FROM reader_knowledge").fetchall()
+    }
+    belief_grid = {}
+    belief_actors = []
+    for b_actor, fid, b_state, b_val, _ut in belief_rows:
+        belief_grid[(str(b_actor), str(fid))] = {
+            "state": str(b_state or "UNKNOWN").upper(),
+            "believed_value": str(b_val or ""),
+        }
+        if str(b_actor) not in belief_actors:
+            belief_actors.append(str(b_actor))
+
+    # 角色排序：主角优先 → 已建档角色 → 认知表中出现的其余角色（最多 7 列）
+    actors = []
+    if protagonist and (protagonist in entities_map or protagonist in belief_actors):
+        actors.append(protagonist)
+    for eid, ed in entities_map.items():
+        if eid not in actors:
+            actors.append(eid)
+    for ba in belief_actors:
+        if ba not in actors:
+            actors.append(ba)
+    actors = actors[:7]
+
+    facts_out = []
+    asymmetry_cells = 0
+    irony_facts = 0
+    for fid, fobj in list(facts_map.items())[-10:]:
+        r_state = reader_map.get(fid, "UNKNOWN")
+        cells = {}
+        fog_cnt = 0
+        false_cnt = 0
+        for ac in actors:
+            cell = belief_grid.get((ac, fid), {"state": "UNKNOWN", "believed_value": ""})
+            cells[ac] = cell
+            if cell["state"] == "UNKNOWN":
+                fog_cnt += 1
+                asymmetry_cells += 1
+            elif cell["state"] == "BELIEVES_FALSE":
+                false_cnt += 1
+                asymmetry_cells += 1
+            elif cell["state"] == "SUSPECTED":
+                asymmetry_cells += 1
+        has_irony = (r_state == "BELIEVES_TRUE") and (fog_cnt > 0 or false_cnt > 0)
+        if has_irony:
+            irony_facts += 1
+        facts_out.append({
+            "id": fid,
+            "summary": str(fobj.get("summary") or fid),
+            "truth_value": str(fobj.get("truth_value") or ""),
+            "category": str(fobj.get("category") or "general"),
+            "tick": int(fobj.get("established_tick", 0)),
+            "reader_state": r_state,
+            "cells": cells,
+            "fog_count": fog_cnt,
+            "false_count": false_cnt,
+            "dramatic_irony": has_irony,
+        })
+    return {
+        "actors": actors,
+        "facts": facts_out,
+        "total_facts": len(facts_map),
+        "asymmetry_cells": asymmetry_cells,
+        "irony_facts": irony_facts,
+    }
+
+
+def _build_foreshadow_radar(snap: dict, cur_tick: int) -> dict:
+    """编译完整伏笔衰减雷达（含活跃健康、回收窗开、需微回响、临界逾期与已回收项）。"""
+    items = []
+    open_cnt = paid_cnt = crit_cnt = echo_cnt = 0
+    for f in (snap.get("foreshadowing") or []):
+        status = str(f.get("status") or "OPEN").upper()
+        ttl = max(1, int(f.get("ttl", 35)))
+        planted = int(f.get("planted_tick", 0))
+        last_echo = int(f.get("last_echo_tick", planted))
+        tmin = int(f.get("target_min_tick", planted + 10))
+        tmax = int(f.get("target_max_tick", planted + 80))
+        age = max(0, cur_tick - last_echo)
+        if status == "PAID_OFF":
+            paid_cnt += 1
+            state = "PAID_OFF"
+            heat = 1.0
+        else:
+            open_cnt += 1
+            half_life = max(4.0, ttl * 0.65)
+            heat = round(math.exp(-math.log(2.0) * age / half_life), 3)
+            if cur_tick > tmax or age >= ttl:
+                state = "CRITICAL_OVERDUE"
+                crit_cnt += 1
+            elif heat < 0.35 or age >= int(ttl * 0.65):
+                state = "NEEDS_SUBTLE_ECHO"
+                echo_cnt += 1
+            elif cur_tick >= tmin:
+                state = "WINDOW_OPEN"
+            else:
+                state = "HEALTHY"
+        items.append({
+            "id": str(f.get("id") or ""),
+            "summary": str(f.get("summary") or f.get("id") or ""),
+            "status": status,
+            "state": state,
+            "heat": heat,
+            "ttl": ttl,
+            "age_since_echo": age,
+            "remaining_ttl": max(0, ttl - age) if status != "PAID_OFF" else 0,
+            "planted_tick": planted,
+            "last_echo_tick": last_echo,
+            "target_min_tick": tmin,
+            "target_max_tick": tmax,
+            "payoff_tick": f.get("payoff_tick"),
+        })
+    rank = {"CRITICAL_OVERDUE": 0, "NEEDS_SUBTLE_ECHO": 1, "WINDOW_OPEN": 2, "HEALTHY": 3, "PAID_OFF": 4}
+    items.sort(key=lambda x: (rank.get(x["state"], 9), x["heat"], x["id"]))
+    return {
+        "cur_tick": cur_tick,
+        "open_count": open_cnt,
+        "paid_off_count": paid_cnt,
+        "critical_count": crit_cnt,
+        "echo_needed_count": echo_cnt,
+        "items": items[:16],
+    }
+
+
+def _build_event_dag(evs: list) -> dict:
+    """0-Token 构建事件因果有向无环图（含显式 depends_on + 读写数据流边及每节点改纲波及半径）。"""
+    if not evs:
+        return {"total_events": 0, "total_chapters": 0, "nodes": [], "edges": []}
+    ev_list = list(evs)
+    ev_ids = [str(e.get("event_id") or "") for e in ev_list if e.get("event_id")]
+    ev_map = {str(e["event_id"]): e for e in ev_list if e.get("event_id")}
+
+    adj = {eid: set() for eid in ev_ids}
+    rev = {eid: set() for eid in ev_ids}
+    edge_kind = {}
+    last_writers = {}
+    for ev in ev_list:
+        eid = str(ev.get("event_id") or "")
+        if not eid:
+            continue
+        for dep in (ev.get("depends_on") or []):
+            dep = str(dep)
+            if dep in adj and dep != eid:
+                adj[dep].add(eid)
+                rev[eid].add(dep)
+                edge_kind[(dep, eid)] = "explicit"
+        reads, writes = nc._event_resource_keys(ev)
+        for k in reads | writes:
+            for prev_w in last_writers.get(k, [])[-1:]:
+                if prev_w != eid:
+                    adj[prev_w].add(eid)
+                    rev[eid].add(prev_w)
+                    edge_kind.setdefault((prev_w, eid), "dataflow")
+        for k in writes:
+            last_writers.setdefault(k, []).append(eid)
+
+    all_chapters = sorted({
+        (int(e.get("volume", 1)), int(e.get("chapter", 0)))
+        for e in ev_list
+        if int(e.get("chapter", 0)) > 0
+    })
+
+    def _bfs(graph, start):
+        seen = set()
+        q = deque([start])
+        while q:
+            u = q.popleft()
+            for v in graph.get(u, ()):
+                if v not in seen:
+                    seen.add(v)
+                    q.append(v)
+        return sorted(seen)
+
+    # 最多展示最近 24 条关键事件节点，保证 SVG 清爽可读
+    shown_ids = ev_ids[-24:]
+    shown_set = set(shown_ids)
+    nodes = []
+    for eid in shown_ids:
+        ev = ev_map[eid]
+        down = _bfs(adj, eid)
+        up = _bfs(rev, eid)
+        aff_set = {
+            (int(ev_map[x].get("volume", 1)), int(ev_map[x].get("chapter", 0)))
+            for x in ([eid] + down)
+            if x in ev_map and int(ev_map[x].get("chapter", 0)) > 0
+        }
+        aff_list = [{"volume": v, "chapter": c} for v, c in sorted(aff_set)]
+        safe_list = [{"volume": v, "chapter": c} for v, c in all_chapters if (v, c) not in aff_set]
+        ratio = round(len(aff_set) / max(1, len(all_chapters)), 3) if all_chapters else 0.0
+        nodes.append({
+            "id": eid,
+            "tick": int(ev.get("tick", 0)),
+            "volume": int(ev.get("volume", 1)),
+            "chapter": int(ev.get("chapter", 0)),
+            "type": str(ev.get("type") or "EVENT").upper(),
+            "actor": str(ev.get("actor") or ""),
+            "target": str(ev.get("target") or ""),
+            "source": str(ev.get("source") or "planned"),
+            "summary": _summarize_dag_event(ev),
+            "depends_on": [str(x) for x in (ev.get("depends_on") or [])],
+            "upstream_ids": [x for x in up if x in shown_set],
+            "downstream_ids": [x for x in down if x in shown_set],
+            "affected_chapters": aff_list,
+            "safe_chapters": safe_list,
+            "blast_radius_ratio": ratio,
+        })
+
+    edges = [
+        {"from": u, "to": v, "kind": k}
+        for (u, v), k in sorted(edge_kind.items())
+        if u in shown_set and v in shown_set
+    ]
+    return {
+        "total_events": len(ev_ids),
+        "total_chapters": len(all_chapters),
+        "nodes": nodes,
+        "edges": edges,
+    }
+
+
 def _collect_v2_telemetry(cfg: BookConfig, st: dict) -> dict:
-    """0-Token 收集 v2 事件溯源内核、分形节奏 PID 与伏笔半衰期雷达快照。"""
+    """0-Token 收集 v2 四块实时雷达快照（张力心电图、伏笔衰减雷达、认知迷雾矩阵、Event DAG 因果图）。"""
     has_ledger = wk.has_world_ledger(cfg)
     world_info = {
         "enabled": has_ledger,
@@ -431,14 +692,20 @@ def _collect_v2_telemetry(cfg: BookConfig, st: dict) -> dict:
         "foreshadow_open": 0, "factions": 0, "violations": 0, "violations_sample": [],
     }
     radar_alerts = []
+    foreshadow_radar = {"cur_tick": 0, "open_count": 0, "paid_off_count": 0, "critical_count": 0, "echo_needed_count": 0, "items": []}
+    epistemic_matrix = {"actors": [], "facts": [], "total_facts": 0, "asymmetry_cells": 0, "irony_facts": 0}
+    event_dag = {"total_events": 0, "total_chapters": 0, "nodes": [], "edges": []}
     latest_vol = int((st.get("active_run") or {}).get("volume") or 1)
     latest_ch = max(1, int((st.get("active_run") or {}).get("chapter") or 1))
+    protagonist = str((cfg.book or {}).get("protagonist") or "")
 
     if has_ledger:
         try:
             evs = wk.load_events(cfg)
             conn, viols, _ = wk.materialize(cfg)
             snap = wk.snapshot_dict(conn)
+            cur_tick = max([int(e.get("tick", 0)) for e in evs] + [wk.chapter_to_tick(cfg, latest_vol, latest_ch)])
+            epistemic_matrix = _build_epistemic_matrix(conn, snap, protagonist=protagonist)
             conn.close()
             world_info.update({
                 "events": len(evs),
@@ -450,26 +717,54 @@ def _collect_v2_telemetry(cfg: BookConfig, st: dict) -> dict:
                 "violations": len(viols),
                 "violations_sample": viols[:5],
             })
-            cur_tick = max([int(e.get("tick", 0)) for e in evs] + [wk.chapter_to_tick(cfg, latest_vol, latest_ch)])
+            foreshadow_radar = _build_foreshadow_radar(snap, cur_tick)
             radar_alerts = nt.scan_foreshadowing_radar(cfg, cur_tick).get("alerts") or []
+            event_dag = _build_event_dag(evs)
         except Exception:
             pass
 
-    # Sample up to last 15 prose chapters in active volume for live tension waveform
+    # 跨卷采集近 18 章成品正文生成连续张力心电图，并对当前活跃卷运行分形 PID 诊断
     tension_curve = []
-    pid_info = {"status": "NO_DATA", "actual_tension": 0, "target_tension": 50, "directives": []}
+    pid_info = {"status": "NO_DATA", "actual_tension": 0, "target_tension": 50, "directives": [], "pid_error": {}, "streaks": {}}
     next_lane = {"lane": "B", "reasons": ["常规推进"]}
     try:
-        scanned = ctx_prose_review.scan_prose_dir(cfg.prose_dir(latest_vol))
-        chs = sorted(scanned.keys())[-15:]
-        if chs:
-            sigs = [dict(nt.measure_chapter_signals(scanned[c]), chapter=c) for c in chs]
-            tension_curve = [
-                {"ch": s["chapter"], "tension": s["vector"]["tension"], "breathing": s["vector"]["breathing_room"], "hook": s["vector"]["hook_intensity"]}
-                for s in sigs
-            ]
-            pid_info = nt.compute_pacing_pid(sigs, total_chapters=cfg.volume_total_chapters(latest_vol))
-            next_lane = nt.route_chapter_lane(cfg, latest_vol, chs[-1] + 1, pid_info.get("directives"), radar_alerts)
+        all_sigs = []
+        v_sigs_map = {}
+        vol_cnt = max(latest_vol, cfg.volume_count())
+        for v in range(1, vol_cnt + 1):
+            scanned = ctx_prose_review.scan_prose_dir(cfg.prose_dir(v))
+            if not scanned:
+                continue
+            v_tot = cfg.volume_total_chapters(v)
+            v_sigs = []
+            for c in sorted(scanned.keys()):
+                s = dict(nt.measure_chapter_signals(scanned[c]), volume=v, chapter=c)
+                s["target"] = nt._target_fractal_tension(c, v_tot)
+                v_sigs.append(s)
+                all_sigs.append(s)
+            v_sigs_map[v] = v_sigs
+
+        recent_sigs = all_sigs[-18:]
+        tension_curve = [
+            {
+                "vol": s["volume"],
+                "ch": s["chapter"],
+                "label": f"V{s['volume']}·{s['chapter']:02d}",
+                "tension": s["vector"]["tension"],
+                "target": s["target"],
+                "breathing": s["vector"]["breathing_room"],
+                "hook": s["vector"]["hook_intensity"],
+                "action": s["vector"]["action_density"],
+                "dialogue": s["vector"]["dialogue_intensity"],
+                "info": s["vector"]["info_density"],
+            }
+            for s in recent_sigs
+        ]
+        pid_vol = latest_vol if latest_vol in v_sigs_map else (max(v_sigs_map.keys()) if v_sigs_map else latest_vol)
+        if pid_vol in v_sigs_map and v_sigs_map[pid_vol]:
+            cur_v_sigs = v_sigs_map[pid_vol]
+            pid_info = nt.compute_pacing_pid(cur_v_sigs, total_chapters=cfg.volume_total_chapters(pid_vol))
+            next_lane = nt.route_chapter_lane(cfg, pid_vol, cur_v_sigs[-1]["chapter"] + 1, pid_info.get("directives"), radar_alerts)
     except Exception:
         pass
 
@@ -480,10 +775,15 @@ def _collect_v2_telemetry(cfg: BookConfig, st: dict) -> dict:
             "status": pid_info.get("status", "NO_DATA"),
             "actual_tension": pid_info.get("actual_tension", 0),
             "target_tension": pid_info.get("target_tension", 50),
+            "pid_error": pid_info.get("pid_error") or {},
+            "streaks": pid_info.get("streaks") or {},
             "directives": pid_info.get("directives") or [],
             "tension_curve": tension_curve,
         },
         "radar": radar_alerts[:6],
+        "foreshadow_radar": foreshadow_radar,
+        "epistemic_matrix": epistemic_matrix,
+        "event_dag": event_dag,
         "next_lane": next_lane,
     }
 
@@ -656,13 +956,98 @@ def build_demo_state() -> dict:
             "status": "BALANCED",
             "actual_tension": 64.5,
             "target_tension": 62.0,
+            "pid_error": {"proportional": -2.5, "integral_recent": 1.4},
+            "streaks": {"high_tension": 1, "flat": 0, "info_dump": 0, "low_burstiness": 0},
             "directives": [],
-            "tension_curve": [{"ch": i, "tension": 42 + ((i * 19) % 46), "breathing": 58 - ((i * 13) % 30), "hook": 55 + ((i * 11) % 35)} for i in range(1, 13)],
+            "tension_curve": [
+                {
+                    "vol": 1 if i <= 9 else 2,
+                    "ch": i if i <= 9 else i - 9,
+                    "label": f"V{1 if i <= 9 else 2}·{(i if i <= 9 else i - 9):02d}",
+                    "tension": 42 + ((i * 19) % 46),
+                    "target": 48 + ((i * 11) % 32),
+                    "breathing": 58 - ((i * 13) % 30),
+                    "hook": 55 + ((i * 11) % 35),
+                    "action": 44 + ((i * 17) % 42),
+                    "dialogue": 36 + ((i * 9) % 34),
+                    "info": 32 + ((i * 7) % 30),
+                }
+                for i in range(1, 13)
+            ],
         },
         "radar": [
             {"id": "C_04", "summary": "港口旧账本缺页暗线", "state": "NEEDS_SUBTLE_ECHO", "heat": 0.29, "age_since_echo": 24},
             {"id": "S_11", "summary": "副官密信封蜡纹样", "state": "WINDOW_OPEN", "heat": 0.62, "age_since_echo": 8},
         ],
+        "foreshadow_radar": {
+            "cur_tick": 21,
+            "open_count": 4,
+            "paid_off_count": 1,
+            "critical_count": 1,
+            "echo_needed_count": 1,
+            "items": [
+                {"id": "C_01", "summary": "旧灯塔地下闸门密钥", "status": "OPEN", "state": "CRITICAL_OVERDUE", "heat": 0.14, "ttl": 20, "age_since_echo": 20, "remaining_ttl": 0, "planted_tick": 1, "last_echo_tick": 1, "target_min_tick": 12, "target_max_tick": 19, "payoff_tick": None},
+                {"id": "C_04", "summary": "港口旧账本缺页暗线", "status": "OPEN", "state": "NEEDS_SUBTLE_ECHO", "heat": 0.29, "ttl": 30, "age_since_echo": 18, "remaining_ttl": 12, "planted_tick": 3, "last_echo_tick": 3, "target_min_tick": 16, "target_max_tick": 35, "payoff_tick": None},
+                {"id": "S_11", "summary": "副官密信封蜡纹样", "status": "OPEN", "state": "WINDOW_OPEN", "heat": 0.62, "ttl": 25, "age_since_echo": 8, "remaining_ttl": 17, "planted_tick": 13, "last_echo_tick": 13, "target_min_tick": 18, "target_max_tick": 32, "payoff_tick": None},
+                {"id": "S_15", "summary": "三号仓校准钟慢拍", "status": "OPEN", "state": "HEALTHY", "heat": 0.86, "ttl": 24, "age_since_echo": 3, "remaining_ttl": 21, "planted_tick": 18, "last_echo_tick": 18, "target_min_tick": 24, "target_max_tick": 40, "payoff_tick": None},
+                {"id": "S_02", "summary": "码头假提单暗印", "status": "PAID_OFF", "state": "PAID_OFF", "heat": 1.0, "ttl": 18, "age_since_echo": 0, "remaining_ttl": 0, "planted_tick": 2, "last_echo_tick": 14, "target_min_tick": 8, "target_max_tick": 18, "payoff_tick": 14},
+            ],
+        },
+        "epistemic_matrix": {
+            "actors": ["林砚", "苏岚", "陆监察", "周老匠"],
+            "facts": [
+                {
+                    "id": "F_LEDGER_KEY", "summary": "旧账本缺页藏于东岸灯塔", "truth_value": "灯塔暗库二层", "category": "secret", "tick": 5, "reader_state": "BELIEVES_TRUE",
+                    "cells": {
+                        "林砚": {"state": "BELIEVES_TRUE", "believed_value": "灯塔暗库二层"},
+                        "苏岚": {"state": "BELIEVES_TRUE", "believed_value": "灯塔暗库二层"},
+                        "陆监察": {"state": "UNKNOWN", "believed_value": ""},
+                        "周老匠": {"state": "BELIEVES_TRUE", "believed_value": "灯塔暗库二层"},
+                    },
+                    "fog_count": 1, "false_count": 0, "dramatic_irony": True,
+                },
+                {
+                    "id": "F_DECOY_STUB", "summary": "城南三号仓真假存根调包", "truth_value": "存根为假诱饵", "category": "deception", "tick": 16, "reader_state": "BELIEVES_TRUE",
+                    "cells": {
+                        "林砚": {"state": "BELIEVES_TRUE", "believed_value": "假诱饵"},
+                        "苏岚": {"state": "BELIEVES_TRUE", "believed_value": "假诱饵"},
+                        "陆监察": {"state": "BELIEVES_FALSE", "believed_value": "误信为真存根"},
+                        "周老匠": {"state": "SUSPECTED", "believed_value": "疑有圈套"},
+                    },
+                    "fog_count": 0, "false_count": 1, "dramatic_irony": True,
+                },
+                {
+                    "id": "F_CUSTOMS_MOB", "summary": "稽查科幕后调防计划", "truth_value": "午夜封锁三号泊位", "category": "offscreen_world", "tick": 19, "reader_state": "UNKNOWN",
+                    "cells": {
+                        "林砚": {"state": "UNKNOWN", "believed_value": ""},
+                        "苏岚": {"state": "SUSPECTED", "believed_value": "察觉换班异常"},
+                        "陆监察": {"state": "BELIEVES_TRUE", "believed_value": "亲自签署调令"},
+                        "周老匠": {"state": "UNKNOWN", "believed_value": ""},
+                    },
+                    "fog_count": 2, "false_count": 0, "dramatic_irony": False,
+                },
+            ],
+            "total_facts": 3, "asymmetry_cells": 5, "irony_facts": 2,
+        },
+        "event_dag": {
+            "total_events": 6, "total_chapters": 5,
+            "nodes": [
+                {"id": "E00010", "tick": 1, "volume": 1, "chapter": 1, "type": "ENTITY_UPSERT", "actor": "林砚", "target": "林砚", "source": "planned", "summary": "建档 林砚 @ 老码头", "depends_on": [], "upstream_ids": [], "downstream_ids": ["E00012", "E00015", "E00018", "E00021"], "affected_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 12}, {"volume": 2, "chapter": 3}], "safe_chapters": [{"volume": 1, "chapter": 8}], "blast_radius_ratio": 0.8},
+                {"id": "E00012", "tick": 5, "volume": 1, "chapter": 5, "type": "FACT_ASSERT", "actor": "林砚", "target": "F_LEDGER_KEY", "source": "planned", "summary": "旧账本缺页藏于东岸灯塔", "depends_on": ["E00010"], "upstream_ids": ["E00010"], "downstream_ids": ["E00015", "E00021"], "affected_chapters": [{"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 12}, {"volume": 2, "chapter": 3}], "safe_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 8}], "blast_radius_ratio": 0.6},
+                {"id": "E00014", "tick": 8, "volume": 1, "chapter": 8, "type": "FACTION_UPSERT", "actor": "F_CUSTOMS", "target": "F_CUSTOMS", "source": "planned", "summary": "势力 稽查科启动巡查", "depends_on": [], "upstream_ids": [], "downstream_ids": ["E00019"], "affected_chapters": [{"volume": 1, "chapter": 8}, {"volume": 2, "chapter": 3}], "safe_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 12}], "blast_radius_ratio": 0.4},
+                {"id": "E00015", "tick": 12, "volume": 1, "chapter": 12, "type": "FORESHADOW_PLANT", "actor": "林砚", "target": "C_04", "source": "planned", "summary": "埋设伏笔 C_04 账本缺页", "depends_on": ["E00012"], "upstream_ids": ["E00010", "E00012"], "downstream_ids": ["E00021"], "affected_chapters": [{"volume": 1, "chapter": 12}, {"volume": 2, "chapter": 3}], "safe_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 8}], "blast_radius_ratio": 0.4},
+                {"id": "E00018", "tick": 16, "volume": 2, "chapter": 2, "type": "RESOURCE_DELTA", "actor": "林砚", "target": "林砚", "source": "planned", "summary": "林砚 银盾 -15", "depends_on": ["E00010"], "upstream_ids": ["E00010"], "downstream_ids": [], "affected_chapters": [{"volume": 2, "chapter": 2}], "safe_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 8}, {"volume": 1, "chapter": 12}], "blast_radius_ratio": 0.2},
+                {"id": "E00019", "tick": 19, "volume": 2, "chapter": 3, "type": "OFFSCREEN_TICK", "actor": "F_CUSTOMS", "target": "F_CUSTOMS", "source": "offscreen", "summary": "幕后推进 稽查科 P1", "depends_on": ["E00014"], "upstream_ids": ["E00014"], "downstream_ids": [], "affected_chapters": [{"volume": 2, "chapter": 3}], "safe_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 8}, {"volume": 1, "chapter": 12}], "blast_radius_ratio": 0.2},
+                {"id": "E00021", "tick": 21, "volume": 2, "chapter": 3, "type": "BELIEF_SET", "actor": "陆监察", "target": "F_DECOY_STUB", "source": "planned", "summary": "陆监察 误信假存根", "depends_on": ["E00015"], "upstream_ids": ["E00010", "E00012", "E00015"], "downstream_ids": [], "affected_chapters": [{"volume": 2, "chapter": 3}], "safe_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 8}, {"volume": 1, "chapter": 12}], "blast_radius_ratio": 0.2},
+            ],
+            "edges": [
+                {"from": "E00010", "to": "E00012", "kind": "explicit"},
+                {"from": "E00012", "to": "E00015", "kind": "explicit"},
+                {"from": "E00010", "to": "E00018", "kind": "explicit"},
+                {"from": "E00014", "to": "E00019", "kind": "dataflow"},
+                {"from": "E00015", "to": "E00021", "kind": "explicit"},
+            ],
+        },
         "next_lane": {"lane": "A", "reasons": ["幕末转折章"]},
     }
     return st

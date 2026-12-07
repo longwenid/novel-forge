@@ -95,7 +95,7 @@ TOOLS = [
         "name": "open_workshop_dashboard",
         "title": "工坊看板",
         "description": (
-            "打开并刷新 Novel Forge 像素编辑部 3D 实时工坊与 v2 拓扑看板（显示当前工作流进度、全书卷章整体进度、分层 Token 消耗/省耗与 v2 六模块因果闭环）。"
+            "打开并刷新 Novel Forge 像素编辑部 3D 实时工坊与 v2 四雷达看板（显示当前工作流进度、全书卷章整体进度、分层 Token 消耗/省耗、v2 六模块因果闭环及四块实时雷达：张力心电图、伏笔衰减雷达、认知迷雾矩阵、Event DAG 因果高亮）。"
             "启动 write_chapter / write_volume / volume_outline_check / consistency_audit / manuscript_audit / book_pipeline 后立即调用本工具向用户展示实时看板。"
         ),
         "inputSchema": {

@@ -105,12 +105,19 @@ def parse_clues(ch, prefixes="SCRU"):
             nxt = ids[i + 1][0] if i + 1 < len(ids) else len(frag)
             note = re.match(r"\s*（[^）]*）", frag[e:nxt])
             pos = e + (note.end() if note else 0)
-            hv = verb_in(head, True)
+            # 截断上一个编号后置动词（顿号/逗号之前属于上一项后缀，避免 S1收、S2埋 串扰）
+            local_head = re.split(r"[、，,]", head)[-1] if re.search(r"[、，,]", head) else head
+            hv = verb_in(local_head, True)
+            tail_seg = re.split(r"[、，,]", frag[pos:nxt])[0]
+            tv = verb_in(tail_seg, False)
             if hv:
                 cur = hv
-            elif cur is None:
-                cur = verb_in(frag[pos:nxt], False)
-            res[cid].add(cur or "?")
+                res[cid].add(hv)
+            elif tv:
+                # 明确后置动词只归当前编号，不污染后续前缀共享状态
+                res[cid].add(tv)
+            else:
+                res[cid].add(cur or "?")
     return res
 
 

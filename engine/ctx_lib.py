@@ -422,13 +422,28 @@ class Arch:
         if not self.ok:
             return
         self.sec = {k: self.doc.section_optional(2, v) for k, v in self.KEYS.items()}
+        if not self.sec.get("〇"):
+            self.sec["〇"] = self.doc.section_optional(2, "〇")
         for r in table_rows(self.sec.get("二", "").split("\n")):
             if len(r) >= 9 and r[0].isdigit():
                 self.rows[int(r[0])] = r
-        for para in re.split(r"\n\s*\n", self.sec.get("〇", "")):
+        sec0 = self.sec.get("〇", "")
+        for para in re.split(r"\n\s*\n", sec0):
             m = re.match(r"^\*\*(.+?)\*\*", para.strip())
             if m:
                 self.parts[m.group(1)] = para.strip()
+        # 兼容 `### 小节名` 写法（如 `### 本卷禁写`）
+        cur_sub_k, cur_sub_buf = None, []
+        for ln in sec0.split("\n"):
+            if ln.startswith("### "):
+                if cur_sub_k and cur_sub_k not in self.parts:
+                    self.parts[cur_sub_k] = "\n".join(cur_sub_buf).strip()
+                cur_sub_k = ln[4:].strip()
+                cur_sub_buf = [ln]
+            elif cur_sub_k:
+                cur_sub_buf.append(ln)
+        if cur_sub_k and cur_sub_k not in self.parts:
+            self.parts[cur_sub_k] = "\n".join(cur_sub_buf).strip()
         body = self.parts.get("能力边界与消耗", "") or self.parts.get("能力边界", "")
         for m in re.finditer(r"^- ([^：\n]+)（[^）]*?ch\s*(\d+)[^）]*）：", body, re.M):
             b = body.find("\n- ", m.start() + 1)

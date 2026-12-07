@@ -776,7 +776,15 @@ def test_workflow_ast_hygiene_and_mcp_handshake():
     assert resps[1]["serverInfo"]["version"] == plug_ver, (resps[1]["serverInfo"], plug_ver)
     assert "open_workshop_dashboard" in [t["name"] for t in resps[2]["tools"]]
     assert "btn-v2-topo" in resps[3]["contents"][0]["text"]
+    for rid in ("btn-v2-radar", "v2-radar-dock", "radar-tension", "radar-foreshadow", "radar-epistemic", "radar-dag"):
+        assert rid in resps[3]["contents"][0]["text"], f"MCP 看板 HTML 缺失 v2 雷达节点：{rid}"
     assert "structuredContent" in resps[4] and "v2" in resps[4]["structuredContent"]
+    v2_sc = resps[4]["structuredContent"]["v2"]
+    for rk in ("pacing", "foreshadow_radar", "epistemic_matrix", "event_dag"):
+        assert rk in v2_sc, f"MCP structuredContent.v2 缺失四雷达键：{rk}"
+    assert v2_sc["foreshadow_radar"]["items"], "演示态伏笔衰减雷达为空"
+    assert v2_sc["epistemic_matrix"]["facts"], "演示态认知迷雾矩阵为空"
+    assert v2_sc["event_dag"]["nodes"] and v2_sc["event_dag"]["edges"], "演示态 Event DAG 为空"
 
 
 def test_e2e_discovered_regressions():
@@ -851,6 +859,30 @@ def test_e2e_discovered_regressions():
         assert rc_a == 0, out_a
         rc_f2, out_f2 = _run([sys.executable, str(ENGINE_DIR / "check_fidelity.py"), "--project", str(proj), "--volume", "1"])
         assert rc_f2 == 0, f"修单后 check_fidelity 应返回 exit=0，实际 {rc_f2}: {out_f2}"
+
+        # 5. check_series.parse_clues 不再发生后置动词跨顿号串扰（S1收、S2埋 与 埋设 S1、S2 均正确）
+        import check_series as cs
+        parsed_post = cs.parse_clues({"f": {"线索": "（线：甲）S1收、S2埋、C1加强"}})
+        assert parsed_post["S1"] == {"收"} and parsed_post["S2"] == {"埋"} and parsed_post["C1"] == {"加强"}, dict(parsed_post)
+        parsed_pre = cs.parse_clues({"f": {"线索": "（线：甲）埋设 S1、S2"}})
+        assert parsed_pre["S1"] == {"埋"} and parsed_pre["S2"] == {"埋"}, dict(parsed_pre)
+
+        # 6. ctx_lib.Arch 兼容 `## 〇 卷首总控` 与 `### 本卷禁写`
+        import ctx_lib
+        arch.write_text(
+            "# 第一卷架构\n\n## 〇 卷首总控\n\n### 本卷禁写\n\n- 禁剧透\n\n## 二 章位表\n\n"
+            "| 章 | 章名 | 日期 | 地点 | 在场人物 | 事件 | 线索 | 章末钩子 | 标记 |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+            "| 1 | 开端（终章） | 2025-01-01 | 港口 | 甲 | 事件摘要 | S1埋 | 正确钩子句落地。 | 终章 |\n",
+            encoding="utf-8",
+        )
+        cfg_p = config_loader.load_config(str(proj))
+        ar = ctx_lib.Arch(1, cfg_p)
+        assert ar.parts.get("本卷禁写") and "禁剧透" in ar.parts["本卷禁写"], ar.parts
+
+        # 7. manuscript_audit.py 短卷高潮去重防重复喂入
+        ma_src = (WORKFLOWS_DIR / "manuscript_audit.py").read_text(encoding="utf-8")
+        assert "not in open_keys" in ma_src, "manuscript_audit.py 缺失短卷开篇/高潮去重逻辑"
 
 
 def main():

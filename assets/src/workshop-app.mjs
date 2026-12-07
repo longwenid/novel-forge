@@ -493,6 +493,8 @@ class PixelOfficeStage {
     this.raycaster = new THREE.Raycaster();
     this.pointer = new THREE.Vector2(-9, -9);
     this._tmpScale = new THREE.Vector3();
+    this.dagAffectedVols = new Set();
+    this.dagSafeVols = new Set();
 
     this._init();
   }
@@ -1123,6 +1125,15 @@ class PixelOfficeStage {
         activeShelfPos = new THREE.Vector3(sx, 1.25, sz + 0.35);
       }
 
+      // v2 Event DAG Causal Highlight Cornice Ring + Light (hidden unless DAG anchor selected)
+      const dagRingMat = new THREE.MeshBasicMaterial({ color: 0xf26d7d, transparent: true, opacity: 0.9 });
+      const dagRing = vox(fw + 0.10, 0.08, fd + 0.10, dagRingMat, 0, fh + 0.03, 0, false, false);
+      dagRing.visible = false;
+      sGroup.add(dagRing);
+      const dagLight = new THREE.PointLight(0xf26d7d, 0, 4.6);
+      dagLight.position.set(0, 1.7, 0.95);
+      sGroup.add(dagLight);
+
       // Invisible clickable hitbox
       const hitbox = vox(fw + 0.15, fh + 0.4, fd + 0.3, new THREE.MeshBasicMaterial({ visible: false }), 0, fh / 2, 0.1, false, false);
       hitbox.userData = {
@@ -1140,6 +1151,8 @@ class PixelOfficeStage {
         pos: new THREE.Vector3(sx, 1.15, sz),
         badge,
         glowLight,
+        dagRing,
+        dagLight,
         isActive: isActVol,
       };
       this.shelfEntries.push(entry);
@@ -1260,6 +1273,11 @@ class PixelOfficeStage {
     }
   }
 
+  setDagHighlight(affectedVols = [], safeVols = []) {
+    this.dagAffectedVols = new Set((affectedVols || []).map((x) => Number(x)));
+    this.dagSafeVols = new Set((safeVols || []).map((x) => Number(x)));
+  }
+
   _pickHover(clientX, clientY) {
     if (!this.webglOk || !this.pickables.length) return;
     this.raycaster.setFromCamera(this.pointer, this.camera);
@@ -1369,11 +1387,32 @@ class PixelOfficeStage {
       sp.scale.set(sc, sc, sc);
     }
 
-    // 6. Hover/Select scale highlight on Volume Bookshelves
+    // 6. Hover/Select scale highlight & v2 Event DAG causal beacon on Volume Bookshelves
+    const hasDagSel = this.dagAffectedVols.size > 0 || this.dagSafeVols.size > 0;
     for (const se of this.shelfEntries) {
-      const boost = se.hitbox === this.hoveredMesh ? 1.05 : (this.selectedVol === se.volume ? 1.04 : 1.0);
+      const isDagAff = this.dagAffectedVols.has(Number(se.volume));
+      const isDagSafe = !isDagAff && this.dagSafeVols.has(Number(se.volume));
+      const boost = se.hitbox === this.hoveredMesh ? 1.05 : (this.selectedVol === se.volume || isDagAff ? 1.045 : 1.0);
       this._tmpScale.set(boost, boost, boost);
       se.group.scale.lerp(this._tmpScale, 0.16);
+      if (se.dagRing && se.dagLight) {
+        if (hasDagSel && isDagAff) {
+          se.dagRing.visible = true;
+          se.dagRing.material.color.setHex(0xf26d7d);
+          se.dagRing.material.opacity = 0.65 + Math.sin(t * 5.2) * 0.3;
+          se.dagLight.color.setHex(0xf26d7d);
+          se.dagLight.intensity = 1.6 + Math.sin(t * 5.2) * 0.7;
+        } else if (hasDagSel && isDagSafe) {
+          se.dagRing.visible = true;
+          se.dagRing.material.color.setHex(0x3ad098);
+          se.dagRing.material.opacity = 0.55;
+          se.dagLight.color.setHex(0x3ad098);
+          se.dagLight.intensity = 0.75;
+        } else {
+          se.dagRing.visible = false;
+          se.dagLight.intensity = 0;
+        }
+      }
     }
 
     // 7. Floating Active Bubble Bobbing
@@ -1409,6 +1448,16 @@ class WorkshopUI {
     this.mcpProject = null;
     this.pollTimer = null;
 
+    // v2 Four Real-Time Narrative Radars state
+    this.v2RadarOpen = false;
+    this.v2RadarFull = false;
+    this.selectedEcgKey = null;
+    this.selectedForeshadowId = null;
+    this.selectedEpistemicActor = null;
+    this.selectedDagEventId = null;
+    this.dagAffectedChKeys = new Set();
+    this.dagSafeChKeys = new Set();
+
     this.els = {
       title: document.getElementById('book-title'),
       demoBadge: document.getElementById('demo-badge'),
@@ -1427,6 +1476,18 @@ class WorkshopUI {
       btnLeft: document.getElementById('btn-left'),
       btnRight: document.getElementById('btn-right'),
       btnZen: document.getElementById('btn-zen'),
+      btnV2Radar: document.getElementById('btn-v2-radar'),
+      v2RadarDock: document.getElementById('v2-radar-dock'),
+      v2rMetaPills: document.getElementById('v2r-meta-pills'),
+      v2rBtnSplit: document.getElementById('v2r-btn-split'),
+      v2rBtnFull: document.getElementById('v2r-btn-full'),
+      v2rBtnTopo: document.getElementById('v2r-btn-topo'),
+      v2rBtnClose: document.getElementById('v2r-btn-close'),
+      radarTension: document.getElementById('radar-tension'),
+      radarForeshadow: document.getElementById('radar-foreshadow'),
+      radarEpistemic: document.getElementById('radar-epistemic'),
+      radarDag: document.getElementById('radar-dag'),
+      hudDock: document.querySelector('.hud-dock'),
       handleLeft: document.getElementById('handle-left'),
       handleRight: document.getElementById('handle-right'),
       workspace: document.querySelector('.workspace'),
@@ -1517,6 +1578,31 @@ class WorkshopUI {
         this._syncPanelLayout();
       });
     }
+    if (this.els.btnV2Radar) {
+      this.els.btnV2Radar.addEventListener('click', () => this.openV2Radar(!this.v2RadarOpen));
+    }
+    if (this.els.v2rBtnSplit) {
+      this.els.v2rBtnSplit.addEventListener('click', () => {
+        this.v2RadarFull = false;
+        this._syncV2RadarLayout();
+      });
+    }
+    if (this.els.v2rBtnFull) {
+      this.els.v2rBtnFull.addEventListener('click', () => {
+        this.v2RadarFull = true;
+        this._syncV2RadarLayout();
+      });
+    }
+    if (this.els.v2rBtnTopo) {
+      this.els.v2rBtnTopo.addEventListener('click', () => {
+        this.openV2Radar(false);
+        const tb = document.getElementById('btn-v2-topo');
+        if (tb) tb.click();
+      });
+    }
+    if (this.els.v2rBtnClose) {
+      this.els.v2rBtnClose.addEventListener('click', () => this.openV2Radar(false));
+    }
     this.els.btnTheme.addEventListener('click', () => {
       this.setTheme(this.theme === 'dark' ? 'light' : 'dark');
     });
@@ -1539,11 +1625,43 @@ class WorkshopUI {
       btn.addEventListener('click', () => {
         this.activeTab = btn.dataset.tab;
         this.els.tabBtns.forEach((b) => b.classList.toggle('active', b === btn));
-        document.querySelectorAll('.hud-panel').forEach((p) => {
-          p.classList.toggle('mobile-active', p.dataset.pane === this.activeTab);
-        });
+        const isV2Tab = this.activeTab === 'v2radar';
+        if (this.els.hudDock) this.els.hudDock.style.display = isV2Tab ? 'none' : '';
+        if (isV2Tab) {
+          this.openV2Radar(true);
+        } else {
+          if (this.v2RadarOpen && window.innerWidth < 920) this.openV2Radar(false);
+          document.querySelectorAll('.hud-panel').forEach((p) => {
+            p.classList.toggle('mobile-active', p.dataset.pane === this.activeTab);
+          });
+        }
       });
     });
+  }
+
+  openV2Radar(open = true) {
+    this.v2RadarOpen = Boolean(open);
+    if (!this.v2RadarOpen && this.activeTab === 'v2radar') {
+      this.activeTab = 'current';
+      if (this.els.hudDock) this.els.hudDock.style.display = '';
+      this.els.tabBtns.forEach((b) => b.classList.toggle('active', b.dataset.tab === 'current'));
+      document.querySelectorAll('.hud-panel').forEach((p) => p.classList.toggle('mobile-active', p.dataset.pane === 'current'));
+    }
+    this._syncV2RadarLayout();
+    if (this.v2RadarOpen && this.state) {
+      this._renderV2Radar();
+    }
+  }
+
+  _syncV2RadarLayout() {
+    const dock = this.els.v2RadarDock;
+    if (!dock) return;
+    dock.classList.toggle('open', this.v2RadarOpen);
+    dock.classList.toggle('full', this.v2RadarOpen && this.v2RadarFull);
+    dock.setAttribute('aria-hidden', this.v2RadarOpen ? 'false' : 'true');
+    if (this.els.btnV2Radar) this.els.btnV2Radar.classList.toggle('active', this.v2RadarOpen);
+    if (this.els.v2rBtnSplit) this.els.v2rBtnSplit.classList.toggle('active', !this.v2RadarFull);
+    if (this.els.v2rBtnFull) this.els.v2rBtnFull.classList.toggle('active', this.v2RadarFull);
   }
 
   setTransport(label) {
@@ -1831,6 +1949,10 @@ class WorkshopUI {
     this._renderOverall();
     this._renderTokens();
     this._renderEvents();
+    this._syncDagSelectionFromState();
+    if (this.v2RadarOpen || this.activeTab === 'v2radar') {
+      this._renderV2Radar();
+    }
   }
 
   _renderVolumePills() {
@@ -1908,7 +2030,9 @@ class WorkshopUI {
     const volRows = vols.map((v) => {
       const cells = (v.chapters || []).slice(0, 60).map((c) => {
         const cls = ACTIVE_STATUSES.has(c.status) ? 'c-act' : c.status === 'done' ? 'c-ok' : c.status === 'warning' ? 'c-warn' : 'c-pend';
-        return `<span class="cell ${cls}" data-v="${v.volume}" data-c="${c.ch}" title="${escHtml(v.label)} 第${c.ch}章 ${escHtml(c.title)}"></span>`;
+        const ck = `v${v.volume}-c${c.ch}`;
+        const dagCls = this.dagAffectedChKeys.has(ck) ? ' dag-aff' : (this.dagSafeChKeys.has(ck) ? ' dag-safe' : '');
+        return `<span class="cell ${cls}${dagCls}" data-v="${v.volume}" data-c="${c.ch}" title="${escHtml(v.label)} 第${c.ch}章 ${escHtml(c.title)}"></span>`;
       }).join('');
       return `
         <div class="vol-row" data-focus-vol="${v.volume}">
@@ -2068,6 +2192,542 @@ class WorkshopUI {
       </div>
       <div class="ev-list">${items}</div>
     `;
+  }
+
+  // ---------- v2 Four Real-Time Narrative Radar Panels ----------
+  _syncDagSelectionFromState() {
+    const dag = ((this.state && this.state.v2) || {}).event_dag || {};
+    const nodes = dag.nodes || [];
+    if (!this.selectedDagEventId) {
+      if (this.dagAffectedChKeys.size || this.dagSafeChKeys.size) {
+        this.dagAffectedChKeys.clear();
+        this.dagSafeChKeys.clear();
+        if (this.stage) this.stage.setDagHighlight([], []);
+      }
+      return;
+    }
+    const found = nodes.find((n) => n.id === this.selectedDagEventId);
+    if (!found) {
+      this.selectedDagEventId = null;
+      this.dagAffectedChKeys.clear();
+      this.dagSafeChKeys.clear();
+      if (this.stage) this.stage.setDagHighlight([], []);
+      return;
+    }
+    this.dagAffectedChKeys = new Set((found.affected_chapters || []).map((x) => `v${x.volume}-c${x.chapter}`));
+    this.dagSafeChKeys = new Set((found.safe_chapters || []).map((x) => `v${x.volume}-c${x.chapter}`));
+    const affVols = Array.from(new Set((found.affected_chapters || []).map((x) => x.volume)));
+    const safeVols = Array.from(new Set((found.safe_chapters || []).map((x) => x.volume))).filter((v) => !affVols.includes(v));
+    if (this.stage) this.stage.setDagHighlight(affVols, safeVols);
+  }
+
+  _selectDagEvent(eventId) {
+    this.selectedDagEventId = this.selectedDagEventId === eventId ? null : eventId;
+    this._syncDagSelectionFromState();
+    this._renderOverall();
+    this._renderRadarEventDag((this.state && this.state.v2) || {});
+  }
+
+  _renderV2Radar() {
+    const v2 = (this.state && this.state.v2) || {};
+    const w = v2.world || {};
+    const p = v2.pacing || {};
+    const fr = v2.foreshadow_radar || {};
+    const em = v2.epistemic_matrix || {};
+    const nl = v2.next_lane || {};
+
+    if (this.els.v2rMetaPills) {
+      const pidCls = p.status === 'ACTION_REQUIRED' ? 'warn' : (p.status === 'BALANCED' ? 'ok' : '');
+      const critCls = (fr.critical_count || 0) > 0 ? 'warn' : ((fr.echo_needed_count || 0) > 0 ? 'gold' : 'ok');
+      this.els.v2rMetaPills.innerHTML = `
+        <span class="v2r-chip ${w.enabled ? 'ok' : ''}">世界内核 ${w.enabled ? `${w.events || 0}事件` : '未启用'}</span>
+        <span class="v2r-chip ${pidCls}">PID ${escHtml(p.status || 'NO_DATA')}</span>
+        <span class="v2r-chip active">下章 Lane ${escHtml(nl.lane || 'B')}</span>
+        <span class="v2r-chip ${critCls}">伏笔 活${fr.open_count || 0}/警${(fr.critical_count || 0) + (fr.echo_needed_count || 0)}</span>
+        <span class="v2r-chip gold">反讽事实 ${em.irony_facts || 0}</span>
+      `;
+    }
+
+    this._renderRadarTension(v2);
+    this._renderRadarForeshadow(v2);
+    this._renderRadarEpistemic(v2);
+    this._renderRadarEventDag(v2);
+  }
+
+  _renderRadarTension(v2) {
+    const el = this.els.radarTension;
+    if (!el) return;
+    const p = v2.pacing || {};
+    const curve = p.tension_curve || [];
+    const nl = v2.next_lane || {};
+    const dirs = p.directives || [];
+
+    const pidBadge = p.status === 'ACTION_REQUIRED'
+      ? `<span class="v2r-chip warn">需调控 (${dirs.length})</span>`
+      : (p.status === 'BALANCED' ? '<span class="v2r-chip ok">节律平衡</span>' : '<span class="v2r-chip">待落稿采样</span>');
+
+    let bodyHtml = '<div class="empty-hint">暂无已落稿章节，完成首章正文后将实时绘制 6 维张力心电图与 PID 目标波形。</div>';
+    if (curve.length) {
+      const W = 450, H = 144, padL = 28, padR = 12, padT = 14, padB = 22;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const xOf = (i) => curve.length === 1 ? padL + plotW / 2 : padL + (i / (curve.length - 1)) * plotW;
+      const yOf = (val) => padT + plotH * (1 - Math.max(0, Math.min(100, Number(val || 0))) / 100);
+
+      const gridLines = [0, 25, 50, 75, 100].map((gv) => {
+        const gy = yOf(gv).toFixed(1);
+        return `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="rgba(148,168,206,0.14)" stroke-dasharray="${gv === 50 ? '3 3' : ''}"/>
+          <text x="${padL - 4}" y="${(Number(gy) + 3).toFixed(1)}" text-anchor="end" font-size="9" fill="#8898b2" class="mono">${gv}</text>`;
+      }).join('');
+
+      const breathPts = curve.map((d, i) => `${xOf(i).toFixed(1)},${yOf(d.breathing).toFixed(1)}`).join(' ');
+      const breathArea = `${xOf(0).toFixed(1)},${yOf(0).toFixed(1)} ${breathPts} ${xOf(curve.length - 1).toFixed(1)},${yOf(0).toFixed(1)}`;
+      const targetPts = curve.map((d, i) => `${xOf(i).toFixed(1)},${yOf(d.target ?? p.target_tension ?? 50).toFixed(1)}`).join(' ');
+      const tensionPts = curve.map((d, i) => `${xOf(i).toFixed(1)},${yOf(d.tension).toFixed(1)}`).join(' ');
+
+      const barW = Math.max(4, Math.min(12, Math.floor(plotW / Math.max(curve.length, 4)) - 4));
+      const hookBars = curve.map((d, i) => {
+        const cx = xOf(i);
+        const hy = yOf(d.hook);
+        const bh = Math.max(2, yOf(0) - hy);
+        return `<rect x="${(cx - barW / 2).toFixed(1)}" y="${hy.toFixed(1)}" width="${barW}" height="${bh.toFixed(1)}" rx="1.5" fill="rgba(230,179,92,0.28)"><title>${escHtml(d.label || `ch${d.ch}`)} 钩子强度: ${d.hook}</title></rect>`;
+      }).join('');
+
+      const stepLbl = Math.max(1, Math.ceil(curve.length / 7));
+      const dotsAndLabels = curve.map((d, i) => {
+        const cx = xOf(i).toFixed(1);
+        const cy = yOf(d.tension).toFixed(1);
+        const key = `${d.vol || 1}-${d.ch}`;
+        const isSel = this.selectedEcgKey === key || (!this.selectedEcgKey && i === curve.length - 1);
+        const lblTxt = d.label || `ch${d.ch}`;
+        const xLbl = (i % stepLbl === 0 || i === curve.length - 1)
+          ? `<text x="${cx}" y="${H - 5}" text-anchor="middle" font-size="9" fill="${isSel ? '#e6b35c' : '#8898b2'}" class="mono">${escHtml(lblTxt)}</text>`
+          : '';
+        return `
+          <circle class="ecg-dot" data-ecg-key="${key}" data-vol="${d.vol || 1}" data-ch="${d.ch}" cx="${cx}" cy="${cy}" r="${isSel ? 4.8 : 3.4}" fill="${isSel ? '#e6b35c' : '#62b6ff'}" stroke="#0d1322" stroke-width="1.4">
+            <title>${escHtml(lblTxt)}｜张力 ${d.tension} · 目标 ${d.target ?? p.target_tension} · 呼吸 ${d.breathing} · 钩子 ${d.hook}</title>
+          </circle>
+          ${xLbl}`;
+      }).join('');
+
+      const selPt = curve.find((d) => `${d.vol || 1}-${d.ch}` === this.selectedEcgKey) || curve[curve.length - 1];
+      const dirChips = dirs.length
+        ? dirs.map((d) => `<span class="v2r-chip warn" title="${escHtml(d.action || '')}">${escHtml(d.code)}</span>`).join('')
+        : `<span class="v2r-chip ok">下章建议 Lane ${escHtml(nl.lane || 'B')} · ${escHtml(((nl.reasons || [])[0]) || '节律稳定')}</span>`;
+
+      bodyHtml = `
+        <svg class="v2r-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+          <defs>
+            <linearGradient id="ecgBreathGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#3ad098" stop-opacity="0.24"/>
+              <stop offset="100%" stop-color="#3ad098" stop-opacity="0.02"/>
+            </linearGradient>
+          </defs>
+          ${gridLines}
+          <polygon points="${breathArea}" fill="url(#ecgBreathGrad)"/>
+          ${hookBars}
+          <polyline points="${targetPts}" fill="none" stroke="#e6b35c" stroke-width="1.4" stroke-dasharray="4 3" opacity="0.82"/>
+          <polyline points="${tensionPts}" fill="none" stroke="#62b6ff" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+          ${dotsAndLabels}
+        </svg>
+        <div class="ecg-legend">
+          <span><i style="background:#62b6ff"></i>实测张力</span>
+          <span><i style="background:#e6b35c"></i>PID 分形目标</span>
+          <span><i style="background:#3ad098"></i>呼吸留白</span>
+          <span><i style="background:rgba(230,179,92,0.55)"></i>章末钩子</span>
+          <span class="mono" style="margin-left:auto;color:var(--fg)">${escHtml(selPt.label || `ch${selPt.ch}`)}: 张力<b>${selPt.tension}</b> / 目标${selPt.target ?? p.target_tension} / 钩子${selPt.hook}</span>
+        </div>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:2px">${dirChips}</div>
+      `;
+    }
+
+    const pe = p.pid_error || {};
+    el.innerHTML = `
+      <div class="v2r-card-head">
+        <span class="v2r-card-title">① 张力心电图 <span class="muted mono" style="font-weight:400">Tension ECG · PID</span></span>
+        <div style="display:flex;gap:4px;align-items:center">${pidBadge}<span class="v2r-chip mono">${p.actual_tension || 0} / ${p.target_tension || 50}</span></div>
+      </div>
+      <div class="v2r-card-body">${bodyHtml}</div>
+      <div class="v2r-foot">
+        <span class="mono">P误差 ${pe.proportional ?? '—'} · I误差 ${pe.integral_recent ?? '—'}</span>
+        <span>点击波形节点聚焦对应卷书架</span>
+      </div>
+    `;
+
+    el.querySelectorAll('.ecg-dot').forEach((dot) => {
+      dot.addEventListener('click', () => {
+        this.selectedEcgKey = dot.getAttribute('data-ecg-key');
+        const vn = Number(dot.getAttribute('data-vol') || 1);
+        if (vn && this.stage) {
+          this.selectedVol = vn;
+          this.stage.focusShelf(vn);
+          this._renderVolumePills();
+        }
+        this._renderRadarTension(v2);
+      });
+    });
+  }
+
+  _renderRadarForeshadow(v2) {
+    const el = this.els.radarForeshadow;
+    if (!el) return;
+    const fr = v2.foreshadow_radar || {};
+    const items = fr.items || [];
+    const stateMeta = {
+      CRITICAL_OVERDUE: { lbl: '红警逾期', cls: 'warn', color: '#f26d7d' },
+      NEEDS_SUBTLE_ECHO: { lbl: '需微回响', cls: 'gold', color: '#e6b35c' },
+      WINDOW_OPEN: { lbl: '回收窗开', cls: 'active', color: '#62b6ff' },
+      HEALTHY: { lbl: '活跃健康', cls: 'ok', color: '#3ad098' },
+      PAID_OFF: { lbl: '已回收', cls: '', color: '#93a1b8' },
+    };
+
+    let bodyHtml = '<div class="empty-hint">尚未检测到伏笔事件（运行 `ctx.py world-init` 并提交 `FORESHADOW_PLANT` 事件后自动激活声纳追踪）。</div>';
+    if (items.length) {
+      const openItems = items.filter((x) => x.status !== 'PAID_OFF');
+      const cx = 76, cy = 76, R = 64;
+      const rings = [
+        { r: R, col: 'rgba(242,109,125,0.42)', dash: '3 3' },
+        { r: R * 0.65, col: 'rgba(230,179,92,0.34)', dash: '3 3' },
+        { r: R * 0.34, col: 'rgba(58,208,152,0.30)', dash: '' },
+      ].map((rg) => `<circle cx="${cx}" cy="${cy}" r="${rg.r.toFixed(1)}" fill="none" stroke="${rg.col}" stroke-dasharray="${rg.dash}"/>`).join('');
+
+      const blips = openItems.map((it, idx) => {
+        const ang = (idx / Math.max(1, openItems.length)) * Math.PI * 2 - Math.PI / 2;
+        // 越接近圆心越活跃 (heat=1)，越靠近外红圈越濒临遗忘逾期 (heat=0)
+        const dist = 12 + (1 - Math.max(0, Math.min(1, Number(it.heat || 0)))) * (R - 14);
+        const bx = cx + Math.cos(ang) * dist;
+        const by = cy + Math.sin(ang) * dist;
+        const sm = stateMeta[it.state] || stateMeta.HEALTHY;
+        const isSel = this.selectedForeshadowId === it.id;
+        return `
+          <g class="fs-blip" data-fs-id="${escHtml(it.id)}">
+            ${it.state === 'CRITICAL_OVERDUE' ? `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="8.5" fill="rgba(242,109,125,0.25)"/>` : ''}
+            <circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="${isSel ? 5.5 : 4.2}" fill="${sm.color}" stroke="${isSel ? '#ffffff' : '#0d1322'}" stroke-width="1.4">
+              <title>${escHtml(it.id)} · ${escHtml(it.summary)}（热度 ${Math.round((it.heat || 0) * 100)}%｜距回响 ${it.age_since_echo}/${it.ttl}）</title>
+            </circle>
+            <text x="${(bx + 6).toFixed(1)}" y="${(by + 3).toFixed(1)}" font-size="8.5" fill="${sm.color}" class="mono">${escHtml(it.id)}</text>
+          </g>`;
+      }).join('');
+
+      const listHtml = items.map((it) => {
+        const sm = stateMeta[it.state] || stateMeta.HEALTHY;
+        const pct = Math.round(Math.max(0, Math.min(1, Number(it.heat || 0))) * 100);
+        const isSel = this.selectedForeshadowId === it.id;
+        return `
+          <div class="fs-item ${isSel ? 'selected' : ''}" data-fs-id="${escHtml(it.id)}">
+            <div class="fs-top">
+              <b class="mono">${escHtml(it.id)}</b>
+              <span class="v2r-chip ${sm.cls}">${sm.lbl}</span>
+              <span class="mono muted">${it.status === 'PAID_OFF' ? `T${it.payoff_tick}` : `${pct}%`}</span>
+            </div>
+            <div class="fs-sum" title="${escHtml(it.summary)}">${escHtml(it.summary)}</div>
+            <div class="bar-track thin" style="margin:2px 0 0"><div class="bar-fill" style="width:${pct}%;background:${sm.color}"></div></div>
+          </div>`;
+      }).join('');
+
+      const selItem = items.find((x) => x.id === this.selectedForeshadowId) || items[0];
+      bodyHtml = `
+        <div class="fs-layout">
+          <svg width="152" height="152" viewBox="0 0 152 152">
+            <defs>
+              <radialGradient id="fsBg" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#3ad098" stop-opacity="0.14"/>
+                <stop offset="68%" stop-color="#e6b35c" stop-opacity="0.06"/>
+                <stop offset="100%" stop-color="#f26d7d" stop-opacity="0.14"/>
+              </radialGradient>
+            </defs>
+            <circle cx="${cx}" cy="${cy}" r="${R}" fill="url(#fsBg)"/>
+            <line x1="${cx - R}" y1="${cy}" x2="${cx + R}" y2="${cy}" stroke="rgba(148,168,206,0.16)"/>
+            <line x1="${cx}" y1="${cy - R}" x2="${cx}" y2="${cy + R}" stroke="rgba(148,168,206,0.16)"/>
+            ${rings}
+            <path d="M ${cx} ${cy} L ${cx + R * 0.7} ${cy - R * 0.7} A ${R} ${R} 0 0 1 ${cx + R} ${cy} Z" fill="rgba(58,208,152,0.09)"/>
+            <text x="${cx}" y="10" text-anchor="middle" font-size="8" fill="#f26d7d">逾期红警外环</text>
+            <text x="${cx}" y="${cy + 3}" text-anchor="middle" font-size="7.5" fill="#3ad098">100%</text>
+            ${blips}
+          </svg>
+          <div class="fs-list">${listHtml}</div>
+        </div>
+        <div class="v2r-foot">
+          <span class="mono">选中 ${escHtml(selItem.id)}: 埋设 T${selItem.planted_tick} · 上次回响 T${selItem.last_echo_tick} · 回收窗 T${selItem.target_min_tick}–${selItem.target_max_tick}</span>
+          <span class="mono">余 TTL ${selItem.remaining_ttl ?? 0}</span>
+        </div>
+      `;
+    }
+
+    el.innerHTML = `
+      <div class="v2r-card-head">
+        <span class="v2r-card-title">② 伏笔衰减雷达 <span class="muted mono" style="font-weight:400">Chekhov TTL · T${fr.cur_tick || 0}</span></span>
+        <div style="display:flex;gap:4px">
+          <span class="v2r-chip ok">未收 ${fr.open_count || 0}</span>
+          <span class="v2r-chip ${(fr.critical_count || 0) > 0 ? 'warn' : ''}">红警 ${fr.critical_count || 0}</span>
+          <span class="v2r-chip ${(fr.echo_needed_count || 0) > 0 ? 'gold' : ''}">回响 ${fr.echo_needed_count || 0}</span>
+        </div>
+      </div>
+      <div class="v2r-card-body">${bodyHtml}</div>
+    `;
+
+    el.querySelectorAll('[data-fs-id]').forEach((node) => {
+      node.addEventListener('click', () => {
+        const fid = node.getAttribute('data-fs-id');
+        this.selectedForeshadowId = this.selectedForeshadowId === fid ? null : fid;
+        this._renderRadarForeshadow(v2);
+      });
+    });
+  }
+
+  _renderRadarEpistemic(v2) {
+    const el = this.els.radarEpistemic;
+    if (!el) return;
+    const em = v2.epistemic_matrix || {};
+    const actors = em.actors || [];
+    const facts = em.facts || [];
+    const badgeOf = (st, val) => {
+      const tip = val ? ` title="${escHtml(val)}"` : '';
+      if (st === 'BELIEVES_TRUE') return `<span class="epi-badge epi-true"${tip}>✓ 已知</span>`;
+      if (st === 'BELIEVES_FALSE') return `<span class="epi-badge epi-false"${tip}>✕ 误判</span>`;
+      if (st === 'SUSPECTED') return `<span class="epi-badge epi-sus"${tip}>? 疑虑</span>`;
+      return `<span class="epi-badge epi-unk"${tip}>▓ 迷雾</span>`;
+    };
+
+    let bodyHtml = '<div class="empty-hint">暂无三层认知事实记录（提交 `FACT_ASSERT` / `BELIEF_SET` 事件后自动构建角色认知迷雾矩阵）。</div>';
+    let povDiag = '点击任意角色列高亮该 POV 已知与严禁泄露的迷雾盲区';
+    if (facts.length && actors.length) {
+      const selAc = this.selectedEpistemicActor && actors.includes(this.selectedEpistemicActor) ? this.selectedEpistemicActor : null;
+      const filterChips = [
+        `<button class="v2r-chip btn ${!selAc ? 'selected' : ''}" data-epi-actor="">全部视角</button>`,
+        ...actors.map((ac) => `<button class="v2r-chip btn ${selAc === ac ? 'selected' : ''}" data-epi-actor="${escHtml(ac)}">${escHtml(ac)}</button>`),
+      ].join('');
+
+      const ths = [
+        '<th>客观事实 / 真值</th>',
+        ...actors.map((ac) => `<th class="${selAc === ac ? 'col-sel' : ''}" data-epi-actor="${escHtml(ac)}">${escHtml(ac)}</th>`),
+        '<th>读者</th>',
+      ].join('');
+
+      const rows = facts.map((f) => {
+        const tds = actors.map((ac) => {
+          const cell = (f.cells || {})[ac] || { state: 'UNKNOWN', believed_value: '' };
+          const hi = selAc === ac ? ' epi-col-hi' : '';
+          return `<td class="${hi}">${badgeOf(cell.state, cell.believed_value || (cell.state === 'UNKNOWN' ? '该角色尚不知情（严禁泄密）' : f.truth_value))}</td>`;
+        }).join('');
+        const rTd = `<td>${badgeOf(f.reader_state, f.truth_value)}</td>`;
+        return `
+          <tr>
+            <td class="epi-fact-cell" title="真值：${escHtml(f.truth_value || f.summary)}">
+              <div class="epi-fact-id"><span class="mono">${escHtml(f.id)}</span>${f.dramatic_irony ? '<span class="v2r-chip gold" style="padding:0 4px;font-size:9px">反讽</span>' : ''}</div>
+              <div class="epi-fact-sum">${escHtml(f.summary)}</div>
+            </td>
+            ${tds}
+            ${rTd}
+          </tr>`;
+      }).join('');
+
+      if (selAc) {
+        let kn = 0, fa = 0, ug = 0;
+        facts.forEach((f) => {
+          const st = ((f.cells || {})[selAc] || {}).state || 'UNKNOWN';
+          if (st === 'BELIEVES_TRUE') kn += 1;
+          else if (st === 'BELIEVES_FALSE') fa += 1;
+          else if (st === 'UNKNOWN') ug += 1;
+        });
+        povDiag = `POV「${selAc}」隔离检视：已知 ${kn} · 误判 ${fa} · 严禁泄密盲区 ${ug}`;
+      }
+
+      bodyHtml = `
+        <div class="epi-filter">${filterChips}</div>
+        <div class="epi-wrap">
+          <table class="epi-tbl">
+            <thead><tr>${ths}</tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    el.innerHTML = `
+      <div class="v2r-card-head">
+        <span class="v2r-card-title">③ 认知迷雾矩阵 <span class="muted mono" style="font-weight:400">Epistemic Fog</span></span>
+        <div style="display:flex;gap:4px">
+          <span class="v2r-chip">事实 ${em.total_facts || 0}</span>
+          <span class="v2r-chip gold">戏剧反讽 ${em.irony_facts || 0}</span>
+        </div>
+      </div>
+      <div class="v2r-card-body">${bodyHtml}</div>
+      <div class="v2r-foot">
+        <span>${escHtml(povDiag)}</span>
+        <span class="mono">迷雾/偏差格 ${em.asymmetry_cells || 0}</span>
+      </div>
+    `;
+
+    el.querySelectorAll('[data-epi-actor]').forEach((node) => {
+      node.addEventListener('click', () => {
+        const ac = node.getAttribute('data-epi-actor') || null;
+        this.selectedEpistemicActor = this.selectedEpistemicActor === ac ? null : ac;
+        this._renderRadarEpistemic(v2);
+      });
+    });
+  }
+
+  _renderRadarEventDag(v2) {
+    const el = this.els.radarDag;
+    if (!el) return;
+    const dag = v2.event_dag || {};
+    const nodes = dag.nodes || [];
+    const edges = dag.edges || [];
+
+    const typeColors = {
+      ENTITY_UPSERT: '#62b6ff', ENTITY_MOVE: '#62b6ff', ENTITY_DIE: '#f26d7d',
+      RESOURCE_DELTA: '#e6b35c', POWER_SET: '#e6b35c',
+      FACT_ASSERT: '#b08aff', BELIEF_SET: '#9b74e8', READER_LEARN: '#b08aff',
+      FORESHADOW_PLANT: '#3ad098', FORESHADOW_ECHO: '#3ad098', FORESHADOW_PAYOFF: '#3ad098',
+      FACTION_UPSERT: '#f26d7d', OFFSCREEN_TICK: '#f26d7d',
+    };
+
+    let bodyHtml = '<div class="empty-hint">暂无事件流 DAG（提交世界内核事件后可点击任意节点实时高亮上游成因、下游改纲波及半径与 3D 书架联动）。</div>';
+    if (nodes.length) {
+      // 按 (tick, volume, chapter) 分列布局
+      const colKeys = [];
+      const colMap = new Map();
+      nodes.forEach((n) => {
+        const ck = `T${n.tick}:V${n.volume}C${n.chapter}`;
+        if (!colMap.has(ck)) {
+          colMap.set(ck, []);
+          colKeys.push(ck);
+        }
+        colMap.get(ck).push(n);
+      });
+
+      const nodeW = 104, nodeH = 34, colGap = 34, rowGap = 12, padX = 14, padY = 22;
+      const maxRows = Math.max(...Array.from(colMap.values()).map((arr) => arr.length), 1);
+      const svgW = Math.max(420, padX * 2 + colKeys.length * nodeW + Math.max(0, colKeys.length - 1) * colGap);
+      const svgH = Math.max(118, padY + maxRows * (nodeH + rowGap) + 12);
+
+      const pos = new Map();
+      let colHeads = '';
+      colKeys.forEach((ck, ci) => {
+        const arr = colMap.get(ck);
+        const x = padX + ci * (nodeW + colGap);
+        const first = arr[0];
+        const hdr = first.chapter > 0 ? `V${first.volume}·Ch${first.chapter} (T${first.tick})` : `Genesis (T${first.tick})`;
+        colHeads += `<text x="${(x + nodeW / 2).toFixed(1)}" y="13" text-anchor="middle" font-size="9" fill="#8898b2" class="mono">${escHtml(hdr)}</text>`;
+        arr.forEach((n, ri) => {
+          const y = padY + ri * (nodeH + rowGap);
+          pos.set(n.id, { x, y, cx: x + nodeW / 2, cy: y + nodeH / 2, node: n });
+        });
+      });
+
+      const selNode = this.selectedDagEventId ? nodes.find((n) => n.id === this.selectedDagEventId) : null;
+      const upSet = new Set(selNode ? (selNode.upstream_ids || []) : []);
+      const downSet = new Set(selNode ? (selNode.downstream_ids || []) : []);
+
+      const edgeHtml = edges.map((e) => {
+        const p1 = pos.get(e.from);
+        const p2 = pos.get(e.to);
+        if (!p1 || !p2) return '';
+        let x1 = p1.x + nodeW, y1 = p1.cy, x2 = p2.x, y2 = p2.cy;
+        let pathD;
+        if (Math.abs(p1.x - p2.x) < 2) {
+          // 同列纵向弧线
+          x1 = p1.x + nodeW; y1 = p1.cy; x2 = p2.x + nodeW; y2 = p2.cy;
+          pathD = `M ${x1} ${y1} C ${x1 + 20} ${y1}, ${x2 + 20} ${y2}, ${x2} ${y2}`;
+        } else {
+          const mx = (x1 + x2) / 2;
+          pathD = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+        }
+        let cls = 'dag-edge' + (e.kind === 'dataflow' ? ' df' : '');
+        let mk = 'dagArr';
+        if (selNode) {
+          const isDownEdge = (e.from === selNode.id || downSet.has(e.from)) && downSet.has(e.to);
+          const isUpEdge = upSet.has(e.from) && (e.to === selNode.id || upSet.has(e.to));
+          if (isDownEdge) { cls += ' down'; mk = 'dagArrDown'; }
+          else if (isUpEdge) { cls += ' up'; mk = 'dagArrUp'; }
+          else { cls += ' dim'; }
+        }
+        return `<path class="${cls}" d="${pathD}" marker-end="url(#${mk})"/>`;
+      }).join('');
+
+      const nodeHtml = nodes.map((n) => {
+        const p = pos.get(n.id);
+        if (!p) return '';
+        const baseCol = typeColors[n.type] || '#62b6ff';
+        const isAnchor = selNode && selNode.id === n.id;
+        const isUp = selNode && upSet.has(n.id);
+        const isDown = selNode && downSet.has(n.id);
+        const isDim = selNode && !isAnchor && !isUp && !isDown;
+        const stroke = isAnchor ? '#f5c851' : (isDown ? '#f26d7d' : (isUp ? '#49d2d8' : baseCol));
+        const fill = isAnchor ? 'rgba(245,200,81,0.22)' : (isDown ? 'rgba(242,109,125,0.20)' : (isUp ? 'rgba(73,210,216,0.18)' : 'rgba(13,19,34,0.88)'));
+        const shortSum = (n.summary || n.type).slice(0, 12);
+        return `
+          <g class="dag-node ${isDim ? 'dim' : ''}" data-dag-id="${escHtml(n.id)}" transform="translate(${p.x},${p.y})">
+            <rect width="${nodeW}" height="${nodeH}" rx="7" fill="${fill}" stroke="${stroke}" stroke-width="${isAnchor || isDown || isUp ? 2 : 1.1}"/>
+            <text x="7" y="13" font-size="9.5" font-weight="700" fill="${stroke}" class="mono">${escHtml(n.id)} · ${escHtml(n.type.slice(0, 6))}</text>
+            <text x="7" y="26" font-size="9" fill="#cbd5e1">${escHtml(shortSum)}</text>
+            <title>${escHtml(n.id)} [V${n.volume}·Ch${n.chapter} T${n.tick}] ${escHtml(n.type)}：${escHtml(n.summary)}</title>
+          </g>`;
+      }).join('');
+
+      let inspHtml = `<div class="dag-inspector"><span class="muted">点击上方任意事件节点，即时计算改纲蝴蝶效应波及半径，并在 3D 像素编辑部与整体进度条同步高亮波及卷章。</span></div>`;
+      if (selNode) {
+        const pct = Math.round((selNode.blast_radius_ratio || 0) * 100);
+        const affChips = (selNode.affected_chapters || []).map((c) =>
+          `<button class="v2r-chip warn btn" data-dag-vol="${c.volume}">波及 V${c.volume}·Ch${c.chapter}</button>`
+        ).join('') || '<span class="v2r-chip ok">零下游章节波及</span>';
+        const safeChips = (selNode.safe_chapters || []).map((c) =>
+          `<span class="v2r-chip ok">安全免动 V${c.volume}·Ch${c.chapter}</span>`
+        ).join('');
+        inspHtml = `
+          <div class="dag-inspector">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
+              <span><b class="mono" style="color:var(--accent)">${escHtml(selNode.id)}</b> ${escHtml(selNode.summary)}</span>
+              <span class="v2r-chip ${pct > 50 ? 'warn' : 'gold'} mono">波及半径 ${pct}%（上游 ${(selNode.upstream_ids || []).length} / 下游 ${(selNode.downstream_ids || []).length}）</span>
+            </div>
+            <div class="dag-ch-chips">${affChips}${safeChips}</div>
+          </div>`;
+      }
+
+      bodyHtml = `
+        <div class="dag-scroll">
+          <svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}" style="display:block">
+            <defs>
+              <marker id="dagArr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="rgba(148,168,206,0.55)"/></marker>
+              <marker id="dagArrUp" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#49d2d8"/></marker>
+              <marker id="dagArrDown" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f26d7d"/></marker>
+            </defs>
+            ${colHeads}
+            ${edgeHtml}
+            ${nodeHtml}
+          </svg>
+        </div>
+        ${inspHtml}
+      `;
+    }
+
+    el.innerHTML = `
+      <div class="v2r-card-head">
+        <span class="v2r-card-title">④ Event DAG 因果高亮 <span class="muted mono" style="font-weight:400">Causal Blast Radius</span></span>
+        <div style="display:flex;gap:4px;align-items:center">
+          <span class="v2r-chip mono">${dag.total_events || 0} 节点 · ${edges.length} 因果边</span>
+          ${this.selectedDagEventId ? '<button id="dag-clear-btn" class="v2r-chip btn">清除高亮</button>' : ''}
+        </div>
+      </div>
+      <div class="v2r-card-body">${bodyHtml}</div>
+    `;
+
+    el.querySelectorAll('.dag-node').forEach((node) => {
+      node.addEventListener('click', () => this._selectDagEvent(node.getAttribute('data-dag-id')));
+    });
+    const clrBtn = el.querySelector('#dag-clear-btn');
+    if (clrBtn) clrBtn.addEventListener('click', () => this._selectDagEvent(this.selectedDagEventId));
+    el.querySelectorAll('[data-dag-vol]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const vn = Number(btn.getAttribute('data-dag-vol') || 1);
+        if (vn && this.stage) {
+          this.selectedVol = vn;
+          this.stage.focusShelf(vn);
+          this._renderVolumePills();
+        }
+      });
+    });
   }
 }
 

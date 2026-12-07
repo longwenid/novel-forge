@@ -441,6 +441,7 @@
         <button id="btn-left" class="tbtn active" title="显示/隐藏左侧进度栏">左栏</button>
         <button id="btn-right" class="tbtn active" title="显示/隐藏右侧遥测栏">右栏</button>
         <button id="btn-zen" class="tbtn" title="隐藏左右面板，全屏沉浸查看像素编辑部">纯享</button>
+        <button id="btn-v2-topo" class="tbtn" title="打开 v2 六模块确定性编译拓扑与改纲蝴蝶效应雷达">v2 拓扑</button>
         <button id="btn-theme" class="tbtn" title="切换面板明暗主题">浅色</button>
         <button id="btn-import" class="tbtn" title="载入最新 workshop-state.json">载入 JSON</button>
         <input id="json-file-input" type="file" accept=".json" style="display:none" />
@@ -4967,5 +4968,232 @@ container holding the app. Specify either width or maxWidth, and either height o
       <div class="ev-list">${n}</div>
     `}};function NC(){window.__WORKSHOP_UI__||(window.__WORKSHOP_UI__=new sM)}document.readyState==="loading"?window.addEventListener("DOMContentLoaded",NC):NC();})();
 </script>
+  <style>
+    .v2-modal{position:fixed;inset:0;z-index:60;display:none;align-items:center;justify-content:center;padding:14px;background:rgba(4,7,14,.78);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+    .v2-modal.open{display:flex}
+    .v2-card{width:min(860px,100%);max-height:92vh;overflow-y:auto;border-radius:16px;background:var(--panel-solid);border:1px solid var(--border);box-shadow:var(--shadow);padding:16px 18px;display:flex;flex-direction:column;gap:12px}
+    .v2-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+    .v2-title{font-size:16px;font-weight:700;letter-spacing:.02em}
+    .v2-sub{font-size:11px;color:var(--muted)}
+    .v2-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:12px;background:rgba(127,148,184,.07);border:1px solid var(--border-soft)}
+    .v2-modes,.v2-stepbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+    .v2-pillbtn{appearance:none;cursor:pointer;font-family:inherit;font-size:12px;padding:5px 11px;border-radius:999px;background:transparent;color:var(--muted);border:1px solid var(--border-soft);transition:all .15s}
+    .v2-pillbtn:hover{color:var(--fg);border-color:var(--active)}
+    .v2-pillbtn.active{background:var(--active-soft);color:var(--active);border-color:var(--active);font-weight:600}
+    .v2-svg-box{border-radius:14px;background:rgba(8,12,20,.65);border:1px solid var(--border-soft);padding:12px 10px 8px}
+    [data-theme="light"] .v2-svg-box{background:rgba(235,227,213,.55)}
+    .v2-svg{width:100%;height:auto;display:block}
+    .v2-node{cursor:pointer;transition:opacity .18s}
+    .v2-node.dim{opacity:.28}
+    .v2-node rect{transition:stroke .18s,fill .18s}
+    .v2-edge{stroke:rgba(148,168,206,.34);stroke-width:1.6;stroke-dasharray:4 4;fill:none;transition:stroke .18s}
+    .v2-edge.active{stroke:var(--active);stroke-width:2.3;animation:v2dash 1.2s linear infinite}
+    .v2-edge.dim{opacity:.14}
+    @keyframes v2dash{to{stroke-dashoffset:-16}}
+    .v2-legend{display:flex;flex-wrap:wrap;justify-content:center;gap:14px;font-size:11px;color:var(--muted);margin-top:6px}
+    .v2-legend i{display:inline-block;width:14px;height:8px;border-radius:99px;vertical-align:middle;margin-right:5px}
+    .v2-detail{border-radius:12px;border:1px solid var(--border-soft);background:rgba(127,148,184,.06);padding:12px 14px;display:flex;flex-direction:column;gap:9px}
+    .v2-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}
+    .v2-box{border-radius:10px;border:1px solid var(--border-soft);background:rgba(10,14,24,.45);padding:9px 11px}
+    [data-theme="light"] .v2-box{background:rgba(255,252,246,.75)}
+    .v2-box h4{margin:0 0 4px;font-size:11px;color:var(--muted);font-weight:600}
+    .v2-box p{margin:0;font-size:12px;line-height:1.5}
+    .v2-live-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px}
+    .v2-kv{padding:7px 10px;border-radius:9px;border:1px solid var(--border-soft);background:rgba(127,148,184,.06);font-size:11px}
+    .v2-kv b{display:block;font-size:14px;margin-top:2px;color:var(--fg)}
+    .v2-tag{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;background:var(--active-soft);color:var(--active);margin-right:4px}
+    .v2-tag.warn{background:var(--warn-soft);color:var(--warn)}
+    .v2-tag.ok{background:var(--ok-soft);color:var(--ok)}
+  </style>
+  <div id="v2-topo-modal" class="v2-modal" aria-hidden="true">
+    <div class="v2-card">
+      <div class="v2-head">
+        <div>
+          <div class="v2-title">Novel Forge v2 · 百万级长篇确定性编译架构与雷达</div>
+          <div class="v2-sub">六模块有向闭环拓扑 — 点击任意节点检视存储、防崩坏锁与实时遥测，或切换「常规编译 / 改纲蝴蝶效应重构」</div>
+        </div>
+        <button id="v2-close" class="tbtn">关闭</button>
+      </div>
+      <div class="v2-bar">
+        <div class="v2-modes">
+          <button id="v2-mode-fwd" class="v2-pillbtn active">常规单章编译流水线</button>
+          <button id="v2-mode-ret" class="v2-pillbtn">改纲蝴蝶效应重构模式</button>
+        </div>
+        <div class="v2-stepbar">
+          <button id="v2-prev" class="v2-pillbtn">上一步</button>
+          <span id="v2-step-num" class="mono" style="font-size:12px;padding:0 6px">1 / 6</span>
+          <button id="v2-next" class="v2-pillbtn active">下一步</button>
+          <button id="v2-sync" class="v2-pillbtn" title="同步当前运行工位高亮">同步实况</button>
+        </div>
+      </div>
+      <div class="v2-svg-box">
+        <svg id="v2-svg" class="v2-svg" viewBox="0 0 760 286" xmlns="http://www.w3.org/2000/svg"></svg>
+        <div class="v2-legend">
+          <span><i style="border:2px solid var(--active);background:var(--active-soft)"></i>当前激活节点/脉冲流</span>
+          <span><i style="border:1.5px solid rgba(226,232,240,.65);background:transparent"></i>持久化状态与事务底座（02、06）</span>
+          <span><i style="border:1px solid rgba(148,168,206,.35);background:transparent"></i>无状态编译与推演计算（01、03、04、05）</span>
+        </div>
+      </div>
+      <div id="v2-detail" class="v2-detail"></div>
+      <div id="v2-live" class="v2-live-strip"></div>
+    </div>
+  </div>
+  <script>(function(){
+    const NODES = {
+      1:{id:1,num:"01",name:"节拍与张力规划器",en:"Beat Planner",sub:"L3 Outline → Beat Spec",store:false,x:130,y:86,
+        desc:"读取分卷细纲、近 15 章情绪张力 PID 曲线与伏笔队列，拆解 3–5 个戏剧节拍并锁定 POV 视角与字数预算。",
+        inp:"L3 分卷细纲、近 15 章分形节奏 PID 波形、契诃夫之枪 TTL 队列（改纲模式接收 Broken Asserts 断言失效清单）",
+        out:"结构化 Beat Spec JSON（3–5 节拍、POV 锁、单节拍字数预算；改纲模式输出最小改动 Outline Patch）",
+        locks:"连续高潮疲劳阻尼器（FORCE_DECOMPRESSION）、低谷强制升级（MANDATE_ESCALATION_OR_PAYOFF）、伏笔微回响注入（NEEDS_SUBTLE_ECHO）。"},
+      2:{id:2,num:"02",name:"四维记忆与迷雾",en:"4D Memory",sub:"events.jsonl → Context Pack",store:true,x:380,y:86,
+        desc:"从纯文本事件溯源日志在内存中秒建 SQLite MVCC 切面，施加三层认知迷雾（客观真值/角色含误判/读者视角）并做 KV-Cache 冻结前缀打包。",
+        inp:"单章节拍规约、ledger/events/*.jsonl 事件溯源真源、world_rules.json 硬约束或 MVCC 平行改纲分支",
+        out:"KV 冻结前缀 + 最小因果光锥 Context Pack（改纲模式输出 L2 Event DAG 有向无环依赖图）",
+        locks:"角色认知迷雾隔离锁（物理过滤未知秘密与误判）、MVCC 时间切面隔离、幕后世界时钟（GOAP 势力演化）。"},
+      3:{id:3,num:"03",name:"零和博弈推演沙盘",en:"Game Sandbox",sub:"Lane S → Action Lock",store:false,x:630,y:86,
+        desc:"仅在 Lane S 高潮/权谋章按需激活：为各方角色构建内存级情报硬隔离档案，推演最优反制动作后锁定 Action Lock。",
+        inp:"经认知迷雾裁剪的各方私有情报子集（wargame-sandbox）、利益诉求矩阵与当前冲突场景",
+        out:"经 SQLite 预演校验的 Action Lock JSON（锁定各方交互动作、资源代价与信息暴露边界）",
+        locks:"沙箱情报硬隔离（严禁反派读取主角底牌或大纲剧透，根除反派降智）；日常 Lane B 零 Token 自动跳过。"},
+      4:{id:4,num:"04",name:"声纹锁定渲染主笔",en:"Voice Renderer",sub:"Voice Card → Raw Prose",store:false,x:630,y:212,
+        desc:"挂载最小因果光锥包、Action Lock、角色声纹卡与味蕾偏好样本渲染高质感正文，按 Lane S/A/B 弹性路由模型。",
+        inp:"Beat Spec + Context Pack + Action Lock + 角色声纹卡（及 Narrative LSP 打回的 Lxxx 带行号修补切片）",
+        out:"候选章节正文（Raw Prose）与单行 END_STATE 终态回执",
+        locks:"句长方差突发性监控、对白 JS 散度与去名盲测声纹检验（<80% 预警）、硬字数区间门控（2000–8000 字）。"},
+      5:{id:5,num:"05",name:"叙事静态检查器",en:"Narrative LSP",sub:"Unit Assert → Verified AST",store:false,x:380,y:212,
+        desc:"像代码编译器一样对正文与世界内核执行 0-Token 确定性单元测试，红线报错带 Lxxx 行号打回 04 局部重绘。",
+        inp:"候选章节正文、world_rules.json 世界观硬断言与章节契约（改纲模式接收 Event DAG 下游章节集合）",
+        out:"校验通过签发 Verified AST；失败输出行级诊断打回 04；改纲模式输出精确 Broken Asserts 失效清单",
+        locks:"死人禁动、消耗品禁复用、所有权守恒、非负资源、跨章战力跳级上限、空间行程物理耗时、POV 泄密行号扫描。"},
+      6:{id:6,num:"06",name:"状态差分与蝴蝶引擎",en:"Diff & DAG",sub:"END_STATE Diff → Git/MVCC",store:true,x:130,y:212,
+        desc:"对账核验 PlannedDelta/EmergentDelta 并按 GREEN/YELLOW/RED 分级合入事件流；改纲时克隆平行 MVCC 分支并证明零耦合安全章。",
+        inp:"Verified AST 放行正文与双向对账差分，或作者在任意历史章节发起的 Rewrite Anchor 改纲指令",
+        out:"追加写入 events.jsonl 的原子事务补丁，或平行 MVCC 改纲分支 + 蝴蝶效应半径报告 + 多模态伴生资产/防剧透百科",
+        locks:"CI/CD 风险分级自动合入（红灯强阻断）、Event DAG 安全章数学证明、作者味蕾 Diff 自进化沉淀。"}
+    };
+    const FWD_STEPS = [
+      {node:1,edge:"e12",caption:"正向编译 1/6：节点 01 读取细纲、近 15 章 PID 张力波形与伏笔队列，输出 Beat Spec JSON。"},
+      {node:2,edge:"e23",caption:"正向编译 2/6：节点 02 重放 events.jsonl 物化 MVCC 切面并施加三层认知迷雾，组装最小因果光锥 Context Pack。"},
+      {node:3,edge:"e34",caption:"正向编译 3/6：节点 03 在 Lane S 权谋/高潮章启动情报硬隔离零和博弈，产出 Action Lock（Lane B 零耗跳过）。"},
+      {node:4,edge:"e45",caption:"正向编译 4/6：节点 04 依声纹卡与 Action Lock 渲染正文（Raw Prose），并沉淀 END_STATE。"},
+      {node:5,edge:"e56",caption:"正向编译 5/6：节点 05 运行 0-Token 静态单元测试：违规带 Lxxx 行号打回 04 局部重绘，全通过签发 Verified AST。"},
+      {node:6,edge:"e62",caption:"正向编译 6/6：节点 06 完成契约双向对账与风险分级合入，回写 events.jsonl 事务底座并触发伴生资产/百科编译。"}
+    ];
+    const RET_STEPS = [
+      {node:6,edge:"r62",caption:"改纲回溯 1/4：节点 06 定位历史 Rewrite Anchor 锚点，一键克隆 MVCC 平行改纲实验分支（不污染主干）。"},
+      {node:2,edge:"r25",caption:"改纲回溯 2/4：节点 02 沿事件读写因果边构建 Event DAG，计算波及章节并数学证明零耦合安全章。"},
+      {node:5,edge:"r51",caption:"改纲回溯 3/4：节点 05 在平行分支真实重放下游事件并跑全套断言，输出精确 Broken Asserts 断言失效清单。"},
+      {node:1,edge:"r12",caption:"改纲回溯 4/4：节点 01 仅为真正失效的下游章节编译最小改动 Outline Patch（Beat Spec），回灌更新记忆底座。"}
+    ];
+
+    let mode = "fwd", idx = 0, inspected = 1;
+    const modal = document.getElementById("v2-topo-modal");
+    const svg = document.getElementById("v2-svg");
+    const detail = document.getElementById("v2-detail");
+    const liveEl = document.getElementById("v2-live");
+    const btnOpen = document.getElementById("btn-v2-topo");
+    if (!modal || !svg || !btnOpen) return;
+
+    function getState(){ return (window.__WORKSHOP_UI__ && window.__WORKSHOP_UI__.state) || window.__WORKSHOP_INITIAL_STATE__ || {}; }
+    function steps(){ return mode === "fwd" ? FWD_STEPS : RET_STEPS; }
+    function esc(s){ return String(s??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+    function render(){
+      const st = getState(), v2 = st.v2 || {}, w = v2.world || {}, p = v2.pacing || {};
+      const list = steps(), cur = list[idx] || list[0];
+      const activeNode = inspected || cur.node;
+      document.getElementById("v2-step-num").textContent = `${idx + 1} / ${list.length}`;
+      document.getElementById("v2-mode-fwd").classList.toggle("active", mode === "fwd");
+      document.getElementById("v2-mode-ret").classList.toggle("active", mode === "ret");
+
+      const edges = mode === "fwd" ? [
+        {id:"e12",d:"M 222 86 L 286 86",lx:254,ly:58,lbl:"Beat Spec"},
+        {id:"e23",d:"M 472 86 L 536 86",lx:504,ly:58,lbl:"Context Pack"},
+        {id:"e34",d:"M 630 120 L 630 176",lx:630,ly:150,lbl:"Action Lock"},
+        {id:"e45",d:"M 536 212 L 472 212",lx:504,ly:184,lbl:"Raw Prose"},
+        {id:"e54",d:"M 412 246 Q 504 274 596 246",lx:504,ly:272,lbl:"LSP 打回"},
+        {id:"e56",d:"M 286 212 L 222 212",lx:254,ly:244,lbl:"Verified AST"},
+        {id:"e62",d:"M 130 178 Q 130 144 352 144 L 352 122",lx:254,ly:142,lbl:"END_STATE Diff"}
+      ] : [
+        {id:"r62",d:"M 130 178 Q 130 144 352 144 L 352 122",lx:254,ly:142,lbl:"MVCC Branch"},
+        {id:"r25",d:"M 380 120 L 380 176",lx:426,ly:150,lbl:"Event DAG"},
+        {id:"r51",d:"M 355 246 Q 210 274 90 246 L 90 122",lx:225,ly:268,lbl:"Broken Asserts"},
+        {id:"r12",d:"M 222 86 L 286 86",lx:254,ly:58,lbl:"Outline Patch"}
+      ];
+
+      let h = `<defs><marker id="v2arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="rgba(148,168,206,0.55)"/></marker><marker id="v2arrA" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#62b6ff"/></marker></defs>`;
+      for (const e of edges){
+        const isA = e.id === cur.edge || (cur.node === 5 && e.id === "e54");
+        h += `<path class="v2-edge ${isA?'active':''}" d="${e.d}" marker-end="url(#${isA?'v2arrA':'v2arr'})"/>`;
+        const bw = Math.max(76, e.lbl.length * 7.6 + 18);
+        h += `<g transform="translate(${e.lx - bw/2},${e.ly - 11})"><rect width="${bw}" height="20" rx="10" fill="${isA?'rgba(37,99,235,0.28)':'rgba(15,23,42,0.82)'}" stroke="${isA?'#62b6ff':'rgba(148,168,206,0.25)'}" stroke-width="${isA?1.4:1}"/><text x="${bw/2}" y="13.5" text-anchor="middle" font-size="10.5" fill="${isA?'#93c5fd':'#93a1b8'}" class="mono">${esc(e.lbl)}</text></g>`;
+      }
+      for (const k of [1,2,3,4,5,6]){
+        const n = NODES[k];
+        const dim = (mode === "ret" && (k === 3 || k === 4));
+        const isA = k === activeNode;
+        const stroke = isA ? "#62b6ff" : (n.store ? "rgba(226,232,240,0.62)" : "rgba(148,168,206,0.28)");
+        const fill = isA ? "rgba(37,99,235,0.22)" : "rgba(13,19,34,0.88)";
+        h += `<g class="v2-node ${dim?'dim':''}" data-node="${k}" transform="translate(${n.x-92},${n.y-34})">
+          <rect width="184" height="68" rx="34" fill="${fill}" stroke="${stroke}" stroke-width="${isA?2.2:(n.store?1.4:1)}"/>
+          <text x="92" y="29" text-anchor="middle" font-size="13" font-weight="600" fill="${isA?'#edf1f7':'#cbd5e1'}">${esc(n.name)}</text>
+          <text x="92" y="47" text-anchor="middle" font-size="11" fill="${isA?'#93c5fd':'#8b9bb4'}" class="mono">${n.num} · ${esc(n.en)}</text>
+        </g>`;
+      }
+      svg.innerHTML = h;
+      svg.querySelectorAll(".v2-node").forEach(el => el.addEventListener("click", () => {
+        inspected = Number(el.getAttribute("data-node"));
+        const matchIdx = list.findIndex(x => x.node === inspected);
+        if (matchIdx >= 0) idx = matchIdx;
+        render();
+      }));
+
+      const nd = NODES[activeNode];
+      detail.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px">
+          <div><span class="v2-tag">${mode==="fwd"?"正向编译":"改纲回溯"} ${idx+1}/${list.length}</span><strong>${nd.num} · ${esc(nd.name)}</strong> <span class="mono muted">${esc(nd.sub)}</span></div>
+          <span class="v2-tag ${nd.store?'ok':''}">${nd.store?"持久化状态与事务底座":"无状态编译计算"}</span>
+        </div>
+        <div class="muted" style="font-size:12px">${esc(cur.caption)}</div>
+        <div class="v2-grid">
+          <div class="v2-box"><h4>输入载荷 (Input Payload)</h4><p>${esc(nd.inp)}</p></div>
+          <div class="v2-box"><h4>输出产物 (Output Artifact)</h4><p>${esc(nd.out)}</p></div>
+        </div>
+        <div class="v2-box"><h4>核心防崩坏锁机制 (Anti-Collapse Locks)</h4><p>${esc(nd.locks)}</p></div>`;
+
+      const radar = (v2.radar || []).slice(0, 3).map(r => `<span class="v2-tag ${r.state==='CRITICAL_OVERDUE'?'warn':''}">${esc(r.id)}:${esc(r.state)}</span>`).join("") || '<span class="muted">暂无沉寂/逾期伏笔</span>';
+      const pidTag = (p.directives && p.directives.length) ? p.directives.map(d => `<span class="v2-tag warn">${esc(d.code)}</span>`).join("") : '<span class="v2-tag ok">节律平衡</span>';
+      liveEl.innerHTML = `
+        <div class="v2-kv"><span class="muted">世界内核（events.jsonl）</span><b class="mono">${w.enabled ? `${w.events||0} 事件 / ${w.entities||0} 角色` : "未启用 (world-init)"}</b><div class="muted">道具 ${w.items||0} · 事实 ${w.facts||0} · 违规 ${w.violations||0}</div></div>
+        <div class="v2-kv"><span class="muted">分形节奏 PID</span><b class="mono">${p.actual_tension||0} / 目标 ${p.target_tension||50}</b><div style="margin-top:3px">${pidTag}</div></div>
+        <div class="v2-kv"><span class="muted">下章自适应车道</span><b class="mono">Lane ${esc((v2.next_lane||{}).lane||"B")}</b><div class="muted">${esc(((v2.next_lane||{}).reasons||["常规推进"])[0])}</div></div>
+        <div class="v2-kv"><span class="muted">契诃夫之枪雷达</span><div style="margin-top:4px">${radar}</div></div>`;
+    }
+
+    btnOpen.addEventListener("click", () => {
+      const liveNode = (getState().v2 || {}).active_node || 1;
+      mode = "fwd";
+      const mi = FWD_STEPS.findIndex(x => x.node === liveNode);
+      idx = mi >= 0 ? mi : 0;
+      inspected = liveNode;
+      modal.classList.add("open");
+      render();
+    });
+    document.getElementById("v2-close").addEventListener("click", () => modal.classList.remove("open"));
+    modal.addEventListener("click", e => { if (e.target === modal) modal.classList.remove("open"); });
+    document.getElementById("v2-mode-fwd").addEventListener("click", () => { mode = "fwd"; idx = 0; inspected = FWD_STEPS[0].node; render(); });
+    document.getElementById("v2-mode-ret").addEventListener("click", () => { mode = "ret"; idx = 0; inspected = RET_STEPS[0].node; render(); });
+    document.getElementById("v2-prev").addEventListener("click", () => { const l = steps(); idx = (idx - 1 + l.length) % l.length; inspected = l[idx].node; render(); });
+    document.getElementById("v2-next").addEventListener("click", () => { const l = steps(); idx = (idx + 1) % l.length; inspected = l[idx].node; render(); });
+    document.getElementById("v2-sync").addEventListener("click", () => {
+      const liveNode = (getState().v2 || {}).active_node || 1;
+      mode = "fwd";
+      const mi = FWD_STEPS.findIndex(x => x.node === liveNode);
+      idx = mi >= 0 ? mi : 0;
+      inspected = liveNode;
+      render();
+    });
+    setInterval(() => { if (modal.classList.contains("open")) render(); }, 1500);
+  })();</script>
 </body>
 </html>

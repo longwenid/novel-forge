@@ -502,3 +502,422 @@ def analyze_retcon_impact(cfg, target_event_id: str) -> dict:
             for v, c in affected_chapters
         ],
     }
+
+
+# ==============================================================================
+# v2.1 六模块闭环边载荷协议：
+#   01 Beat Spec JSON / 03 Wargame Action Lock / 05 Verified AST / 4-Step MVCC Retcon Loop
+# ==============================================================================
+
+
+def beat_spec_path(cfg, volume: int, chapter: int) -> Path:
+    return cfg.volume_work_dir(volume) / "ctx" / f"beat_spec_ch{int(chapter):03d}.json"
+
+
+def action_lock_path(cfg, volume: int, chapter: int) -> Path:
+    return cfg.volume_work_dir(volume) / "ctx" / f"action_lock_ch{int(chapter):03d}.json"
+
+
+def compile_beat_spec(
+    cfg,
+    volume: int,
+    chapter: int,
+    pov: str = "",
+    present_actors=None,
+    pacing_directives=None,
+    clue_alerts=None,
+    broken_asserts=None,
+    save: bool = False,
+) -> dict:
+    """01 · 节拍与张力规划器：编译标准 Beat Spec JSON（常规正向模式 或 改纲 Outline Patch 模式）。"""
+    import ctx_prose_review
+    import narrative_telemetry as nt
+    from ctx_lib import Outline
+
+    tick = wk.chapter_to_tick(cfg, volume, chapter)
+    pov = str(pov or (cfg.book or {}).get("protagonist") or "").strip()
+    o = Outline(volume, cfg)
+    ch_meta = o.chapters.get(chapter) if (o.ok and chapter in o.chapters) else None
+    ch_title = ch_meta["name"] if ch_meta else f"第{chapter}章"
+    plot_raw = (ch_meta["f"].get("剧情") or "").strip() if ch_meta else ""
+    hook_raw = (ch_meta["f"].get("章末钩子") or "").strip() if ch_meta else ""
+    actors = list(dict.fromkeys([a for a in ([pov] + list(present_actors or (ch_meta["names"] if ch_meta else []))) if str(a).strip()]))
+
+    # Auto-compute recent 15-chapter pacing PID & Chekhov radar if not explicitly supplied
+    if pacing_directives is None:
+        scanned = ctx_prose_review.scan_prose_dir(cfg.prose_dir(volume))
+        prev_chs = sorted(c for c in scanned if max(1, chapter - 15) <= c < chapter)
+        sigs = [dict(nt.measure_chapter_signals(scanned[c]), chapter=c) for c in prev_chs]
+        pid = nt.compute_pacing_pid(sigs, total_chapters=cfg.volume_total_chapters(volume)) if sigs else {"directives": []}
+        pacing_directives = pid.get("directives") or []
+    if clue_alerts is None:
+        clue_alerts = nt.scan_foreshadowing_radar(cfg, tick).get("alerts") if wk.has_world_ledger(cfg) else []
+
+    lane_info = nt.route_chapter_lane(cfg, volume, chapter, pacing_directives, clue_alerts)
+    min_c = int((cfg.style or {}).get("prose_chars_min", 2000))
+    max_c = int((cfg.style or {}).get("prose_chars_max", 8000))
+    target_c = min(max_c, max(min_c, 4200 if lane_info["lane"] == "S" else (3400 if lane_info["lane"] == "A" else 3000)))
+
+    mode = "retcon" if broken_asserts else "forward"
+    need_decomp = any(d.get("code") == "FORCE_DECOMPRESSION" for d in pacing_directives)
+    need_escalate = any(d.get("code") == "MANDATE_ESCALATION_OR_PAYOFF" for d in pacing_directives)
+    echoes = [c for c in (clue_alerts or []) if c.get("state") in ("NEEDS_SUBTLE_ECHO", "CRITICAL_OVERDUE") or c.get("level") in ("NEEDS_SUBTLE_ECHO", "CRITICAL_OVERDUE")]
+
+    # Split chapter into 4 structured dramatic beats with explicit per-beat char budgets
+    b1_budget = int(target_c * 0.22)
+    b2_budget = int(target_c * 0.30)
+    b3_budget = int(target_c * 0.28)
+    b4_budget = max(400, target_c - b1_budget - b2_budget - b3_budget)
+
+    beats = [
+        {
+            "seq": 1,
+            "role": "日常缓冲切入" if need_decomp else "起手冲突与场景锚定",
+            "max_chars": b1_budget,
+            "objective": f"以动作/感官切入（禁裸日期），落实细纲前半：{plot_raw[:90] or '建立当下处境与人物动机'}",
+            "locks": ["首段禁裸日期", f"严格锁死 POV={pov}"],
+        },
+        {
+            "seq": 2,
+            "role": "改纲断言修补节拍" if mode == "retcon" else ("信息博弈与阻力升级" if not need_decomp else "人物私下对话与线索盘点"),
+            "max_chars": b2_budget,
+            "objective": (
+                "修复失效断言：" + "；".join(str(x.get("violation", x))[:80] for x in (broken_asserts or [])[:3])
+                if mode == "retcon"
+                else (plot_raw[90:200] or "推进核心冲突，呈现具体代价与信息差博弈")
+            ),
+            "locks": ["不泄露 POV 未知秘密", "人物对白贴合声纹卡"],
+        },
+        {
+            "seq": 3,
+            "role": "高潮反转/兑现爽点" if need_escalate else "局部转折与伏笔微回响",
+            "max_chars": b3_budget,
+            "objective": (
+                (plot_raw[200:320] or "制造局面反转或情感落点")
+                + (f"；插入微回响：{echoes[0]['id']}({echoes[0]['summary']})" if echoes else "")
+            ),
+            "locks": [f"微回响注入:{echoes[0]['id']}" for _ in range(1) if echoes] + ["句长突发性拉开反差"],
+        },
+        {
+            "seq": 4,
+            "role": "收束与章末钩子落地",
+            "max_chars": b4_budget,
+            "objective": f"完成本章闭环并在末段逐字落位章末钩子：{hook_raw or '留出悬念或未决动作'}",
+            "locks": ["严禁抢写下章预告", "逐字落位章末钩子"] if hook_raw else ["严禁抢写下章预告"],
+        },
+    ]
+
+    spec = {
+        "schema": "novel-forge.beat_spec.v1",
+        "mode": mode,
+        "volume": volume,
+        "chapter": chapter,
+        "tick": tick,
+        "title": ch_title,
+        "pov": pov,
+        "present_actors": actors,
+        "lane": lane_info["lane"],
+        "lane_routing": lane_info,
+        "char_budget": {"min": min_c, "max": max_c, "target": target_c},
+        "beats": beats,
+        "anti_collapse_locks": {
+            "fatigue_damper_active": need_decomp,
+            "escalation_mandate_active": need_escalate,
+            "pacing_directives": pacing_directives,
+            "mandatory_subtle_echoes": echoes[:3],
+            "broken_asserts_to_repair": list(broken_asserts or []),
+        },
+    }
+    if save:
+        p = beat_spec_path(cfg, volume, chapter)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        spec["saved_to"] = cfg.rel_posix(p)
+    return spec
+
+
+def compile_wargame_sandbox(
+    cfg,
+    volume: int,
+    chapter: int,
+    actors: list,
+    conflict_scene: str = "",
+    stakes_map: dict = None,
+) -> dict:
+    """03 · 零和博弈推演沙盘：按角色内存级硬隔离私有情报子集（严禁反派读取主角底牌/大纲剧透）。"""
+    tick = wk.chapter_to_tick(cfg, volume, chapter)
+    conn, _, _ = wk.materialize(cfg, up_to_tick=max(0, tick - 1))
+    stakes_map = stakes_map or {}
+    dossiers = {}
+
+    for raw_actor in actors:
+        actor = str(raw_actor).strip()
+        if not actor:
+            continue
+        row = conn.execute(
+            "SELECT id, name, alive, location, power_tier, resources_json, injuries_json, status_json FROM entities WHERE id=? OR name=?",
+            (actor, actor),
+        ).fetchone()
+        ent_id = row[0] if row else actor
+        inv = [
+            {"id": ir[0], "name": ir[1], "durability": ir[2]}
+            for ir in conn.execute("SELECT id, name, durability FROM items WHERE owner=? AND consumed=0 ORDER BY id", (ent_id,)).fetchall()
+        ]
+        epi = wk.query_epistemic_view(conn, ent_id)
+        # HARD ISOLATION: Only known + suspected + actor's own believed_value for false beliefs!
+        # NEVER include forbidden_secrets, ground truth of false beliefs, or other actors' inventory/secrets!
+        private_knowledge = (
+            [{"fact_id": x["fact_id"], "info": x["summary"], "certainty": "known"} for x in epi["known"]]
+            + [{"fact_id": x["fact_id"], "info": x["summary"], "certainty": "suspected"} for x in epi["suspected"]]
+            + [{"fact_id": x["fact_id"], "info": x["believed_value"] or x["summary"], "certainty": "assumed_true"} for x in epi["false_beliefs"]]
+        )
+        rels = [
+            {"target": r[0], "score": r[1], "label": r[2]}
+            for r in conn.execute("SELECT dst, score, label FROM relations WHERE src=? ORDER BY dst", (ent_id,)).fetchall()
+        ]
+        dossiers[ent_id] = {
+            "actor": ent_id,
+            "alive": bool(row[2]) if row else True,
+            "location": row[3] if row else "",
+            "power_tier": row[4] if row else 0,
+            "resources": json.loads(row[5]) if row else {},
+            "injuries": json.loads(row[6]) if row else [],
+            "inventory": inv,
+            "relations": rels,
+            "private_knowledge": private_knowledge,
+            "stake_and_goal": str(stakes_map.get(ent_id) or stakes_map.get(actor) or "在当前有限情报下争取己方最大利益"),
+            "isolation_guarantee": "HARD_EPISTEMIC_ISOLATED",
+        }
+    conn.close()
+
+    return {
+        "schema": "novel-forge.wargame_sandbox.v1",
+        "volume": volume,
+        "chapter": chapter,
+        "tick": tick,
+        "conflict_scene": conflict_scene,
+        "actors": list(dossiers.keys()),
+        "isolated_dossiers": dossiers,
+        "expected_output_schema": {
+            "locked_actions": [{"actor": "str", "action": "str", "cost": "str", "info_exposed": ["fact_id"]}],
+            "info_exposure_boundaries": ["不得提前暴露的底牌说明"],
+            "planned_events": ["遵循 world_kernel 事件格式的原子事务列表"],
+        },
+    }
+
+
+def validate_and_save_action_lock(cfg, volume: int, chapter: int, lock_spec: dict, save: bool = True) -> dict:
+    """校验并落盘 03→04 Action Lock JSON（纳什均衡剧情定稿指令，0-Token 预演不变量）。"""
+    tick = wk.chapter_to_tick(cfg, volume, chapter)
+    planned_evs = list(lock_spec.get("planned_events") or [])
+    dry = dry_run_contract(cfg, {
+        "volume": volume,
+        "chapter": chapter,
+        "tick": tick,
+        "pov": lock_spec.get("pov") or (cfg.book or {}).get("protagonist") or "",
+        "require": lock_spec.get("require") or [],
+        "ensure": planned_evs,
+    })
+    res = {
+        "schema": "novel-forge.action_lock.v1",
+        "ok": dry["ok"],
+        "volume": volume,
+        "chapter": chapter,
+        "tick": tick,
+        "locked_actions": list(lock_spec.get("locked_actions") or []),
+        "info_exposure_boundaries": list(lock_spec.get("info_exposure_boundaries") or []),
+        "planned_events": planned_evs,
+        "violations": dry["violations"],
+        "risk_level": dry["risk_level"],
+    }
+    if save and dry["ok"]:
+        p = action_lock_path(cfg, volume, chapter)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        res["saved_to"] = cfg.rel_posix(p)
+    return res
+
+
+def format_action_lock_markdown(lock_data: dict) -> str:
+    """将落盘的 Action Lock 转为紧致 Markdown 块供主笔强制遵从。"""
+    lines = [f"> **Action Lock 博弈定稿指令（风险={lock_data.get('risk_level', 'GREEN')}｜主笔必须严格执行以下交互与代价边界）**"]
+    for i, act in enumerate(lock_data.get("locked_actions") or [], 1):
+        if isinstance(act, dict):
+            cost = f"（代价：{act['cost']}）" if act.get("cost") else ""
+            lines.append(f"- 动作 {i} · `{act.get('actor', '')}`：{act.get('action', '')}{cost}")
+        else:
+            lines.append(f"- 动作 {i}：{act}")
+    for b in (lock_data.get("info_exposure_boundaries") or []):
+        lines.append(f"- 信息暴露红线：{b}")
+    return "\n".join(lines)
+
+
+def emit_verified_ast(cfg, volume: int, chapter: int, prose_path, contract: dict = None) -> dict:
+    """05 · 叙事静态检查器（Narrative LSP）：输出 LSP 行级诊断或放行标准化 Verified AST。"""
+    import narrative_telemetry as nt
+    import prose_guards
+
+    p = Path(prose_path)
+    if not p.exists():
+        return {"verified": False, "route": "LSP_REJECT_TO_04", "diagnostics": [{"line": 1, "severity": "error", "code": "MISSING_FILE", "message": f"找不到正文：{p}"}], "ast": None}
+
+    raw = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    lines = raw.splitlines()
+    title = lines[0].lstrip("#").strip() if lines and lines[0].startswith("#") else f"第 {chapter} 章"
+
+    diagnostics = []
+    guard_cfg = prose_guards.load_guard_config(cfg, volume)
+    g_issues, _ = prose_guards.run_guards(lines, chapter, guard_cfg)
+    for gi in g_issues:
+        m = re.match(r"^L0*(\d+):\s*(.*)$", gi)
+        diagnostics.append({"line": int(m.group(1)) if m else 1, "severity": "error", "code": "PROSE_GUARD", "message": m.group(2) if m else gi})
+
+    rec = None
+    if contract:
+        rec = reconcile_prose_contract(cfg, p, contract)
+        for err in rec.get("errors") or []:
+            m = re.match(r"^L0*(\d+):\s*(.*)$", err)
+            code = "EPISTEMIC_LEAK" if "EPISTEMIC_LEAK" in err else "CONTRACT_UNFULFILLED"
+            diagnostics.append({"line": int(m.group(1)) if m else 1, "severity": "error", "code": code, "message": m.group(2) if m else err})
+
+    sig = nt.measure_chapter_signals(p)
+    min_c = int((cfg.style or {}).get("prose_chars_min", 2000))
+    max_c = int((cfg.style or {}).get("prose_chars_max", 8000))
+    if bool((cfg.style or {}).get("enforce_prose_chars", True)) and not (min_c <= sig["chars"] <= max_c):
+        diagnostics.append({"line": 1, "severity": "error", "code": "WORD_COUNT_GATE", "message": f"净字数 {sig['chars']} 超出 [{min_c}, {max_c}] 区间"})
+
+    has_error = any(d["severity"] == "error" for d in diagnostics)
+    if has_error:
+        return {
+            "schema": "novel-forge.lsp_result.v1",
+            "verified": False,
+            "route": "LSP_REJECT_TO_04",
+            "diagnostics": diagnostics,
+            "ast": None,
+        }
+
+    return {
+        "schema": "novel-forge.verified_ast.v1",
+        "verified": True,
+        "route": "FORWARD_TO_06_DIFF_COMMIT",
+        "diagnostics": diagnostics,
+        "ast": {
+            "volume": volume,
+            "chapter": chapter,
+            "tick": wk.chapter_to_tick(cfg, volume, chapter),
+            "title": title,
+            "chars": sig["chars"],
+            "paragraphs": sig["paragraphs"],
+            "pacing_vector": sig["vector"],
+            "contract_fulfilled": rec.get("fulfilled", []) if rec else [],
+            "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24],
+        },
+    }
+
+
+def simulate_retcon_branch(
+    cfg,
+    anchor_event_id: str,
+    replacement_event: dict = None,
+    delete_anchor: bool = False,
+    export_branch_path=None,
+) -> dict:
+    """四步改纲蝴蝶效应重构闭环（0-Token）：
+      Step 1 (06→02 MVCC Branch)：克隆平行事件分支，在 Rewrite Anchor 替换/删除而不污染主干；
+      Step 2 (02→05 Event DAG)：计算因果依赖波及范围与零耦合安全章；
+      Step 3 (05→01 Broken Asserts)：在平行分支真实重放下游事件并跑全套 Narrative LSP 断言，精准分离“真正崩溃章”与“仅关联但仍合法章”；
+      Step 4 (01→02 Outline Patch)：仅为 Broken Asserts 章节自动编译最小改动 Beat Spec 修补单。
+    """
+    orig_events = wk.load_events(cfg)
+    anchor_idx = next((i for i, e in enumerate(orig_events) if str(e.get("event_id")) == anchor_event_id), None)
+    if anchor_idx is None:
+        return {"ok": False, "error": f"找不到 Rewrite Anchor 事件：{anchor_event_id}"}
+
+    anchor_ev = orig_events[anchor_idx]
+
+    # Step 1: Clone MVCC parallel branch in memory
+    branch_events = []
+    for i, ev in enumerate(orig_events):
+        if i == anchor_idx:
+            if delete_anchor:
+                continue
+            if replacement_event is not None:
+                rep = dict(anchor_ev)
+                rep.update(replacement_event)
+                rep["event_id"] = anchor_event_id
+                rep["source"] = "retcon"
+                branch_events.append(rep)
+            else:
+                branch_events.append(dict(ev))
+        else:
+            branch_events.append(dict(ev))
+
+    exported_to = None
+    if export_branch_path:
+        bp = Path(export_branch_path)
+        if not bp.is_absolute():
+            bp = cfg.root / bp
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        bp.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in branch_events) + "\n", encoding="utf-8", newline="\n")
+        exported_to = cfg.rel_posix(bp)
+
+    # Step 2: Event DAG static analysis on original timeline
+    dag_info = analyze_retcon_impact(cfg, anchor_event_id)
+
+    # Step 3: Replay parallel branch through Narrative LSP (SQLite + World Invariants) to capture exact Broken Asserts
+    import sqlite3
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(wk.SCHEMA_SQL)
+    rules = wk.load_world_rules(cfg)
+    broken_asserts = []
+    for ev in branch_events:
+        vs = wk.apply_event_to_db(conn, ev, rules)
+        for vmsg in vs:
+            broken_asserts.append({
+                "event_id": ev.get("event_id"),
+                "volume": int(ev.get("volume", 1)),
+                "chapter": int(ev.get("chapter", 0)),
+                "tick": int(ev.get("tick", 0)),
+                "violation": vmsg,
+            })
+    conn.close()
+
+    broken_by_ch = {}
+    for ba in broken_asserts:
+        broken_by_ch.setdefault((ba["volume"], ba["chapter"]), []).append(ba)
+
+    # Step 4: Compile Outline Patch (Beat Spec in retcon mode) ONLY for truly broken downstream chapters
+    outline_patches = []
+    for (v_num, c_num), ch_asserts in sorted(broken_by_ch.items()):
+        if c_num <= 0:
+            continue
+        bs = compile_beat_spec(cfg, v_num, c_num, broken_asserts=ch_asserts, save=False)
+        outline_patches.append({
+            "volume": v_num,
+            "chapter": c_num,
+            "broken_count": len(ch_asserts),
+            "broken_asserts": ch_asserts,
+            "beat_spec_patch": bs,
+        })
+
+    broken_ch_set = {(v, c) for v, c in broken_by_ch if c > 0}
+    dag_aff_set = {(c["volume"], c["chapter"]) for c in dag_info.get("affected_chapters") or []}
+    soft_review_chs = sorted(dag_aff_set - broken_ch_set)
+
+    return {
+        "schema": "novel-forge.retcon_branch.v1",
+        "ok": True,
+        "mode": "retcon_4step",
+        "anchor_event": anchor_ev,
+        "operation": "delete" if delete_anchor else ("replace" if replacement_event is not None else "inspect"),
+        "mvcc_branch": {"event_count": len(branch_events), "exported_to": exported_to},
+        "event_dag": {
+            "affected_chapters": dag_info.get("affected_chapters", []),
+            "proven_safe_chapters": dag_info.get("proven_safe_chapters", []),
+            "blast_radius_ratio": dag_info.get("blast_radius_ratio", 0.0),
+        },
+        "broken_asserts": broken_asserts,
+        "broken_chapters": [{"volume": v, "chapter": c} for v, c in sorted(broken_ch_set)],
+        "soft_review_chapters": [{"volume": v, "chapter": c} for v, c in soft_review_chs],
+        "outline_patches": outline_patches,
+    }

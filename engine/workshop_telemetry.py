@@ -27,6 +27,8 @@ sys.path.insert(0, str(ENGINE_DIR))
 from config_loader import BookConfig, load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline  # noqa: E402
 import ctx_prose_review  # noqa: E402
+import narrative_telemetry as nt  # noqa: E402
+import world_kernel as wk  # noqa: E402
 
 SCHEMA_VERSION = 1
 TRADITIONAL_BASELINE_TOKENS_PER_CHAPTER = 480000  # 传统整卷反复喂入上下文均章基准估算
@@ -370,7 +372,90 @@ def scan_project_state(cfg: BookConfig, existing: dict = None) -> dict:
             st["server_url"] = sm.get("url", "")
         except Exception:
             pass
+    st["v2"] = _collect_v2_telemetry(cfg, st)
     return st
+
+
+def _map_active_v2_node(st: dict) -> int:
+    run = st.get("active_run") or {}
+    ph = str(run.get("current_phase") or "")
+    if any(k in ph for k in ("台账", "发布", "完本", "差分", "蝴蝶")):
+        return 6
+    if any(k in ph for k in ("门", "审稿", "质检", "复核", "LSP")):
+        return 5
+    if any(k in ph for k in ("写稿", "精写", "修订", "渲染")):
+        return 4
+    if any(k in ph for k in ("博弈", "沙盘")):
+        return 3
+    if any(k in ph for k in ("章包", "光锥", "打包", "记忆")):
+        return 2
+    return 1
+
+
+def _collect_v2_telemetry(cfg: BookConfig, st: dict) -> dict:
+    """0-Token 收集 v2 事件溯源内核、分形节奏 PID 与伏笔半衰期雷达快照。"""
+    has_ledger = wk.has_world_ledger(cfg)
+    world_info = {
+        "enabled": has_ledger,
+        "events": 0, "entities": 0, "items": 0, "facts": 0,
+        "foreshadow_open": 0, "factions": 0, "violations": 0, "violations_sample": [],
+    }
+    radar_alerts = []
+    latest_vol = int((st.get("active_run") or {}).get("volume") or 1)
+    latest_ch = max(1, int((st.get("active_run") or {}).get("chapter") or 1))
+
+    if has_ledger:
+        try:
+            evs = wk.load_events(cfg)
+            conn, viols, _ = wk.materialize(cfg)
+            snap = wk.snapshot_dict(conn)
+            conn.close()
+            world_info.update({
+                "events": len(evs),
+                "entities": len(snap.get("entities") or {}),
+                "items": len(snap.get("items") or {}),
+                "facts": len(snap.get("facts") or {}),
+                "foreshadow_open": sum(1 for f in (snap.get("foreshadowing") or []) if f.get("status") == "OPEN"),
+                "factions": len(snap.get("factions") or []),
+                "violations": len(viols),
+                "violations_sample": viols[:5],
+            })
+            cur_tick = max([int(e.get("tick", 0)) for e in evs] + [wk.chapter_to_tick(cfg, latest_vol, latest_ch)])
+            radar_alerts = nt.scan_foreshadowing_radar(cfg, cur_tick).get("alerts") or []
+        except Exception:
+            pass
+
+    # Sample up to last 15 prose chapters in active volume for live tension waveform
+    tension_curve = []
+    pid_info = {"status": "NO_DATA", "actual_tension": 0, "target_tension": 50, "directives": []}
+    next_lane = {"lane": "B", "reasons": ["常规推进"]}
+    try:
+        scanned = ctx_prose_review.scan_prose_dir(cfg.prose_dir(latest_vol))
+        chs = sorted(scanned.keys())[-15:]
+        if chs:
+            sigs = [dict(nt.measure_chapter_signals(scanned[c]), chapter=c) for c in chs]
+            tension_curve = [
+                {"ch": s["chapter"], "tension": s["vector"]["tension"], "breathing": s["vector"]["breathing_room"], "hook": s["vector"]["hook_intensity"]}
+                for s in sigs
+            ]
+            pid_info = nt.compute_pacing_pid(sigs, total_chapters=cfg.volume_total_chapters(latest_vol))
+            next_lane = nt.route_chapter_lane(cfg, latest_vol, chs[-1] + 1, pid_info.get("directives"), radar_alerts)
+    except Exception:
+        pass
+
+    return {
+        "active_node": _map_active_v2_node(st),
+        "world": world_info,
+        "pacing": {
+            "status": pid_info.get("status", "NO_DATA"),
+            "actual_tension": pid_info.get("actual_tension", 0),
+            "target_tension": pid_info.get("target_tension", 50),
+            "directives": pid_info.get("directives") or [],
+            "tension_curve": tension_curve,
+        },
+        "radar": radar_alerts[:6],
+        "next_lane": next_lane,
+    }
 
 
 def _recompute_token_derived(st: dict):
@@ -534,6 +619,22 @@ def build_demo_state() -> dict:
         {"ts": now_hms(), "level": "ok", "phase": "按需章包", "message": "卷二 ch004 命中增量缓存（11,600 字，含上章末 4 段衔接窗）", "tokens_delta": 0},
         {"ts": now_hms(), "level": "ok", "phase": "机械门", "message": "卷二 ch003 机械门清零｜审稿通过（0 必改｜29.2k tok）", "tokens_delta": 29200},
     ]
+    st["v2"] = {
+        "active_node": 4,
+        "world": {"enabled": True, "events": 86, "entities": 14, "items": 19, "facts": 23, "foreshadow_open": 7, "factions": 3, "violations": 0, "violations_sample": []},
+        "pacing": {
+            "status": "BALANCED",
+            "actual_tension": 64.5,
+            "target_tension": 62.0,
+            "directives": [],
+            "tension_curve": [{"ch": i, "tension": 42 + ((i * 19) % 46), "breathing": 58 - ((i * 13) % 30), "hook": 55 + ((i * 11) % 35)} for i in range(1, 13)],
+        },
+        "radar": [
+            {"id": "C_04", "summary": "港口旧账本缺页暗线", "state": "NEEDS_SUBTLE_ECHO", "heat": 0.29, "age_since_echo": 24},
+            {"id": "S_11", "summary": "副官密信封蜡纹样", "state": "WINDOW_OPEN", "heat": 0.62, "age_since_echo": 8},
+        ],
+        "next_lane": {"lane": "A", "reasons": ["幕末转折章"]},
+    }
     return st
 
 

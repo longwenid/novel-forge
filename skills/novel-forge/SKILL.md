@@ -8,7 +8,7 @@ description: >-
 
 # Novel Forge
 
-- 入口：`engine/ctx.py --help`（配置真源：`engine/config_loader.py` + `ctx.py validate-config`）；端到端总流水线：`workflows/book_pipeline.py`（大纲质检→细纲质检→正文撰写→完本整体质检→发布正式版 `ctx.py publish`）；v2 世界内核与控制论：`ctx.py world-init|world-state|world-event|world-tick|retcon-impact|pacing|voice-test|economy-sim|taste-mine|wiki|companion`。Windows 统一用 `python -X utf8`。
+- 入口：`engine/ctx.py --help`（配置真源：`engine/config_loader.py` + `ctx.py validate-config`）；端到端总流水线：`workflows/book_pipeline.py`（大纲质检→细纲质检→正文撰写→完本整体质检→发布正式版 `ctx.py publish`）；v2 世界内核与六模块闭环：`ctx.py world-init|world-state|world-event|world-tick|beat-spec|wargame|lsp-verify|retcon-impact|retcon-branch|pacing|voice-test|economy-sim|taste-mine|wiki|companion`。Windows 统一用 `python -X utf8`。
 - 不可由代码替代的判断与边界：
   1. 写手与审稿员只读按需包（`ctx/*.md`），改稿仅用 `edit_file` 局部替换，不整章重写。
   2. 不使用跨题材 AI 腔黑名单；文风漂移以 `ctx.py style-drift` 为提示，文学判断归审稿与作者。

@@ -517,6 +517,89 @@ def test_v2_living_artifacts_and_release_integration():
         assert r_blk.returncode != 0 and not blk["published"] and any("世界内核不变量" in b for b in blk["blockers"]), blk
 
 
+def test_v21_six_node_loop_and_retcon_branch():
+    """v2.1 六模块全边载荷与四步改纲闭环测试：Beat Spec、零和博弈硬隔离 Action Lock、Verified AST、平行 MVCC 分支 Broken Asserts + Outline Patch 与看板 v2 遥测。"""
+    import narrative_compiler as nc
+    import workshop_telemetry as wt
+    import world_kernel as wk
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="弈局编年", protagonist="林舟", volumes=1, acts=1, chapters_per_act=10)
+        root = Path(root)
+        cfg = config_loader.load_config(str(root))
+        ol = root / "outlines" / "第一卷细纲.md"
+        ol.parent.mkdir(parents=True, exist_ok=True)
+        ol.write_text(
+            "# 第一卷细纲\n\n"
+            "### 第 2 章《暗弈》\n- **时间地点**：2025-01-02，旧码头\n- **在场人物**：林舟、反派甲\n"
+            "- **剧情**：林舟与反派甲在雾中周旋。\n- **线索**：—\n- **人物状态**：戒备。\n- **章末钩子**：火光骤亮。\n",
+            encoding="utf-8",
+        )
+        wk.init_world_ledger(cfg)
+        wk.append_events(cfg, [
+            {"event_id": "E00010", "tick": 1, "volume": 1, "chapter": 1, "type": "ITEM_UPSERT", "actor": "林舟", "target": "密钥", "payload": {"id": "密钥", "name": "密钥", "owner": "林舟"}},
+            {"event_id": "E00011", "tick": 1, "volume": 1, "chapter": 1, "type": "ITEM_UPSERT", "actor": "林舟", "target": "暗器玄针", "payload": {"id": "暗器玄针", "name": "暗器玄针", "owner": "林舟"}},
+            {"event_id": "E00012", "tick": 1, "volume": 1, "chapter": 1, "type": "ENTITY_UPSERT", "actor": "反派甲", "payload": {"id": "反派甲", "name": "反派甲", "location": "旧码头", "power_tier": 2}},
+            {"event_id": "E00013", "tick": 1, "volume": 1, "chapter": 1, "type": "FACT_ASSERT", "target": "F_TRUMP", "payload": {"fact_id": "F_TRUMP", "summary": "林舟暗藏援兵在钟楼", "known_by": ["林舟"], "leak_keywords": ["钟楼暗藏援兵"]}},
+            {"event_id": "E00014", "tick": 1, "volume": 1, "chapter": 1, "type": "BELIEF_SET", "actor": "反派甲", "target": "F_TRUMP", "payload": {"fact_id": "F_TRUMP", "state": "BELIEVES_FALSE", "believed_value": "反派甲以为林舟孤立无援"}},
+            {"event_id": "E00015", "tick": 6, "volume": 1, "chapter": 6, "type": "ENTITY_UPSERT", "actor": "茶馆老翁", "payload": {"id": "茶馆老翁", "name": "茶馆老翁", "location": "南街"}},
+            {"event_id": "E00016", "tick": 9, "volume": 1, "chapter": 9, "type": "ITEM_CONSUME", "actor": "林舟", "target": "密钥", "payload": {"item_id": "密钥", "owner": "林舟"}, "depends_on": ["E00010"]},
+        ])
+
+        # 1. 01 Beat Spec JSON compilation & save
+        bs = nc.compile_beat_spec(cfg, 1, 2, pov="林舟", save=True)
+        assert bs["schema"] == "novel-forge.beat_spec.v1" and len(bs["beats"]) == 4 and bs["char_budget"]["min"] == 2000
+        assert (root / bs["saved_to"]).exists()
+
+        # 2. 03 Wargame Sandbox HARD EPISTEMIC ISOLATION: antagonist dossier MUST NOT leak protagonist's secret fact or secret weapon!
+        wg = nc.compile_wargame_sandbox(cfg, 1, 2, ["林舟", "反派甲"], conflict_scene="旧码头试探")
+        antag_json = json.dumps(wg["isolated_dossiers"]["反派甲"], ensure_ascii=False)
+        assert "林舟暗藏援兵在钟楼" not in antag_json and "暗器玄针" not in antag_json, antag_json
+        assert "反派甲以为林舟孤立无援" in antag_json
+
+        # Validate & save Action Lock -> auto-injected into ctx.py chapter pack!
+        al = nc.validate_and_save_action_lock(cfg, 1, 2, {
+            "pov": "林舟",
+            "locked_actions": [{"actor": "反派甲", "action": "试探索要密钥", "cost": "暴露三名暗哨"}],
+            "info_exposure_boundaries": ["林舟本章不得动用钟楼援兵"],
+            "planned_events": [{"type": "STATE_SET", "actor": "反派甲", "target": "反派甲", "payload": {"key": "试探完成", "value": True}}],
+        }, save=True)
+        assert al["ok"] and (root / al["saved_to"]).exists(), al
+        r_pack = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "chapter", "--project", str(root), "--volume", "1", "--chapter", "2", "--force"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        assert r_pack.returncode == 0, r_pack.stdout.decode("utf-8", "replace")
+        pack_txt = (root / "work/vol1/ctx/ch002.md").read_text(encoding="utf-8")
+        assert "Action Lock" in pack_txt and "Beat Spec" in pack_txt and "试探索要密钥" in pack_txt
+
+        # 3. 05 Narrative LSP -> Reject vs Verified AST
+        p_short = root / "ch2_bad.md"
+        p_short.write_text("# 第 2 章 暗弈\n\n太短。\n", encoding="utf-8")
+        r_rej = nc.emit_verified_ast(cfg, 1, 2, p_short)
+        assert not r_rej["verified"] and r_rej["route"] == "LSP_REJECT_TO_04", r_rej
+
+        p_ok = root / "ch2_ok.md"
+        p_ok.write_text("# 第 2 章 暗弈\n\n" + ("雾气漫过码头木桩，反派甲缓步逼近试探。" * 140) + "\n\n火光骤亮。\n", encoding="utf-8")
+        r_ast = nc.emit_verified_ast(cfg, 1, 2, p_ok)
+        assert r_ast["verified"] and r_ast["route"] == "FORWARD_TO_06_DIFF_COMMIT" and len(r_ast["ast"]["sha256"]) == 24, r_ast
+
+        # 4. Full 4-Step Reverse MVCC Retcon Loop (delete E00010 in parallel branch -> Ch 9 breaks with UNKNOWN_ITEM -> Outline Patch emitted -> Ch 6 proven safe -> main ledger untouched!)
+        orig_count = len(wk.load_events(cfg))
+        rb = nc.simulate_retcon_branch(cfg, "E00010", delete_anchor=True, export_branch_path="ledger/branches/alt_no_key.jsonl")
+        assert rb["ok"] and len(wk.load_events(cfg)) == orig_count, "主干事件流严禁被平行改纲模拟污染"
+        assert (root / rb["mvcc_branch"]["exported_to"]).exists()
+        assert any(b["chapter"] == 9 and "UNKNOWN_ITEM" in b["violation"] for b in rb["broken_asserts"]), rb
+        assert any(p["chapter"] == 9 and p["beat_spec_patch"]["mode"] == "retcon" for p in rb["outline_patches"]), rb
+        assert any(s["chapter"] == 6 for s in rb["event_dag"]["proven_safe_chapters"]), rb
+
+        # 5. Workshop dashboard live v2 telemetry & offline zero-CDN dual-mode topology asset check
+        _, st = wt.load_or_scan_state(str(root))
+        assert st["v2"]["world"]["enabled"] is True and st["v2"]["world"]["events"] >= 7, st["v2"]
+        dash_html = (PLUGIN_ROOT / "assets" / "workshop-dashboard.html").read_text(encoding="utf-8")
+        for marker in ("btn-v2-topo", "v2-mode-ret", "Broken Asserts", "Action Lock", "Verified AST", "Outline Patch"):
+            assert marker in dash_html, f"看板缺失 v2.1 拓扑标记：{marker}"
+
+
 def main():
     tests = [
         test_python_compile,
@@ -530,6 +613,7 @@ def main():
         test_v2_contract_compiler_and_retcon_dag,
         test_v2_narrative_control_theory,
         test_v2_living_artifacts_and_release_integration,
+        test_v21_six_node_loop_and_retcon_branch,
     ]
     for fn in tests:
         fn()

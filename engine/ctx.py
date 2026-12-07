@@ -145,6 +145,30 @@ def build_chapters(ctx, lo, hi, include_prev_tail=True):
         )
         prev_tail_block = "\n\n### 世界内核因果光锥与认知迷雾（0-Token MVCC）\n\n" + lc["markdown"] + prev_tail_block
 
+    # v2.1 零和博弈 Action Lock 与 Beat Spec 自动注入（若已预演落盘）
+    al_p = nc.action_lock_path(cfg, V, lo)
+    if al_p.exists():
+        try:
+            al_data = json.loads(al_p.read_text(encoding="utf-8"))
+            prev_tail_block = "\n\n### 零和博弈 Action Lock（必遵动作与暴露边界）\n\n" + nc.format_action_lock_markdown(al_data) + prev_tail_block
+        except Exception:
+            pass
+    bs_p = nc.beat_spec_path(cfg, V, lo)
+    if bs_p.exists():
+        try:
+            bs_data = json.loads(bs_p.read_text(encoding="utf-8"))
+            blines = [
+                f"- 节拍 {b['seq']} [{b['role']}]（上限 {b['max_chars']} 字）：{b['objective']}"
+                for b in (bs_data.get("beats") or [])
+            ]
+            if blines:
+                prev_tail_block = (
+                    f"\n\n### 单章节拍规约 Beat Spec（Lane {bs_data.get('lane', 'B')}｜模式={bs_data.get('mode', 'forward')}）\n\n"
+                    + "\n".join(blines)
+                ) + prev_tail_block
+        except Exception:
+            pass
+
     # 下章预告 Lookahead（仅作章末钩子衔接参考，严禁提前写出下章正文）
     outline_body = "\n\n".join(ch["raw"] for ch in chs)
     if cfg.budget.get("include_lookahead", True) and (hi + 1) in o.chapters:
@@ -245,6 +269,9 @@ def cmd_chapter(a, cfg):
         deps.extend(sorted(wk.events_dir(cfg).glob("*.jsonl")))
         if wk.world_rules_path(cfg).exists():
             deps.append(wk.world_rules_path(cfg))
+    for opt_p in (nc.action_lock_path(cfg, a.volume, lo), nc.beat_spec_path(cfg, a.volume, lo)):
+        if opt_p.exists():
+            deps.append(opt_p)
     ckey = cfg.cache_key("chapter", deps, extra=f"v={a.volume}:{lo}-{hi}:pt={not a.no_prev_tail}:la={cfg.budget.get('include_lookahead', True)}")
     if not a.force and not a.stdout and cfg.cache_hit(path, ckey):
         text = path.read_text(encoding="utf-8")
@@ -725,6 +752,39 @@ def cmd_companion(a, cfg):
     out(json.dumps(res, ensure_ascii=False, indent=1) if a.json else f"多模态伴生资产已导出：{res['output_path']}（在场视觉卡 {len(res['visual_cast_state'])}，对白 {res['dialogue_cues_count']} 句）")
 
 
+def cmd_beat_spec(a, cfg):
+    broken = json.loads(Path(a.broken_asserts).read_text(encoding="utf-8")) if a.broken_asserts else None
+    res = nc.compile_beat_spec(cfg, a.volume, a.chapter, pov=a.pov or "", broken_asserts=broken, save=a.save)
+    out(json.dumps(res, ensure_ascii=False, indent=1))
+
+
+def cmd_wargame(a, cfg):
+    if a.lock:
+        spec = json.loads(Path(a.lock).read_text(encoding="utf-8"))
+        res = nc.validate_and_save_action_lock(cfg, a.volume, a.chapter, spec, save=not a.dry_run)
+        out(json.dumps(res, ensure_ascii=False, indent=1))
+        sys.exit(0 if res["ok"] else 2)
+    actors = [x.strip() for x in re.split(r"[，,\s]+", a.actors or "") if x.strip()]
+    stakes = json.loads(Path(a.stakes).read_text(encoding="utf-8")) if a.stakes else {}
+    res = nc.compile_wargame_sandbox(cfg, a.volume, a.chapter, actors, conflict_scene=a.scene or "", stakes_map=stakes)
+    out(json.dumps(res, ensure_ascii=False, indent=1))
+
+
+def cmd_lsp_verify(a, cfg):
+    pf = a.file or ctx_prose_review.find_prose_file(cfg, a.volume, a.chapter)
+    contract = json.loads(Path(a.contract).read_text(encoding="utf-8")) if a.contract else None
+    res = nc.emit_verified_ast(cfg, a.volume, a.chapter, pf or "", contract=contract)
+    out(json.dumps(res, ensure_ascii=False, indent=1))
+    sys.exit(0 if res["verified"] else 2)
+
+
+def cmd_retcon_branch(a, cfg):
+    rep = json.loads(Path(a.patch).read_text(encoding="utf-8")) if a.patch else None
+    res = nc.simulate_retcon_branch(cfg, a.event, replacement_event=rep, delete_anchor=a.delete, export_branch_path=a.export_branch)
+    out(json.dumps(res, ensure_ascii=False, indent=1))
+    sys.exit(0 if res.get("ok") else 2)
+
+
 def cmd_audit(a, cfg):
     ctx = load_ctx(cfg, a.volume)
     sizes, named, groups, people_n, hits, failed = [], Counter(), Counter(), [], Counter(), []
@@ -946,6 +1006,38 @@ def main():
     p.add_argument("--out", default=None)
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_companion)
+
+    p = sub.add_parser("beat-spec", help="[v2.1] 01 节拍规划器：编译结构化 Beat Spec JSON（含疲劳阻尼/微回响/改纲补丁）")
+    p.add_argument("--volume", type=int, required=True)
+    p.add_argument("--chapter", type=int, required=True)
+    p.add_argument("--pov", default="")
+    p.add_argument("--broken-asserts", default=None, help="改纲模式下传入 Broken Asserts JSON 文件")
+    p.add_argument("--save", action="store_true", help="落盘到 work/volN/ctx/beat_spec_chKKK.json 自动注入章包")
+    p.set_defaults(fn=cmd_beat_spec)
+
+    p = sub.add_parser("wargame", help="[v2.1] 03 零和博弈沙盘：编译各方情报硬隔离档案或校验落盘 Action Lock JSON")
+    p.add_argument("--volume", type=int, required=True)
+    p.add_argument("--chapter", type=int, required=True)
+    p.add_argument("--actors", default="", help="逗号分隔的博弈角色列表")
+    p.add_argument("--scene", default="", help="当前冲突场景简述")
+    p.add_argument("--stakes", default=None, help="各方利益诉求 JSON 文件")
+    p.add_argument("--lock", default=None, help="待校验并落盘的 Action Lock JSON 文件")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_wargame)
+
+    p = sub.add_parser("lsp-verify", help="[v2.1] 05 叙事静态检查器：输出行级 LSP 报错打回 04 或签发 Verified AST")
+    p.add_argument("--volume", type=int, required=True)
+    p.add_argument("--chapter", type=int, required=True)
+    p.add_argument("--file", default=None)
+    p.add_argument("--contract", default=None)
+    p.set_defaults(fn=cmd_lsp_verify)
+
+    p = sub.add_parser("retcon-branch", help="[v2.1] 四步改纲蝴蝶效应重构闭环（MVCC 分支→Event DAG→Broken Asserts→Outline Patch）")
+    p.add_argument("--event", required=True, help="历史 Rewrite Anchor 事件 ID")
+    p.add_argument("--patch", default=None, help="替换事件 JSON 文件")
+    p.add_argument("--delete", action="store_true", help="模拟删除该历史锚点事件")
+    p.add_argument("--export-branch", default=None, help="导出平行分支 JSONL 路径")
+    p.set_defaults(fn=cmd_retcon_branch)
 
     # Allow --project before OR after subcommand
     argv = sys.argv[1:]

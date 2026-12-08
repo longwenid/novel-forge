@@ -1,7 +1,7 @@
 {
   "name": "novel-forge",
   "displayName": "Novel Forge",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "description": "Ultra-low-token long-form novel engineering engine for Antigravity: event-sourced MVCC world kernel, tri-layer epistemic fog, Narrative Control Theory PID, 0-token manuscript sweep & Map-Reduce QC, atomic patch orders, and an offline Pixel Editorial Office + v2 Topology Workshop Dashboard.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

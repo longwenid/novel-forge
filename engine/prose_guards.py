@@ -363,6 +363,93 @@ MD_ITALIC_RE = re.compile(r"(?<!\*)\*(?!\*)([^*\n]+)(?<!\*)\*(?!\*)")
 MD_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 MD_STRIKE_RE = re.compile(r"~~([^~\n]+)~~")
 MD_LINK_RE = re.compile(r"\[([^\]\n]+)\]\([^)\n]+\)")
+MD_LATEX_CMD_RE = re.compile(
+    r"\\(?:rightarrow|leftarrow|leftrightarrow|to|times|pm|mp|le|leq|ge|geq|approx|sim|circ|deg|text|mathrm|mathbf|frac|cdot|infty|dots|ldots|cdots|neq|ne|equiv)\b|\\%|\\\$\b|\^\\circ|\^\{\\circ\}"
+)
+MD_LATEX_OP_ONLY_RE = re.compile(
+    r"\$\s*(\\(?:rightarrow|leftarrow|leftrightarrow|to|times|pm|le|leq|ge|geq|approx|sim|neq|ne|dots|ldots|cdots))\s*\$"
+)
+MD_LATEX_INLINE_RE = re.compile(
+    r"\$([^$\n\u4e00-\u9fff→]{1,100})\$"
+)
+
+_LATEX_SIMPLE_MAP = [
+    (re.compile(r"\^\{\\circ\}|\^\\circ|\\circ\b|\\deg\b"), "°"),
+    (re.compile(r"\\rightarrow\b|\\to\b"), "→"),
+    (re.compile(r"\\leftarrow\b"), "←"),
+    (re.compile(r"\\leftrightarrow\b"), "↔"),
+    (re.compile(r"\\times\b"), "×"),
+    (re.compile(r"\\cdot\b"), "·"),
+    (re.compile(r"\\pm\b"), "±"),
+    (re.compile(r"\\leq?\b"), "≤"),
+    (re.compile(r"\\geq?\b"), "≥"),
+    (re.compile(r"\\neq?\b"), "≠"),
+    (re.compile(r"\\approx\b"), "≈"),
+    (re.compile(r"\\sim\b"), "~"),
+    (re.compile(r"\\(?:dots|ldots|cdots)\b"), "…"),
+    (re.compile(r"\\infty\b"), "∞"),
+    (re.compile(r"\\%"), "%"),
+    (re.compile(r"\\\$"), "$"),
+    (re.compile(r"\^2\b"), "²"),
+    (re.compile(r"\^3\b"), "³"),
+]
+
+
+def _is_latex_math_body(inner: str) -> bool:
+    s = inner.strip()
+    if not s or inner != s and (inner.startswith(" ") or inner.endswith(" ")) and "\\" not in s:
+        return False
+    if "\\" in s or "^" in s:
+        return True
+    # Pure numeric/math expression wrapped in $...$ (e.g. $300,000.00$, $0.01$, $<15%$)
+    if re.fullmatch(r"[+\-<>≤≥≈~]?[\d,]+(?:\.[\d]+)?(?:[%°℃])?", s):
+        return True
+    if re.fullmatch(r"[A-Za-z\d,.\s+\-*/=<>≤≥≈~%°℃()]+", s) and any(ch in s for ch in "=<>%°~"):
+        return True
+    return False
+
+
+def _convert_latex_body(inner: str) -> str:
+    s = inner.strip()
+    s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"\1/\2", s)
+    s = re.sub(r"\\(?:text|mathrm|mathbf)\{([^{}]*)\}", r"\1", s)
+    for rx, rep in _LATEX_SIMPLE_MAP:
+        s = rx.sub(rep, s)
+    s = re.sub(r"°\s*([CFK])\b", r"°\1", s)
+    s = re.sub(r"\s*…\s*", "…", s)
+    s = re.sub(r"  +", " ", s).strip()
+    return s
+
+
+def _strip_latex_math(line: str, counts: dict = None) -> str:
+    s = line
+    # 1. Standalone operator like $\rightarrow$ between currency values (e.g. $744,400.00 $\rightarrow$ $779,400.00)
+    def _op_repl(m):
+        if counts is not None:
+            counts["latex_math"] = counts.get("latex_math", 0) + 1
+        return _convert_latex_body(m.group(1))
+    s = MD_LATEX_OP_ONLY_RE.sub(_op_repl, s)
+
+    # 2. Inline $...$ math expressions & $300,000.00$
+    def _inline_repl(m):
+        inner = m.group(1)
+        if not _is_latex_math_body(inner):
+            return m.group(0)
+        if counts is not None:
+            counts["latex_math"] = counts.get("latex_math", 0) + 1
+        return _convert_latex_body(inner)
+    s = MD_LATEX_INLINE_RE.sub(_inline_repl, s)
+
+    # 3. Any bare stray LaTeX commands outside $...$
+    if MD_LATEX_CMD_RE.search(s):
+        prev = s
+        s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"\1/\2", s)
+        s = re.sub(r"\\(?:text|mathrm|mathbf)\{([^{}]*)\}", r"\1", s)
+        for rx, rep in _LATEX_SIMPLE_MAP:
+            s = rx.sub(rep, s)
+        if s != prev and counts is not None:
+            counts["latex_cmd"] = counts.get("latex_cmd", 0) + 1
+    return s
 
 
 def _strip_inline_md(line: str, counts: dict = None) -> str:
@@ -384,6 +471,7 @@ def _strip_inline_md(line: str, counts: dict = None) -> str:
         s, n = MD_ITALIC_RE.subn(r"\1", s)
         if counts is not None and n:
             counts["italic"] = counts.get("italic", 0) + n
+        s = _strip_latex_math(s, counts)
         if s == prev:
             break
     if "`" in s:
@@ -440,6 +528,8 @@ def detect_markdown_leakage(lines: list) -> list:
             found.append("strike")
         if MD_LINK_RE.search(s):
             found.append("link")
+        if MD_LATEX_CMD_RE.search(s) or any(_is_latex_math_body(m.group(1)) for m in MD_LATEX_INLINE_RE.finditer(s)):
+            found.append("latex_math")
         if found:
             hits.append({
                 "line": idx,

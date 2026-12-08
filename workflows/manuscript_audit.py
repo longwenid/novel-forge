@@ -311,7 +311,7 @@ if do_map_reduce and full_ledger_path.exists():
         reduce_findings.extend(r_res.get("findings") or [])
         if r_res.get("top3_fatal_summary"):
             top3_fatal_notes.append(f"【{stream_name}】{r_res['top3_fatal_summary']}")
-        tracker.record_llm_call(reduce_model, wt.estimate_tokens(min(ledger_chars, 160000)) + 1500, wt.estimate_tokens(json.dumps(r_res, ensure_ascii=False)) + 400)
+        tracker.record_llm_call(reduce_model, wt.estimate_tokens(ledger_chars) + 1500, wt.estimate_tokens(json.dumps(r_res, ensure_ascii=False)) + 400)
 
     # Independent verbatim source verification on S, A, and B factual findings (0-Token full-book grep FIRST, then LLM slice verify!)
     sev_order = {"S": 0, "A": 1, "B": 2}
@@ -417,7 +417,8 @@ if do_volume_exam and chapters:
             v_lines += [f"## {sec_no}、本卷收尾/高潮正文（去重后 {len(climax_chs)} 章）", ""]
             for c in climax_chs:
                 v_lines += [f"### {c['title']}", "", c["body"][:6000], ""]
-        v_pack.write_text("\n".join(v_lines) + "\n", encoding="utf-8", newline="\n")
+        v_pack_text = "\n".join(v_lines) + "\n"
+        v_pack.write_text(v_pack_text, encoding="utf-8", newline="\n")
 
         first3_clause = "（第 1 卷必查：黄金前 3 章是否迅速立住核心悬念与主角魅力、入戏是否太慢、设定抛得是否过密劝退）" if v == vol_keys[0] else ""
         mid_clause = (
@@ -440,7 +441,7 @@ if do_volume_exam and chapters:
         )
         vres = await agent(vp, schema=VOL_EXAM_SCHEMA, role=f"VolumeEditor-v{v}", model=reduce_model)
         volume_exam_results.append(vres)
-        tracker.record_llm_call(reduce_model, wt.estimate_tokens(v_pack.stat().st_size) + 900, wt.estimate_tokens(json.dumps(vres, ensure_ascii=False)) + 300)
+        tracker.record_llm_call(reduce_model, wt.estimate_tokens(v_pack_text) + 900, wt.estimate_tokens(json.dumps(vres, ensure_ascii=False)) + 300)
     tracker.log_event(f"单卷体验体检完成：{len(volume_exam_results)} 卷", level="ok", phase="单卷体检")
 tracker.state["active_run"]["run_completed"] = 4
 
@@ -497,7 +498,8 @@ if do_micro_polish and micro_batches:
                 c_obj["body"],
                 "",
             ]
-        b_pack.write_text("\n".join(b_lines) + "\n", encoding="utf-8", newline="\n")
+        b_pack_text = "\n".join(b_lines) + "\n"
+        b_pack.write_text(b_pack_text, encoding="utf-8", newline="\n")
 
         mp = (
             "你是文字洁癖极重的资深文字编辑（独立新窗口，只读不改原文件）。\n"
@@ -507,7 +509,7 @@ if do_micro_polish and micro_batches:
         )
         mres = await agent(mp, schema=MICRO_SCHEMA, role=f"LineEditor-B{b_idx:02d}", model=micro_model)
         micro_results.append({"batch_id": b_idx, "chapters": mres.get("chapters") or []})
-        tracker.record_llm_call(micro_model, wt.estimate_tokens(b_pack.stat().st_size) + 700, wt.estimate_tokens(json.dumps(mres, ensure_ascii=False)) + 300)
+        tracker.record_llm_call(micro_model, wt.estimate_tokens(b_pack_text) + 700, wt.estimate_tokens(json.dumps(mres, ensure_ascii=False)) + 300)
     tracker.log_event(f"黄金 10% 微观精修完成：{len(micro_results)} 批", level="ok", phase="微观精修")
 tracker.state["active_run"]["run_completed"] = 5
 

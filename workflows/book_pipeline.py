@@ -693,7 +693,8 @@ if do_deep_qc:
                 model=reviewer_model,
             )
             red_findings = r_res.get("findings") or []
-            tracker.record_llm_call(reviewer_model, wt.estimate_tokens(full_ledger_p.stat().st_size if full_ledger_p.exists() else 4000) + 1200, 1200)
+            ledger_txt_for_tok = full_ledger_p.read_text(encoding="utf-8") if full_ledger_p.exists() else 4000
+            tracker.record_llm_call(reviewer_model, wt.estimate_tokens(ledger_txt_for_tok) + 1200, 1200)
 
             ver_sa = []
             sa_cands = [f for f in red_findings if str(f.get("severity", "")).upper() in ("S", "A")][:15]

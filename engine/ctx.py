@@ -43,6 +43,7 @@ import init_project  # noqa: E402
 import living_artifacts  # noqa: E402
 import manuscript_qc as mqc  # noqa: E402
 import narrative_compiler as nc  # noqa: E402
+import platform_sync  # noqa: E402
 import narrative_telemetry as nt  # noqa: E402
 import prose_guards  # noqa: E402
 import style_profiler  # noqa: E402
@@ -793,15 +794,40 @@ def cmd_qc_sweep(a, cfg):
         out(json.dumps(res, ensure_ascii=False, indent=1))
     else:
         st = res["length"].get("stats") or {}
+        ac = res.get("ai_cliches") or {}
         out(
-            "完本 0-Token 扫雷：%d 章 / %d 字｜模式=%s｜硬阻塞 %d｜提示 %d｜形近漂移 %d｜人物蒸发 %d｜黄金10%% %d 章 → %s"
+            "完本 0-Token 扫雷：%d 章 / %d 字｜模式=%s｜硬阻塞 %d｜提示 %d｜形近漂移 %d｜人物蒸发 %d｜AI句式 %d｜黄金10%% %d 章 → %s"
             % (
                 st.get("total_chapters", 0), st.get("total_chars", 0), res["recommended_qc_mode"],
                 res["hard_blocker_count"], res["advisory_count"], len(res["entity_drift"]),
-                len(res["character_evaporation"]), res["golden_10"]["golden_count"], res.get("report_md", "内存模式"),
+                len(res["character_evaporation"]), ac.get("hit_count", 0),
+                res["golden_10"]["golden_count"], res.get("report_md", "内存模式"),
             )
         )
     sys.exit(0 if res["ok_hard_gates"] else 2)
+
+
+def cmd_polish_plan(a, cfg):
+    res = mqc.build_length_deai_plan(
+        cfg,
+        source=a.source,
+        volumes=a.volumes,
+        min_chars=a.min_chars,
+        target_buffer=a.target_buffer,
+        out_json=a.out,
+    )
+    if a.json:
+        out(json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        top_ai = "、".join("%s×%d" % (k, v) for k, v in list((res.get("ai_by_type") or {}).items())[:6]) or "无"
+        out(
+            "精修清单生成完成（门槛 %d 字，目标 +%d）：短章 %d 章｜纯去AI %d 章｜合并 %d 章｜AI句式 %d 处（%s）%s"
+            % (
+                res["min_chars"], res["target_buffer"], res["short_count"], res["ai_only_count"],
+                res["union_count"], res["ai_hit_count"], top_ai,
+                (" → %s" % res["plan_path"]) if res.get("plan_path") else "",
+            )
+        )
 
 
 def cmd_qc_chunk(a, cfg):
@@ -840,6 +866,70 @@ def cmd_qc_grep(a, cfg):
         for item in res["results"]:
             out("「%s」：命中 %d 次 / %d 章｜章位：%s" % (
                 item["keyword"], item["total_hits"], item["chapter_count"], ", ".join(item["chapters"][:10]) or "无"))
+
+
+def cmd_import_prose(a, cfg):
+    res = platform_sync.import_prose(cfg, source=a.source, calibrate_length=a.calibrate_length)
+    if a.json:
+        out(json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        if not res.get("ok"):
+            sys.exit(res.get("error", "导入失败"))
+        msg = "存量正文导入完成：%d 章（字数 %d—%d）" % (
+            res["imported_chapters"], res["min_chars"], res["max_chars"]
+        )
+        if res.get("calibrated_config"):
+            msg += "｜已校准字数门=%s" % res["calibrated_config"]
+        out(msg)
+
+
+def cmd_sync_export(a, cfg):
+    res = platform_sync.sync_export(cfg, out_dir=a.out, full_name=a.full_name)
+    if a.json:
+        out(json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        out("纯净 TXT 导出完成：%d 章 / %d 字 → %s（全本：%s）" % (
+            res["chapters"], res["non_ws_chars"], res["output_dir"], res["full_txt"]
+        ))
+
+
+def cmd_platform_diff(a, cfg):
+    res = platform_sync.diff_platform_export(
+        cfg, export_file=a.export_file, git_base=a.git_base, txt_dir=a.txt_dir
+    )
+    if a.out_md and res.get("git_replacement"):
+        mp = Path(a.out_md)
+        if not mp.is_absolute():
+            mp = cfg.root / mp
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_text(res["git_replacement"]["markdown_table"], encoding="utf-8", newline="\n")
+        res["git_replacement"]["saved_md"] = cfg.rel_posix(mp)
+    if a.json:
+        out(json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        if not res.get("ok"):
+            sys.exit(res.get("error", "核对失败"))
+        ec = res.get("export_check")
+        if ec:
+            out("导出稿核对：%d 章 vs 本地 %d 章｜完全一致=%s｜缺章=%d｜标题差=%d｜正文差=%d｜粘重段落=%d" % (
+                ec["parsed_chapters"], ec["local_chapters"], ec["exact_match"],
+                len(ec["missing_in_export"]), len(ec["title_diffs"]),
+                len(ec["body_diffs"]), len(ec["duplicate_paragraph_chapters"]),
+            ))
+            for td in ec["title_diffs"][:10]:
+                out("  [标题差] 第%d章：导出=[%s] vs 本地=[%s]" % (td["chapter"], td["export_title"], td["local_title"]))
+            for bd in ec["body_diffs"][:10]:
+                out("  [正文差] 第%d章（%s）：导出 %d 字 vs 本地 %d 字（%+d）" % (
+                    bd["chapter"], bd["title"], bd["export_chars"], bd["local_chars"], bd["delta"]
+                ))
+        gr = res.get("git_replacement")
+        if gr:
+            out("草稿箱替换表（%s → HEAD）：共 %d 章%s" % (
+                gr["git_base"], gr["changed_count"],
+                " → " + gr["saved_md"] if gr.get("saved_md") else ""
+            ))
+            if not gr.get("saved_md"):
+                out(gr["markdown_table"])
 
 
 def cmd_clean_md(a, cfg):
@@ -1203,6 +1293,35 @@ def main():
     p.add_argument("--dry-run", action="store_true", help="仅预览统计与前后对照，不写回文件")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_clean_openings)
+
+    p = sub.add_parser("import-prose", help="[v2.3] 0-Token 存量散章/全本一键按卷导入 prose/ 并可选校准字数门")
+    p.add_argument("--source", required=True, help="散章目录或单文件全本 .txt/.md 路径")
+    p.add_argument("--calibrate-length", action="store_true", help="按实测章字数自动校准 novel.config.json 字数门")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_import_prose)
+
+    p = sub.add_parser("sync-export", help="[v2.3] 0-Token 将 prose/ 导出为纯净分章 TXT、分卷 TXT 与全本合并 TXT")
+    p.add_argument("--out", default="export", help="输出目录（默认 export/）")
+    p.add_argument("--full-name", default=None, help="全本合并 TXT 文件名（可选）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_sync_export)
+
+    p = sub.add_parser("platform-diff", help="[v2.3] 0-Token 外部平台导出稿逐章核对 + 基于 git diff 生成草稿箱替换表")
+    p.add_argument("--export-file", default=None, help="外部平台导出的全本 .txt 路径")
+    p.add_argument("--git-base", default=None, help="Git 基线 commit（如 HEAD~1），用于生成草稿箱替换表")
+    p.add_argument("--txt-dir", default=None, help="纯净分章 TXT 目录（用于生成直达链接，默认 正文/分章TXT）")
+    p.add_argument("--out-md", default=None, help="将替换表写入指定 Markdown 文件")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_platform_diff)
+
+    p = sub.add_parser("polish-plan", help="[v2.3] 0-Token 扫描全本短章缺口与高频AI句式，生成互斥分卷精修清单")
+    p.add_argument("--source", default=None, help="可选：独立完本 .txt/.md 或散章目录路径")
+    p.add_argument("--volumes", default=None, help="卷范围，如 1-3")
+    p.add_argument("--min-chars", type=int, default=None, help="单章最小非空字数门槛（默认取配置 prose_chars_min）")
+    p.add_argument("--target-buffer", type=int, default=120, help="扩写安全冗余字数（默认 +120）")
+    p.add_argument("--out", default=None, help="输出清单 JSON 路径（可选）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_polish_plan)
 
     # Allow --project before OR after subcommand
     argv = sys.argv[1:]

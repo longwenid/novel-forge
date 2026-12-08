@@ -44,6 +44,8 @@ WORKFLOW_LABELS = {
     "volume_outline_check": "卷级大纲全面体检",
     "consistency_audit": "跨卷一致性与雷区体检",
     "manuscript_audit": "完本全书 Map-Reduce 质检",
+    "reader_eval": "商业读者四维评分",
+    "length_deai_polish": "短章补齐与去AI精修",
     "book_pipeline": "多卷完本总流水线",
     "idle": "工坊待命中",
 }

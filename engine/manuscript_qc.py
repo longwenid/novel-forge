@@ -1221,8 +1221,8 @@ def export_qc_prompt_kit(cfg, out_dir=None, total_chars: int = 0, total_chapters
             "1. **开篇留存测试（黄金前 3 章）**：是否迅速建立核心悬念或主角魅力？入戏是否太慢？设定倾倒是否过密劝退？\n"
             "2. **人物一致性与 OOC**：主角与核心配角行为是否始终符合性格底色与核心动机？指出强行降智、变圣母或突然黑化的桥段。\n"
             "3. **配角立体度**：反派、盟友、感情线对象是否沦为工具人？反派动机是否站得住脚？\n"
-            "4. **情绪价值与爽点/痛点兑现**：期待感管理如何？高潮爆发是否到位，还是铺垫过长导致泄气？\n"
-            "5. **潜在雷点排查**：以目标读者视角指出可能引发不适、三观争议或弃书冲动的情节（贴合本作基调，勿用异题材标准误杀）。\n\n"
+            "4. **情绪价值与爽点/痛点兑现**：期待感管理如何？高潮爆发是否到位，还是铺垫过长导致泄气？高潮或至亲受创瞬间主角是否过度“冷感/工具化”，缺少半拍人味或生理卸力停顿？\n"
+            "5. **潜在雷点与反模式排查**：以目标读者视角指出可能引发不适、三观争议或弃书冲动的情节，重点检查是否存在“后台台账/家当报菜名入侵正文”“标志物/动作宏高频机械复读”或平台审核高敏直白描写（贴合本作基调，勿用异题材标准误杀）。\n\n"
             "## 输出要求\n"
             "- 每一条批评必须定位到具体章节、人物事件，说明“为什么读者在这里会出戏/想弃书”。\n"
             "- 为核心人物各用一句话总结“开局状态 → 核心转折 → 结局状态”，评估弧光完整性。\n"
@@ -1237,8 +1237,8 @@ def export_qc_prompt_kit(cfg, out_dir=None, total_chars: int = 0, total_chapters
             "1. **视角偏移（POV 混乱）**：第三人称限制视角或第一人称下，是否突兀跳入他人内心独白？\n"
             "2. **过度解释（Tell, Don't Show）**：标出用抽象形容词总结情绪而非动作/神态/环境呈现的段落。\n"
             "3. **对话同质化与播音腔**：各角色说话是否像同一个人？有无违背时代/身份的书面语或翻译腔？\n"
-            "4. **高频词与句式重复**：揪出短距离反复出现的口头禅、惯用动词与雷同句式。\n"
-            "5. **冗余与信息密度**：标出可删减的废话段、重复交代的已知信息与拖沓过渡。\n"
+            "4. **高频词与句式重复**：揪出短距离反复出现的口头禅、惯用动词、标志物动作宏（三件套机械复读）与雷同句式。\n"
+            "5. **冗余与信息密度**：标出可删减的废话段、后台台账/家当报菜名式盘点、重复交代的已知信息与拖沓过渡。\n"
             "6. **基础硬伤**：错别字、病句、标点误用、人名/称呼笔误。\n\n"
             "## 输出格式（按章节顺序）\n"
             "1. **问题清单**：`[原文摘录]` → `[问题类型]` → `[修改示范（直接给出重写后的句子）]`。\n"
@@ -1287,8 +1287,8 @@ def export_qc_prompt_kit(cfg, out_dir=None, total_chars: int = 0, total_chapters
             "## 诊断维度\n"
             "1. **本卷存在价值与中段检视**：若将本卷砍掉 30% 篇幅，主线是否受损？结合中段抽样章判断究竟是“健康呼吸留白”还是“无效注水/弃书低谷”。\n"
             "2. **期待感与高潮兑现**：高潮爆发力是否配得上前期铺垫？有无前期拉满、结局泄气？\n"
-            "3. **人物弧光与 OOC**：对比主角卷初与卷末状态，是否有实质成长或心境变化？有无强行降智？\n"
-            "4. **单卷反派评估**：核心反派压迫感够不够？动机是否脸谱化？\n\n"
+            "3. **人物弧光与 OOC**：对比主角卷初与卷末状态，是否有实质成长或心境变化？有无强行降智、或因过度理性显得冷感割裂？\n"
+            "4. **单卷反派与反模式评估**：核心反派压迫感够不够？动机是否脸谱化？是否存在台账流水账入侵正文或标志物动作宏复读？\n\n"
             "## 输出要求\n"
             "- 精确到章节区间，给出本卷 **阅读体验评分（1–10 分）** 与最致命的 2 个扣分项。\n"
             "- 给出可直接落地的**删减/增补清单**。\n"
@@ -1301,6 +1301,193 @@ def export_qc_prompt_kit(cfg, out_dir=None, total_chars: int = 0, total_chapters
         fp.write_text(content, encoding="utf-8", newline="\n")
         written.append(cfg.rel_posix(fp))
     return {"output_dir": cfg.rel_posix(dest), "files": written}
+
+
+def detect_platform_risk_words(chapters: list, risk_words=None, whitelist=None) -> dict:
+    """0-Token 平台审核高敏词初筛（仅提示不硬阻塞，支持上下文白名单过滤常见误报）。"""
+    words = [str(w).strip() for w in (risk_words or []) if str(w).strip()]
+    wl = [str(x).strip() for x in (whitelist or []) if str(x).strip()]
+    if not words:
+        return {"hit_count": 0, "chapter_count": 0, "by_word": {}, "hits": []}
+    hits = []
+    by_word = Counter()
+    ch_set = set()
+    for ch in chapters:
+        raw_lines = ch.get("lines") or str(ch.get("body") or "").split("\n")
+        for lno, ln in enumerate(raw_lines, 1):
+            masked = ln
+            for ok_phrase in wl:
+                if ok_phrase in masked:
+                    masked = masked.replace(ok_phrase, "")
+            for w in words:
+                cnt = masked.count(w)
+                if cnt > 0:
+                    by_word[w] += cnt
+                    ch_set.add((ch["volume"], ch["chapter"]))
+                    hits.append({
+                        "volume": ch["volume"],
+                        "chapter": ch["chapter"],
+                        "file": ch["file"],
+                        "line": lno,
+                        "word": w,
+                        "snippet": ln.strip()[:80],
+                    })
+    return {
+        "hit_count": sum(by_word.values()),
+        "chapter_count": len(ch_set),
+        "by_word": dict(by_word.most_common()),
+        "hits": hits[:120],
+    }
+
+
+DEFAULT_AI_CLICHE_PATTERNS = [
+    ("不是X而是Y", r"(?:并)?不是[^。！？\n]{1,35}[，,；]?\s*而是"),
+    ("不是X是Y", r"不是[^，。！？；\n]{1,25}[，,]\s*是[^，。！？；\n]{1,25}"),
+    ("不是X。是Y", r"不是[^。！？\n]{1,25}。\s*是[^。！？\n]{1,25}"),
+    ("不是X。而是Y", r"不是[^。！？\n]{1,25}。\s*而是"),
+    ("并非X而是Y", r"并非[^。！？\n]{1,35}[，,；]?\s*而是"),
+    ("并非X是Y", r"并非[^，。！？；\n]{1,25}[，,]\s*是[^，。！？；\n]{1,25}"),
+    ("不再是X而是Y", r"不再是[^。！？\n]{1,30}[，,]?\s*(?:而是|是)"),
+    ("不只是X更是Y", r"不[只仅]是[^。！？\n]{1,30}[，,]?\s*更是"),
+    ("没有X只有Y", r"没有[^。！？\n]{1,28}[，,]\s*只有"),
+    ("既不是X也不是Y", r"既不是[^。！？\n]{1,25}[，,]?\s*也不是"),
+    ("与其说X不如说Y", r"与其说[^。！？\n]{1,25}[，,]?\s*不如说"),
+    ("一种X的Y", r"一种(?:近乎|类似|难以|无法|莫名|诡异|奇异|奇特|冰冷|沉重|压抑|微妙|说不清)[^，。！？\n]{1,14}的"),
+    ("某种X的Y", r"某种(?:近乎|类似|难以|无法|莫名|诡异|奇异|微妙|未知|无形|更深|意义|程度)[^，。！？\n]{0,12}"),
+    ("仿佛/宛如腔", r"仿佛在|仿佛要|仿佛连|宛如一[道座把张只个]"),
+    ("那一刻/这一刻", r"[那这]一刻"),
+    ("无声地/悄无声息", r"无声地|悄无声息"),
+    ("套话微动作", r"瞳孔(?:骤缩|微缩|猛地一缩)|(?:身形|身体|心头|眼神)微微一震|心头一凛|倒吸一口凉气|嘴角(?:勾起|扬起|扯出|泛起)一[抹丝道]|(?:眼中|眼底|眸中)闪过一[丝抹道]|深吸了?一口气|喉结(?:微动|滚动)"),
+    ("像一道无形的", r"像(?:一把|一道|一张|一只|一根)?无形的"),
+]
+
+
+def _compile_ai_cliche_patterns(custom_patterns=None) -> list:
+    specs = list(DEFAULT_AI_CLICHE_PATTERNS)
+    for item in (custom_patterns or []):
+        if isinstance(item, dict) and item.get("name") and item.get("pattern"):
+            specs.append((str(item["name"]), str(item["pattern"])))
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            specs.append((str(item[0]), str(item[1])))
+    compiled = []
+    for name, pat in specs:
+        try:
+            compiled.append((name, re.compile(pat)))
+        except re.error:
+            continue
+    return compiled
+
+
+def detect_ai_cliches(chapters: list, custom_patterns=None, max_samples: int = 120) -> dict:
+    """0-Token 高频 AI 句式与套话探针（仅作可读性提示项，不硬阻塞，由作者决定是否清洗）。"""
+    compiled = _compile_ai_cliche_patterns(custom_patterns)
+    by_type = Counter()
+    ch_hits_map = {}
+    samples = []
+
+    for ch in chapters:
+        raw_lines = ch.get("lines") or str(ch.get("body") or "").split("\n")
+        ch_hits = []
+        for lno, ln in enumerate(raw_lines, 1):
+            if lno == 1 and ln.strip().startswith("#"):
+                continue
+            for name, rx in compiled:
+                for m in rx.finditer(ln):
+                    by_type[name] += 1
+                    snip = ln[max(0, m.start() - 12):min(len(ln), m.end() + 16)].strip()
+                    rec = {
+                        "volume": ch["volume"],
+                        "chapter": ch["chapter"],
+                        "file": ch["file"],
+                        "line": lno,
+                        "type": name,
+                        "match": m.group(0),
+                        "snippet": snip,
+                    }
+                    ch_hits.append(rec)
+                    if len(samples) < max_samples:
+                        samples.append(rec)
+        if ch_hits:
+            ch_hits_map[(ch["volume"], ch["chapter"])] = ch_hits
+
+    return {
+        "hit_count": sum(by_type.values()),
+        "chapter_count": len(ch_hits_map),
+        "by_type": dict(by_type.most_common()),
+        "samples": samples,
+        "by_chapter": ch_hits_map,
+    }
+
+
+def build_length_deai_plan(
+    cfg,
+    source=None,
+    volumes=None,
+    min_chars: int = None,
+    target_buffer: int = 120,
+    out_json=None,
+) -> dict:
+    """0-Token 生成全书短章补齐 + 去 AI 句式互斥分卷清单（供 workflows/length_deai_polish.py 消费）。"""
+    loaded = load_manuscript_chapters(cfg, source=source, volumes=volumes)
+    chapters = loaded["chapters"]
+    threshold = int(min_chars if min_chars is not None else (cfg.style or {}).get("prose_chars_min", 2000))
+    buf = max(0, int(target_buffer))
+    custom_pats = (cfg.qc or {}).get("ai_cliche_patterns") or []
+    ai_res = detect_ai_cliches(chapters, custom_patterns=custom_pats, max_samples=5000)
+    ch_hits_map = ai_res["by_chapter"]
+
+    by_vol = {}
+    total_short = 0
+    total_ai_only = 0
+    for ch in chapters:
+        v_key = f"卷{ch['volume']}"
+        bucket = by_vol.setdefault(v_key, {"volume": ch["volume"], "short_chapters": [], "ai_only_chapters": []})
+        hits = ch_hits_map.get((ch["volume"], ch["chapter"]), [])
+        compact_hits = [{"line": h["line"], "type": h["type"], "snippet": h["snippet"]} for h in hits]
+        if ch["chars"] < threshold:
+            total_short += 1
+            bucket["short_chapters"].append({
+                "volume": ch["volume"],
+                "chapter": ch["chapter"],
+                "title": ch["title"],
+                "file": ch["file"],
+                "chars": ch["chars"],
+                "need": max(buf, (threshold + buf) - ch["chars"]),
+                "target_min": threshold + buf,
+                "ai_hits": compact_hits,
+            })
+        elif compact_hits:
+            total_ai_only += 1
+            bucket["ai_only_chapters"].append({
+                "volume": ch["volume"],
+                "chapter": ch["chapter"],
+                "title": ch["title"],
+                "file": ch["file"],
+                "chars": ch["chars"],
+                "ai_hits": compact_hits,
+            })
+
+    plan = {
+        "schema": "novel-forge.length_deai_plan.v1",
+        "title": str((cfg.book or {}).get("title") or "未命名长篇"),
+        "min_chars": threshold,
+        "target_buffer": buf,
+        "total_chapters": len(chapters),
+        "short_count": total_short,
+        "ai_only_count": total_ai_only,
+        "union_count": total_short + total_ai_only,
+        "ai_hit_count": ai_res["hit_count"],
+        "ai_by_type": ai_res["by_type"],
+        "volumes": by_vol,
+    }
+    if out_json:
+        p = Path(out_json)
+        if not p.is_absolute():
+            p = cfg.root / p
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        plan["plan_path"] = cfg.rel_posix(p)
+    return plan
 
 
 def sweep_manuscript(cfg, source=None, volumes=None, write_reports: bool = True) -> dict:
@@ -1324,6 +1511,22 @@ def sweep_manuscript(cfg, source=None, volumes=None, write_reports: bool = True)
     micro_signals = detect_micro_prose_signals(chapters, pov_mode=pov_mode, default_pov=prot, known_cast=all_cast)
     evaporation = detect_character_evaporation(chapters, all_cast, dead_names=dead_names)
     golden = select_golden_10_and_filler_risks(chapters, cfg)
+    platform_risks = detect_platform_risk_words(
+        chapters,
+        risk_words=(cfg.qc or {}).get("platform_risk_words"),
+        whitelist=(cfg.qc or {}).get("platform_risk_whitelist"),
+    )
+    ai_cliches_raw = (
+        detect_ai_cliches(chapters, custom_patterns=(cfg.qc or {}).get("ai_cliche_patterns"))
+        if (cfg.qc or {}).get("ai_cliche_scan_enabled", True)
+        else {"hit_count": 0, "chapter_count": 0, "by_type": {}, "samples": []}
+    )
+    ai_cliches = {
+        "hit_count": ai_cliches_raw["hit_count"],
+        "chapter_count": ai_cliches_raw["chapter_count"],
+        "by_type": ai_cliches_raw["by_type"],
+        "samples": ai_cliches_raw["samples"],
+    }
 
     world_violations = []
     if wk.has_world_ledger(cfg):
@@ -1374,6 +1577,8 @@ def sweep_manuscript(cfg, source=None, volumes=None, write_reports: bool = True)
         "micro_signals": micro_signals,
         "character_evaporation": evaporation,
         "golden_10": golden,
+        "platform_risks": platform_risks,
+        "ai_cliches": ai_cliches,
         "world_kernel_violations": world_violations,
         "cast_discovered_count": len(all_cast),
     }
@@ -1445,6 +1650,26 @@ def _format_sweep_markdown(r: dict) -> str:
     ]
     for item in g["golden_queue"][:30]:
         lines.append(f"- 卷{item['volume']} ch{item['chapter']}《{item['title']}》（{item['chars']} 字）— {'、'.join(item['reasons'])}")
+
+    pr = r.get("platform_risks") or {}
+    if pr.get("hit_count", 0) > 0:
+        lines += [
+            "",
+            f"## 七、平台审核高敏词初筛（提示项：命中 {pr['hit_count']} 处 / {pr['chapter_count']} 章，已按白名单排误报）",
+            "- 词频统计：" + "、".join(f"「{w}」×{c}" for w, c in (pr.get("by_word") or {}).items()),
+        ]
+        for h in (pr.get("hits") or [])[:25]:
+            lines.append(f"  - 卷{h['volume']} ch{h['chapter']} L{h['line']:03d}（{h['word']}）：{h['snippet']}")
+
+    ac = r.get("ai_cliches") or {}
+    if ac.get("hit_count", 0) > 0:
+        lines += [
+            "",
+            f"## 八、高频 AI 句式与套话扫描（提示项：命中 {ac['hit_count']} 处 / {ac['chapter_count']} 章，可用 `ctx.py polish-plan` 生成清洗清单）",
+            "- 句式分布：" + "、".join(f"「{k}」×{v}" for k, v in (ac.get("by_type") or {}).items()),
+        ]
+        for s in (ac.get("samples") or [])[:25]:
+            lines.append(f"  - 卷{s['volume']} ch{s['chapter']} L{s['line']:03d} [{s['type']}]：{s['snippet']}")
     return "\n".join(lines) + "\n"
 
 

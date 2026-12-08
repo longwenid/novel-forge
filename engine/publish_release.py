@@ -45,8 +45,9 @@ def _safe_filename(name: str) -> str:
 
 
 def _clean_chapter_for_release(raw_text: str, ch_num: int, fallback_title: str):
-    """清洗单章正文用于正式版发布：剥离 END_STATE、HTML 注释，提取标题与干净段落。"""
+    """清洗单章正文用于正式版发布：剥离 END_STATE、HTML 注释与 Markdown 排版语法，提取标题与干净段落。"""
     text = prose_guards.END_STATE_BLOCK_RE.sub("", raw_text.replace("\r\n", "\n")).strip()
+    text, _ = prose_guards.clean_markdown_prose(text)
     lines = text.split("\n")
     title = ""
     body_paras = []

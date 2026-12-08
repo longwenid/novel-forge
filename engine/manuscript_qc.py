@@ -669,6 +669,13 @@ def detect_micro_prose_signals(
                 "code": "EXCESS_BLANKS", "message": "存在连续 3 行以上多余空行",
             })
 
+        for mh in prose_guards.detect_markdown_leakage(ch["lines"]):
+            kinds_str = "/".join(mh.get("kinds") or [mh["code"]])
+            typo_blockers.append({
+                "volume": ch["volume"], "chapter": ch["chapter"], "file": ch["file"], "line": mh["line"],
+                "code": mh["code"], "message": f"L{mh['line']:03d}: 正文残留 Markdown 排版语法（{kinds_str}）：{mh['snippet']}",
+            })
+
         for ln_no, raw_ln in enumerate(ch["lines"], 1):
             if ln_no == 1 and raw_ln.strip().startswith("#"):
                 continue

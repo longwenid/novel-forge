@@ -346,3 +346,170 @@ def is_climax_chapter(cfg, volume: int, chapter: int) -> bool:
         if isinstance(r, (list, tuple)) and len(r) == 2 and r[0] <= chapter <= r[1]:
             return True
     return False
+
+
+# ── Markdown 排版污染检测与确定性清洗（0-Token） ────────────────────────────
+
+MD_CODE_FENCE_RE = re.compile(r"^\s*```")
+MD_HR_RE = re.compile(r"^\s*(?:---+|===+|\*\*\*+)\s*$")
+MD_TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
+MD_TABLE_SEP_RE = re.compile(r"^\s*\|[\s:\-|]+\|\s*$")
+MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+\S")
+MD_BLOCKQUOTE_RE = re.compile(r"^\s*(?:>(?:\s+|(?=[【*`“「\[])|$))+")
+MD_BULLET_RE = re.compile(r"^\s*(?:[-*]\s+(?=\S)|\+\s+(?![$￥\d]))")
+MD_NUM_LIST_RE = re.compile(r"^\s*(\d+)\.\s+(?=\S)")
+MD_BOLD_RE = re.compile(r"\*\*([^*\n]+)\*\*")
+MD_ITALIC_RE = re.compile(r"(?<!\*)\*(?!\*)([^*\n]+)(?<!\*)\*(?!\*)")
+MD_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+MD_STRIKE_RE = re.compile(r"~~([^~\n]+)~~")
+MD_LINK_RE = re.compile(r"\[([^\]\n]+)\]\([^)\n]+\)")
+
+
+def _strip_inline_md(line: str, counts: dict = None) -> str:
+    s = line
+    for _ in range(4):
+        prev = s
+        s, n = MD_LINK_RE.subn(r"\1", s)
+        if counts is not None and n:
+            counts["md_link"] = counts.get("md_link", 0) + n
+        s, n = MD_INLINE_CODE_RE.subn(r"\1", s)
+        if counts is not None and n:
+            counts["inline_code"] = counts.get("inline_code", 0) + n
+        s, n = MD_BOLD_RE.subn(r"\1", s)
+        if counts is not None and n:
+            counts["bold"] = counts.get("bold", 0) + n
+        s, n = MD_STRIKE_RE.subn(r"\1", s)
+        if counts is not None and n:
+            counts["strike"] = counts.get("strike", 0) + n
+        s, n = MD_ITALIC_RE.subn(r"\1", s)
+        if counts is not None and n:
+            counts["italic"] = counts.get("italic", 0) + n
+        if s == prev:
+            break
+    if "`" in s:
+        if counts is not None:
+            counts["stray_backtick"] = counts.get("stray_backtick", 0) + s.count("`")
+        s = s.replace("`", "")
+    if "**" in s:
+        if counts is not None:
+            counts["stray_bold"] = counts.get("stray_bold", 0) + s.count("**")
+        s = s.replace("**", "")
+    return s
+
+
+def detect_markdown_leakage(lines: list) -> list:
+    """检测章节标题与正文中残留的 Markdown 排版语法（行 1 允许合法 `# 标题`，禁止行内 MD；正文禁止一切 MD 语法）。"""
+    hits = []
+    in_end_state = False
+    for idx, raw_ln in enumerate(lines, 1):
+        s = raw_ln.rstrip("\r\n")
+        if re.match(r"^\s*===\s*END_STATE\s*===\s*$", s):
+            in_end_state = True
+            continue
+        if in_end_state:
+            continue
+        if idx == 1 and s.lstrip().startswith("# "):
+            title_body = s.lstrip()[2:]
+            if "`" in title_body or "**" in title_body or "~~" in title_body:
+                hits.append({"line": idx, "code": "MD_TITLE_SYNTAX", "snippet": s.strip()[:60]})
+            continue
+        if not s.strip() or s.lstrip().startswith("<!--"):
+            continue
+        found = []
+        if MD_CODE_FENCE_RE.match(s):
+            found.append("code_fence")
+        if MD_HR_RE.match(s):
+            found.append("hr")
+        if MD_TABLE_ROW_RE.match(s):
+            found.append("table")
+        if MD_HEADING_RE.match(s):
+            found.append("heading")
+        if MD_BLOCKQUOTE_RE.match(s):
+            found.append("blockquote")
+        if MD_BULLET_RE.match(s):
+            found.append("bullet_list")
+        if MD_NUM_LIST_RE.match(s):
+            found.append("num_list")
+        if "**" in s:
+            found.append("bold")
+        if "`" in s:
+            found.append("inline_code")
+        if MD_ITALIC_RE.search(s):
+            found.append("italic")
+        if MD_STRIKE_RE.search(s):
+            found.append("strike")
+        if MD_LINK_RE.search(s):
+            found.append("link")
+        if found:
+            hits.append({
+                "line": idx,
+                "code": "MD_SYNTAX",
+                "kinds": found,
+                "snippet": s.strip()[:60],
+            })
+    return hits
+
+
+def clean_markdown_prose(raw_text: str) -> tuple:
+    """确定性清除章节中的 Markdown 排版语法，保留首行 `# 标题` 与纯中文叙事段落，原样保留 END_STATE 块。"""
+    text = raw_text.replace("\r\n", "\n")
+    end_state_tail = ""
+    m_es = END_STATE_BLOCK_RE.search(text)
+    if m_es:
+        end_state_tail = m_es.group(0)
+        text = text[:m_es.start()]
+
+    counts = {}
+    out_lines = []
+    lines = text.split("\n")
+    for idx, raw_ln in enumerate(lines, 1):
+        s = raw_ln
+        if idx == 1 and s.lstrip().startswith("# "):
+            prefix_len = len(s) - len(s.lstrip()) + 2
+            title_clean = _strip_inline_md(s[prefix_len:], counts)
+            title_clean = re.sub(r"  +", " ", title_clean).strip()
+            out_lines.append("# " + title_clean)
+            continue
+        if not s.strip() or s.lstrip().startswith("<!--"):
+            out_lines.append(s)
+            continue
+        if MD_CODE_FENCE_RE.match(s):
+            counts["code_fence"] = counts.get("code_fence", 0) + 1
+            continue
+        if MD_HR_RE.match(s):
+            counts["hr"] = counts.get("hr", 0) + 1
+            continue
+        if MD_TABLE_SEP_RE.match(s):
+            counts["table_sep"] = counts.get("table_sep", 0) + 1
+            continue
+        if MD_TABLE_ROW_RE.match(s):
+            counts["table_row"] = counts.get("table_row", 0) + 1
+            cells = [_strip_inline_md(c.strip(), counts) for c in s.strip().strip("|").split("|")]
+            cells = [c for c in cells if c]
+            if cells:
+                out_lines.append("｜".join(cells))
+            continue
+
+        # Strip block prefixes and inline MD in up to 2 passes (handles `**1. ...**` or `> - ...`)
+        for _ in range(2):
+            if MD_BLOCKQUOTE_RE.match(s):
+                counts["blockquote"] = counts.get("blockquote", 0) + 1
+                s = MD_BLOCKQUOTE_RE.sub("", s, count=1)
+            if MD_HEADING_RE.match(s):
+                counts["heading"] = counts.get("heading", 0) + 1
+                s = re.sub(r"^\s*#{1,6}\s+", "", s, count=1)
+            if MD_BULLET_RE.match(s):
+                counts["bullet_list"] = counts.get("bullet_list", 0) + 1
+                s = MD_BULLET_RE.sub("", s, count=1)
+            elif MD_NUM_LIST_RE.match(s):
+                counts["num_list"] = counts.get("num_list", 0) + 1
+                s = MD_NUM_LIST_RE.sub(r"\1、", s, count=1)
+            s = _strip_inline_md(s, counts)
+        out_lines.append(s.strip() if s.strip() else "")
+
+    cleaned = "\n".join(out_lines)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip("\n") + "\n"
+    if end_state_tail:
+        cleaned = cleaned.rstrip("\n") + "\n" + end_state_tail.lstrip("\n")
+    changed = cleaned != raw_text.replace("\r\n", "\n")
+    return cleaned, {"changed": changed, "counts": counts}

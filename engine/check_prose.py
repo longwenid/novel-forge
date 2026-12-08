@@ -13,6 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_loader import load_config  # noqa: E402
+import prose_guards  # noqa: E402
 
 DIALOG = re.compile(r'[“"]([^”"]{1,400})[”"]')
 SENT = re.compile(r"[^。！？…；]*[。！？…；]")
@@ -45,6 +46,7 @@ def check_file(path, banned, hook, cfg, min_c, max_c, enforce_chars=True):
         hook_banned_conflict = [w for w in banned if w and w in hook_core]
         tail = re.sub(r"\s", "", "".join(paras[-3:]))
         hook_ok = True if hook_banned_conflict else (hook_core in tail)
+    md_hits = prose_guards.detect_markdown_leakage(lines) if bool(cfg.style.get("forbid_prose_markdown", True)) else []
     errors = []
     if not title:
         errors.append("缺标题行（# 第 N 章 章名）")
@@ -55,6 +57,8 @@ def check_file(path, banned, hook, cfg, min_c, max_c, enforce_chars=True):
             errors.append("字数超限：%d > 固定上限 %d" % (chars, max_c))
     if hits:
         errors.append("禁用词命中 %d 处" % len(hits))
+    if md_hits:
+        errors.append("正文含 Markdown 排版语法 %d 处（请清除 **/`/>/列表/分隔线/表格）" % len(md_hits))
     if hook and not hook_ok:
         errors.append("最后三段未找到章末钩子前 10 字「%s」" % hook_core)
     return dict(
@@ -71,6 +75,7 @@ def check_file(path, banned, hook, cfg, min_c, max_c, enforce_chars=True):
         over_warn=over_warn,
         long_sentences=long_sentences[:10],
         banned_hits=hits[:40],
+        md_hits=md_hits[:40],
         hook_ok=hook_ok,
         hook_core=hook_core,
         errors=errors,

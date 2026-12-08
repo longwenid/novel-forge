@@ -76,7 +76,7 @@ def join_mods(mods):
 def deliver_text(cfg, volume, lo, hi, chs):
     pdir = cfg.rel_posix(cfg.prose_dir(volume))
     lines = [
-        "- **写哪里**：`%s/%s`；首行 `# 第 K 章 章名`（章名照细纲，不带书名号与「幕末／终章」），其下纯正文、段间空行。" % (
+        "- **写哪里**：`%s/%s`；首行 `# 第 K 章 章名`（章名照细纲，不带书名号、反引号与「幕末／终章」），其下纯中文正文、段间空行；严禁在正文中使用任何 Markdown 排版语法（禁止 `**粗体**`、`*斜体*`、反引号、`> 引用块`、`- / * / 1.` 列表、`---` 分隔线、`| 表格 |` 与 `##` 子标题，系统面板/文档统一用【】与纯段落表达）。" % (
             pdir, cfg.paths["prose_file_pattern"].replace("{ch:03d}", "KKK").replace("{title}", "章名")),
         "- **极低 Token 写稿规范**：只做 `Read 本包 → Write 正文`（如走 `run_workflow` 编排，机械自检由脚本自动执行，写手无需手动跑终端自检）。",
         "- **独立单章自检命令**：",
@@ -843,6 +843,38 @@ def cmd_qc_grep(a, cfg):
                 item["keyword"], item["total_hits"], item["chapter_count"], ", ".join(item["chapters"][:10]) or "无"))
 
 
+def cmd_clean_md(a, cfg):
+    loaded = mqc.load_manuscript_chapters(cfg, volumes=a.volumes)
+    changed_files = []
+    tot_counts = Counter()
+    for ch in loaded["chapters"]:
+        fp = cfg.root / ch["file"]
+        if not fp.exists():
+            continue
+        raw = fp.read_text(encoding="utf-8")
+        cleaned, info = prose_guards.clean_markdown_prose(raw)
+        if info["changed"]:
+            changed_files.append(ch["file"])
+            for k, v in (info.get("counts") or {}).items():
+                tot_counts[k] += v
+            if not a.dry_run:
+                fp.write_text(cleaned, encoding="utf-8", newline="\n")
+    res = {
+        "dry_run": bool(a.dry_run),
+        "scanned_chapters": len(loaded["chapters"]),
+        "changed_chapters": len(changed_files),
+        "counts": dict(tot_counts),
+        "sample_files": changed_files[:20],
+    }
+    if a.json:
+        out(json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        mode = "预览（未写入）" if a.dry_run else "已清洗写回"
+        out("正文 Markdown 清理%s：扫描 %d 章，变更 %d 章｜细目：%s" % (
+            mode, res["scanned_chapters"], res["changed_chapters"],
+            ", ".join(f"{k}={v}" for k, v in sorted(tot_counts.items())) or "无"))
+
+
 def cmd_audit(a, cfg):
     ctx = load_ctx(cfg, a.volume)
     sizes, named, groups, people_n, hits, failed = [], Counter(), Counter(), [], Counter(), []
@@ -1098,7 +1130,7 @@ def main():
     p.add_argument("--export-branch", default=None, help="导出平行分支 JSONL 路径")
     p.set_defaults(fn=cmd_retcon_branch)
 
-    p = sub.add_parser("qc-sweep", help="[v2.2] 完本全书 0-Token 扫雷（跳号/字数离群/形近漂移/口头禅热力图/POV/过度解释/人物蒸发/黄金10%）")
+    p = sub.add_parser("qc-sweep", help="[v2.2] 完本全书 0-Token 扫雷（跳号/字数离群/形近漂移/口头禅热力图/POV/过度解释/人物蒸发/黄金10%%）")
     p.add_argument("--source", default=None, help="可选：独立完本 .txt/.md 或散章目录路径")
     p.add_argument("--volumes", default=None, help="卷范围，如 1-3")
     p.add_argument("--no-write", action="store_true")
@@ -1126,6 +1158,12 @@ def main():
     p.add_argument("--volumes", default=None)
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_qc_grep)
+
+    p = sub.add_parser("clean-md", help="[v2.2] 0-Token 批量清除正文中的 Markdown 排版语法（**/斜体/反引号/>/列表/分隔线/表格）")
+    p.add_argument("--volumes", default=None, help="卷范围，如 1-5")
+    p.add_argument("--dry-run", action="store_true", help="仅预览统计，不写回文件")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_clean_md)
 
     # Allow --project before OR after subcommand
     argv = sys.argv[1:]

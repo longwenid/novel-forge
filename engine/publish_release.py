@@ -17,6 +17,7 @@ import hashlib
 import html
 import json
 import re
+import shutil
 import sys
 import zipfile
 from pathlib import Path
@@ -532,6 +533,37 @@ def _build_epub3(epub_path: Path, book_title: str, version: str, now_iso: str, c
             zf.writestr(path_in_zip, content, compress_type=zipfile.ZIP_DEFLATED)
 
 
+def _export_split_chapters(split_dir: Path, collected: list) -> dict:
+    """按卷分文件夹导出单章纯文本文件（release/分章正文/第X卷/第NNNN章_章名.txt），便于逐章投稿与归档。"""
+    if split_dir.exists():
+        shutil.rmtree(split_dir)
+    split_dir.mkdir(parents=True, exist_ok=True)
+    all_chs = [int(c.get("chapter", 0)) for vol in collected for c in vol.get("chapters", [])]
+    pad = max(3, len(str(max(all_chs)))) if all_chs else 3
+    total_written = 0
+    vol_counts = {}
+    for vol in collected:
+        vname = f"第{vol['volume_cn']}卷"
+        vdir = split_dir / vname
+        vdir.mkdir(parents=True, exist_ok=True)
+        vcnt = 0
+        for c in vol.get("chapters", []):
+            ch_num = int(c.get("chapter", 0))
+            raw_title = str(c.get("title") or "").strip()
+            # Strip leading "第N章" prefix so filename is "第0001章_章名.txt" without duplication
+            suffix = re.sub(r"^第\s*[〇零一二三四五六七八九十百千万两\d]+\s*[章回节]\s*[:：\-—._]?\s*", "", raw_title).strip()
+            safe_suffix = _safe_filename(suffix)[:60].strip(" _.") if suffix else ""
+            fname = f"第{ch_num:0{pad}d}章_{safe_suffix}.txt" if safe_suffix else f"第{ch_num:0{pad}d}章.txt"
+            lines = [raw_title, ""]
+            for p in c.get("paras", []):
+                lines += [p, ""]
+            (vdir / fname).write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8", newline="\n")
+            vcnt += 1
+            total_written += 1
+        vol_counts[vname] = vcnt
+    return {"chapters": total_written, "volumes": len(collected), "volume_counts": vol_counts}
+
+
 def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0", skip_deep_qc=False):
     require_deep = False if skip_deep_qc else None
     qc, collected = run_final_qc(cfg, vol_list, require_deep_qc=require_deep)
@@ -577,6 +609,7 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0",
     md_path = rel_dir / f"{safe_title}_正式版.md"
     txt_path = rel_dir / f"{safe_title}_正式版.txt"
     epub_path = rel_dir / f"{safe_title}_正式版.epub"
+    split_dir = rel_dir / "分章正文"
     manifest_path = rel_dir / "release-manifest.json"
 
     # Build Markdown release
@@ -617,11 +650,18 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0",
     md_path.write_text("\n".join(md_lines).rstrip() + "\n", encoding="utf-8", newline="\n")
     txt_path.write_text("\n".join(txt_lines).rstrip() + "\n", encoding="utf-8", newline="\n")
     _build_epub3(epub_path, book_title, version, now_iso, collected, qc["total_chapters"], qc["total_chars"])
+    split_info = _export_split_chapters(split_dir, collected)
 
     artifacts = {
         "markdown": {"path": cfg.rel_posix(md_path), "bytes": md_path.stat().st_size, "sha256": _sha256_file(md_path)},
         "txt": {"path": cfg.rel_posix(txt_path), "bytes": txt_path.stat().st_size, "sha256": _sha256_file(txt_path)},
         "epub": {"path": cfg.rel_posix(epub_path), "bytes": epub_path.stat().st_size, "sha256": _sha256_file(epub_path)},
+        "split_chapters": {
+            "path": cfg.rel_posix(split_dir),
+            "volumes": split_info["volumes"],
+            "chapters": split_info["chapters"],
+            "volume_counts": split_info["volume_counts"],
+        },
         "qc_report": {"path": cfg.rel_posix(qc_md), "sha256": _sha256_file(qc_md)},
     }
     wiki_rel = None
@@ -658,6 +698,7 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0",
         markdown=cfg.rel_posix(md_path),
         txt=cfg.rel_posix(txt_path),
         epub=cfg.rel_posix(epub_path),
+        split_chapters=cfg.rel_posix(split_dir),
         manifest=cfg.rel_posix(manifest_path),
         qc_report=cfg.rel_posix(qc_md),
     )

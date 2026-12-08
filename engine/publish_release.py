@@ -67,12 +67,117 @@ def _clean_chapter_for_release(raw_text: str, ch_num: int, fallback_title: str):
     return title, body_paras, chars
 
 
-def run_final_qc(cfg, vol_list):
-    """执行完本全书 0-Token 整体质检，返回结构化报告与待发布章节数据。"""
+def verify_deep_qc_signoff(cfg, vol_list, current_sha256: str) -> dict:
+    """0-Token 校验完本深度质检报告是否已完结、覆盖目标卷、正文指纹一致且无阻塞级已核实硬伤。"""
+    master_p = cfg.path("reports_dir") / "manuscript-qc-master.json"
+    block_sevs = [str(x).upper() for x in ((cfg.qc or {}).get("block_release_severities") or ["S", "A"])]
+    block_set = set(block_sevs)
+    res = {
+        "ok": False,
+        "required": True,
+        "skipped": False,
+        "report_path": cfg.rel_posix(master_p),
+        "status": "missing",
+        "manuscript_sha256": current_sha256,
+        "audited_sha256": "",
+        "verified_s_count": 0,
+        "verified_a_count": 0,
+        "blocking_verified_count": 0,
+        "blockers": [],
+    }
+    if not master_p.exists():
+        res["blockers"].append(
+            f"[深度质检未执行] 未找到完本深度质检总报告 {cfg.rel_posix(master_p)}，"
+            "严禁在完本质检结束前发布正式版（请先运行 workflows/manuscript_audit.py，或显式传 --skip-deep-qc / --force）。"
+        )
+        return res
+    try:
+        data = json.loads(master_p.read_text(encoding="utf-8"))
+    except Exception as ex:
+        res["status"] = "corrupt"
+        res["blockers"].append(f"[深度质检报告损坏] 无法解析 {cfg.rel_posix(master_p)}：{ex}")
+        return res
+
+    status = str(data.get("status") or ("completed" if "reduce_verified_sa" in data else "incomplete")).lower()
+    res["status"] = status
+    if status != "completed":
+        res["blockers"].append(
+            f"[深度质检未结束] {cfg.rel_posix(master_p)} 当前状态为「{status}」（质检尚未结束或中途中断），禁止提前发布正式版！"
+        )
+        return res
+
+    phases = data.get("phases_completed")
+    if isinstance(phases, list) and "reduce_verify" not in phases:
+        res["blockers"].append(
+            f"[深度质检不完整] {cfg.rel_posix(master_p)} 未完成 Reduce 全局对账与原文核实阶段（phases={phases}），禁止发布正式版！"
+        )
+
+    audited_vols = [int(x) for x in (data.get("volumes") or [])]
+    if audited_vols:
+        missing_vols = [int(v) for v in vol_list if int(v) not in audited_vols]
+        if missing_vols:
+            res["blockers"].append(
+                f"[深度质检覆盖不全] 报告仅覆盖卷 {audited_vols}，缺少待发布卷 {missing_vols}，请全量复检后再发布。"
+            )
+
+    audited_sha = str(data.get("manuscript_sha256") or "")
+    res["audited_sha256"] = audited_sha
+    if not audited_sha:
+        res["blockers"].append(
+            f"[深度质检缺少指纹] {cfg.rel_posix(master_p)} 缺少 manuscript_sha256 正文指纹，无法证明覆盖当前稿件，请重跑 workflows/manuscript_audit.py。"
+        )
+    elif current_sha256 and audited_sha != current_sha256:
+        res["blockers"].append(
+            f"[深度质检已过期] 质检后正文已修改（报告指纹 {audited_sha[:12]} ≠ 当前正文 {current_sha256[:12]}），请重跑 workflows/manuscript_audit.py 复检后再发布。"
+        )
+
+    verified_list = data.get("verified_reduce_findings") or []
+    s_cnt = int(data.get("verified_s_count", sum(1 for x in verified_list if str(x.get("severity", "")).upper() == "S")))
+    a_cnt = int(data.get("verified_a_count", sum(1 for x in verified_list if str(x.get("severity", "")).upper() == "A")))
+    if verified_list:
+        blk_cnt = sum(1 for x in verified_list if str(x.get("severity", "")).upper() in block_set)
+    else:
+        blk_cnt = int(data.get("blocking_verified_count", (s_cnt if "S" in block_set else 0) + (a_cnt if "A" in block_set else 0)))
+    res["verified_s_count"] = s_cnt
+    res["verified_a_count"] = a_cnt
+    res["blocking_verified_count"] = blk_cnt
+
+    if blk_cnt > 0:
+        res["blockers"].append(
+            f"[深度质检未通过] 存在 {blk_cnt} 条经原文核实成立的 {'/'.join(block_sevs)} 级硬伤（S={s_cnt}, A={a_cnt}），"
+            f"请先按 work/reports/manuscript-qc-master.md 修补并复检清零后再发布正式版！"
+        )
+    elif data.get("release_ready") is False:
+        res["blockers"].append(
+            f"[深度质检未签发放行] {cfg.rel_posix(master_p)} 标记 release_ready=false（可能存在扫雷硬阻塞），请先复检清零。"
+        )
+
+    res["ok"] = len(res["blockers"]) == 0
+    return res
+
+
+def run_final_qc(cfg, vol_list, require_deep_qc=None):
+    """执行完本全书 0-Token 整体质检与深度质检签章校验，返回结构化报告与待发布章节数据。"""
     blockers = []
     warnings = []
     volumes_report = []
     collected_volumes = []
+
+    # 0. Active QC workflow lock guard: block publishing if a QC workflow is currently running
+    ws_state_p = cfg.path("reports_dir") / "workshop-state.json"
+    if ws_state_p.exists():
+        try:
+            ws_st = json.loads(ws_state_p.read_text(encoding="utf-8"))
+            ar = ws_st.get("active_run") or {}
+            if str(ar.get("status") or "").lower() == "running" and str(ar.get("workflow") or "") in (
+                "manuscript_audit", "consistency_audit", "volume_outline_check"
+            ):
+                blockers.append(
+                    f"[质检工作流运行中] 检测到质检工作流「{ar.get('workflow_label') or ar.get('workflow')}」仍在运行"
+                    f"（当前阶段：{ar.get('current_phase') or '执行中'}），必须等待质检完全结束后才允许发布正式版！"
+                )
+        except Exception:
+            pass
 
     # 1. Config schema check
     cfg_path = cfg.root / "novel.config.json"
@@ -104,6 +209,13 @@ def run_final_qc(cfg, vol_list):
         vcn = num_to_cn(v)
         o = Outline(v, cfg)
         guard_cfg = prose_guards.load_guard_config(cfg, v)
+        ch_status_map = {}
+        cs_p = cfg.volume_work_dir(v) / "ctx" / "chapter_status.json"
+        if cs_p.exists():
+            try:
+                ch_status_map = json.loads(cs_p.read_text(encoding="utf-8"))
+            except Exception:
+                ch_status_map = {}
         if o.ok and o.chapters:
             expected_chs = sorted(o.chapters.keys())
         else:
@@ -146,6 +258,16 @@ def run_final_qc(cfg, vol_list):
             if g_issues:
                 for gi in g_issues:
                     blockers.append(f"[卷{vcn} ch{ch:03d} 守卫] {gi}")
+                    vol_blockers += 1
+
+            st_rec = ch_status_map.get(str(ch))
+            if isinstance(st_rec, dict):
+                st_stage = str(st_rec.get("stage") or "")
+                st_gate = bool(st_rec.get("gate_passed", True))
+                if st_stage in ("drafted", "warning") or not st_gate:
+                    blockers.append(
+                        f"[卷{vcn} ch{ch:03d} 质检未完结] 章节终态为「{st_stage or '未定稿'}」（gate_passed={st_gate}），须完成门控与审稿后再发布"
+                    )
                     vol_blockers += 1
 
             title, paras, chars = _clean_chapter_for_release(raw_text, ch, ch_title_fallback)
@@ -203,18 +325,43 @@ def run_final_qc(cfg, vol_list):
         if sw["tic_heatmap"]["hot_chapter_count"]:
             warnings.append(f"[单章口头禅热力] 共 {sw['tic_heatmap']['hot_chapter_count']} 章命中阈值，详见 {sw.get('report_md', 'manuscript-sweep.md')}")
 
+    # 4. 完本深度质检签章与全书正文 SHA-256 指纹强门控（杜绝“质检未结束/过期/仍有 S·A 硬伤就发布正式版”）
+    fp_info = manuscript_qc.compute_manuscript_fingerprint(cfg, vol_list=vol_list) if total_chapters > 0 else {"manuscript_sha256": ""}
+    cur_sha = fp_info.get("manuscript_sha256", "")
+    need_deep = bool((cfg.qc or {}).get("require_deep_audit_before_release", True)) if require_deep_qc is None else bool(require_deep_qc)
+    if need_deep and total_chapters > 0:
+        deep_qc = verify_deep_qc_signoff(cfg, vol_list, cur_sha)
+        for db in deep_qc.get("blockers") or []:
+            blockers.append(db)
+    else:
+        deep_qc = {
+            "ok": True,
+            "required": False,
+            "skipped": True,
+            "report_path": cfg.rel_posix(cfg.path("reports_dir") / "manuscript-qc-master.json"),
+            "status": "skipped",
+            "manuscript_sha256": cur_sha,
+            "audited_sha256": "",
+            "verified_s_count": 0,
+            "verified_a_count": 0,
+            "blocking_verified_count": 0,
+            "blockers": [],
+        }
+
     qc = dict(
         ok=len(blockers) == 0 and total_chapters > 0,
         title=cfg.book.get("title", "未命名长篇"),
         volumes=vol_list,
         total_chapters=total_chapters,
         total_chars=total_chars,
+        manuscript_sha256=cur_sha,
         blocker_count=len(blockers),
         warning_count=len(warnings),
         blockers=blockers,
         warnings=warnings,
         volume_stats=volumes_report,
         manuscript_sweep=sweep_summary,
+        deep_qc=deep_qc,
     )
     return qc, collected_volumes
 
@@ -247,6 +394,16 @@ def write_qc_reports(cfg, qc):
         lines += ["", "## 阻塞项清单（须清零后再发布）", ""]
         for b in qc["blockers"][:80]:
             lines.append(f"- {b}")
+    dq = qc.get("deep_qc") or {}
+    if dq:
+        lines += [
+            "",
+            "## 完本深度质检签章门控",
+            "",
+            f"- 签章状态：**{dq.get('status', 'unknown')}**｜是否必需：`{dq.get('required', True)}`｜是否通过：`{dq.get('ok', False)}`",
+            f"- 正文 SHA-256 指纹：`{(dq.get('manuscript_sha256') or '')[:16]}`｜报告指纹：`{(dq.get('audited_sha256') or '无')[:16]}`",
+            f"- 核实成立硬伤：S={dq.get('verified_s_count', 0)} / A={dq.get('verified_a_count', 0)}｜阻断项={dq.get('blocking_verified_count', 0)}",
+        ]
     sw = qc.get("manuscript_sweep") or {}
     if sw:
         lines += [
@@ -374,8 +531,9 @@ def _build_epub3(epub_path: Path, book_title: str, version: str, now_iso: str, c
             zf.writestr(path_in_zip, content, compress_type=zipfile.ZIP_DEFLATED)
 
 
-def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0"):
-    qc, collected = run_final_qc(cfg, vol_list)
+def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0", skip_deep_qc=False):
+    require_deep = False if skip_deep_qc else None
+    qc, collected = run_final_qc(cfg, vol_list, require_deep_qc=require_deep)
     qc_md, qc_json = write_qc_reports(cfg, qc)
 
     if check_only:
@@ -386,6 +544,8 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0")
             blocker_count=qc["blocker_count"],
             total_chapters=qc["total_chapters"],
             total_chars=qc["total_chars"],
+            manuscript_sha256=qc.get("manuscript_sha256", ""),
+            deep_qc=qc.get("deep_qc") or {},
             qc_report=cfg.rel_posix(qc_md),
             qc_json=cfg.rel_posix(qc_json),
             blockers=qc["blockers"][:30],
@@ -399,10 +559,12 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0")
             blocker_count=qc["blocker_count"],
             total_chapters=qc["total_chapters"],
             total_chars=qc["total_chars"],
+            manuscript_sha256=qc.get("manuscript_sha256", ""),
+            deep_qc=qc.get("deep_qc") or {},
             qc_report=cfg.rel_posix(qc_md),
             qc_json=cfg.rel_posix(qc_json),
             blockers=qc["blockers"][:30],
-            message="完本整体质检未通过，已阻断正式版发布（清零阻塞项后重试，或显式 --force）。",
+            message="完本质检未结束或存在未清零阻塞项，已硬阻断正式版发布（请先完成质检并清零阻塞项，或显式 --skip-deep-qc / --force）。",
         )
 
     rel_dir = cfg.path("release_dir") if "release_dir" in cfg.paths else (cfg.root / "release")
@@ -474,6 +636,8 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0")
         published_at=now_iso,
         qc_passed=qc["ok"],
         forced=bool(force and not qc["ok"]),
+        manuscript_sha256=qc.get("manuscript_sha256", ""),
+        deep_qc=qc.get("deep_qc") or {},
         total_volumes=len(collected),
         total_chapters=qc["total_chapters"],
         total_chars=qc["total_chars"],
@@ -508,6 +672,7 @@ def main():
     ap.add_argument("--volumes", default=None, help="卷范围，如 1-3（默认全卷）")
     ap.add_argument("--version", default="v1.0.0", help="发布版本号，默认 v1.0.0")
     ap.add_argument("--check-only", action="store_true", help="仅运行完本整体质检，不输出正式版文件")
+    ap.add_argument("--skip-deep-qc", action="store_true", help="显式跳过深度质检签章校验（仅做 0-Token 机械门检查，默认必须先完成 manuscript_audit）")
     ap.add_argument("--force", action="store_true", help="即使存在质检阻塞项仍强制发布正式版")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
@@ -515,7 +680,7 @@ def main():
     cfg = load_config(a.project)
     vol_spec = a.volumes or f"1-{cfg.volume_count()}"
     vol_list = expand_volume_spec(vol_spec, max_vol=999)
-    res = publish_book(cfg, vol_list, check_only=a.check_only, force=a.force, version=a.version)
+    res = publish_book(cfg, vol_list, check_only=a.check_only, force=a.force, version=a.version, skip_deep_qc=a.skip_deep_qc)
 
     if a.json:
         print(json.dumps(res, ensure_ascii=False, indent=1))

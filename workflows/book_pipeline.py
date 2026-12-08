@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """Antigravity run_workflow 端到端全链路总流水线 (book_pipeline)。
 
-完整串联 5 大阶段（全部 0-Token 机械门把关，支持按阶段开关与断点续跑）：
+完整串联 6 大阶段（任何质检未结束或存在阻塞项时硬拦截发布，严禁提前出正式版）：
   Stage 1 · 大纲开始质检：validate-config + check_arch + check_arch_series + check_outline_qc + check_outline_triage + check_series
   Stage 2 · 细纲拼装与质检：finalize_volume（若存在 parts/act*.md）+ check_fidelity + ctx.py audit
   Stage 3 · 正文撰写闭环：断点续跑 + 按需章包（Lookahead + 上章 END_STATE）+ 微批次写稿 + 硬门控（2000-8000/DUPS/守卫）+ Lxxx 定向修复 + 精简审稿
-  Stage 4 · 完本整体质检：全书 check_series + check_book_scale + 逐卷 check_prose_continuity + publish_release --check-only + SHA-256 基线快照
-  Stage 5 · 发布正式版：零阻塞放行后编译 release/<书名>_正式版.md + .txt + release-manifest.json
+  Stage 4 · 完本机械质检：全书 check_series + check_book_scale + 逐卷 check_prose_continuity + publish_release --check-only --skip-deep-qc + 单章微创自愈
+  Stage 5 · 完本深度质检门（默认开启，发布前必过）：Map/v2事件流建账 + Reduce 六大绝症 + 0-Token grep 前置 + 独立核实员 + 落盘带 SHA-256 指纹的 manuscript-qc-master.json 签章
+  Stage 6 · 发布正式版（仅当 Stage 4 机械质检与 Stage 5 深度质检全部完结且零阻塞放行后执行）：编译 release/<书名>_正式版.md/.txt/.epub + release-manifest.json
 
 输入 Args:
   project (str, 可选): 项目根目录，默认 WORKSPACES[0]
@@ -18,10 +19,12 @@
   outline_qc (bool, 默认 True): 是否执行 Stage 1 大纲质检
   detail_qc (bool, 默认 True): 是否执行 Stage 2 细纲拼装与体例质检
   write_prose (bool, 默认 True): 是否执行 Stage 3 正文撰写
-  final_qc (bool, 默认 True): 是否执行 Stage 4 完本整体质检
-  publish (bool, 默认 True): 是否执行 Stage 5 发布正式版
-  strict_gates (bool, 默认 False): Stage 1/2 发现阻塞时是否立刻停线（默认记录报告并继续；发布前 Stage 4 默认严格阻断）
-  force_publish (bool, 默认 False): 忽略 Stage 4 阻塞项强制发布正式版
+  final_qc (bool, 默认 True): 是否执行 Stage 4 完本机械整体质检
+  deep_qc (bool, 默认 True): 是否在发布前执行 Stage 5 完本深度质检签章门
+  skip_deep_qc (bool, 默认 False): 显式跳过 Stage 5 深度质检签章（仅做机械放行）
+  publish (bool, 默认 True): 是否执行 Stage 6 发布正式版（质检未结束/有阻塞时自动硬阻断）
+  strict_gates (bool, 默认 False): Stage 1/2 发现阻塞时是否立刻停线（Stage 4/5 默认对发布严格硬阻断）
+  force_publish (bool, 默认 False): 忽略 Stage 4/5 阻塞项强制发布正式版
   release_version (str, 默认 "v1.0.0"): 正式版版本号
 """
 import json
@@ -62,8 +65,10 @@ sys.path.insert(0, str(engine))
 from config_loader import expand_volume_spec, load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline  # noqa: E402
 import ctx_prose_review  # noqa: E402
+import manuscript_qc as mqc  # noqa: E402
 import narrative_telemetry as nt  # noqa: E402
 import prose_guards  # noqa: E402
+import publish_release as pr  # noqa: E402
 import workshop_telemetry as wt  # noqa: E402
 import world_kernel as wk  # noqa: E402
 
@@ -77,6 +82,9 @@ do_outline_qc = args.get("outline_qc", True) is not False
 do_detail_qc = args.get("detail_qc", True) is not False
 do_write_prose = args.get("write_prose", True) is not False
 do_final_qc = args.get("final_qc", True) is not False
+skip_deep_qc = bool(args.get("skip_deep_qc", False))
+do_deep_qc = (args.get("deep_qc", True) is not False) and (not skip_deep_qc)
+force_map = bool(args.get("force_map", False))
 do_publish = args.get("publish", True) is not False
 strict_gates = bool(args.get("strict_gates", False))
 auto_fix_outline = args.get("auto_fix_outline", True) is not False
@@ -88,6 +96,7 @@ writer_model = args.get("writer_model") or cfg.budget.get("writer_model", "inher
 climax_model = args.get("climax_model") or cfg.budget.get("climax_model", "pro")
 reviewer_model = args.get("reviewer_model") or cfg.budget.get("reviewer_model", "inherit")
 act_review_model = args.get("act_review_model") or cfg.budget.get("act_review_model", "flash")
+verify_model = args.get("verify_model") or cfg.budget.get("verify_model", "flash")
 reports_dir = cfg.path("reports_dir")
 reports_dir.mkdir(parents=True, exist_ok=True)
 
@@ -144,8 +153,8 @@ dash_path = tracker.start_run(
         ("大纲质检", "0-token"),
         ("细纲拼装质检", "0-token"),
         ("正文撰写", writer_model if do_write_prose else "0-token"),
-        ("审稿与门控", reviewer_model if (do_write_prose and do_review) else "0-token"),
-        ("完本整体质检", "0-token"),
+        ("完本机械质检", "0-token"),
+        ("完本深度质检门", reviewer_model if do_deep_qc else "0-token"),
         ("发布正式版", "0-token"),
     ],
     active_role="全链路出版编排器",
@@ -469,13 +478,14 @@ if do_write_prose:
 pipeline_stages["stage3_write_prose"] = {"volumes": summary_volumes}
 
 # ==============================================================================
-# Stage 4: 完本后全书整体质检 (0-Token)
+# Stage 4: 完本机械整体质检 (0-Token + 单章微创自愈)
 # ==============================================================================
-final_qc_res = {"qc_passed": True, "blocker_count": 0}
+stage3_has_failed = any(s.get("failed") for s in summary_volumes)
+final_qc_res = {"qc_passed": not stage3_has_failed, "blocker_count": 0 if not stage3_has_failed else 1, "blockers": []}
 snap_out = ""
 if do_final_qc:
-    phase("4. 完本后全书整体质检（连贯性 + 规模病 + 全卷连续性与守卫 + 发布放行门，0 Token）")
-    tracker.set_phase(5, "4. 完本整体质检", role="Python 终检引擎", model="0-token")
+    phase("4. 完本后全书机械质检（连贯性 + 规模病 + 全卷连续性与守卫 + 单章微创自愈，0 Token）")
+    tracker.set_phase(4, "4. 完本机械质检", role="Python 终检引擎", model="0-token")
     _, ser_end = run_py(engine / "check_series.py", ["--project", str(project_root)], project_root)
     _, scale_end = run_py(engine / "check_book_scale.py", ["--project", str(project_root), "--volumes", vol_spec], project_root)
     tracker.record_zero_op(2)
@@ -497,7 +507,7 @@ if do_final_qc:
 
     rc_fqc, raw_fqc = run_py(
         engine / "publish_release.py",
-        ["--project", str(project_root), "--volumes", vol_spec, "--check-only", "--json"],
+        ["--project", str(project_root), "--volumes", vol_spec, "--check-only", "--skip-deep-qc", "--json"],
         project_root,
     )
     tracker.record_zero_op(1)
@@ -542,7 +552,7 @@ if do_final_qc:
                 break
             rc_fqc, raw_fqc = run_py(
                 engine / "publish_release.py",
-                ["--project", str(project_root), "--volumes", vol_spec, "--check-only", "--json"],
+                ["--project", str(project_root), "--volumes", vol_spec, "--check-only", "--skip-deep-qc", "--json"],
                 project_root,
             )
             tracker.record_zero_op(1)
@@ -557,34 +567,255 @@ if do_final_qc:
         tracker.record_zero_op(1)
     pipeline_stages["stage4_final_qc"] = final_qc_res
     tracker.log_event(
-        f"Stage 4 完本终检：{'PASS' if final_qc_res.get('qc_passed') else 'BLOCKED'}（阻塞 {final_qc_res.get('blocker_count', 0)} 条）",
+        f"Stage 4 完本机械质检：{'PASS' if final_qc_res.get('qc_passed') else 'BLOCKED'}（阻塞 {final_qc_res.get('blocker_count', 0)} 条）",
         level="ok" if final_qc_res.get("qc_passed") else "warn",
-        phase="完本终检",
+        phase="完本机械质检",
     )
-    log(f"Stage 4 完本整体质检：{'通过' if final_qc_res.get('qc_passed') else '阻断'}（报告：{final_qc_res.get('qc_report', '')}）")
+    log(f"Stage 4 完本机械质检：{'通过' if final_qc_res.get('qc_passed') else '阻断'}（报告：{final_qc_res.get('qc_report', '')}）")
 
 # ==============================================================================
-# Stage 5: 发布正式版 (0-Token)
+# Stage 5: 完本深度质检放行门（必须先于 Stage 6 发布完成并签章，严禁质检未完就发布）
+# ==============================================================================
+deep_qc_signoff = {"ok": skip_deep_qc, "skipped": skip_deep_qc, "status": "skipped" if skip_deep_qc else "not_run", "blockers": []}
+if do_deep_qc:
+    if (stage3_has_failed or not final_qc_res.get("qc_passed")) and not force_publish:
+        deep_qc_signoff = {
+            "ok": False,
+            "skipped": False,
+            "status": "blocked_by_stage4",
+            "blockers": ["Stage 3/4 机械质检未通过，已阻断进入深度质检与正式版发布。"],
+        }
+        pipeline_stages["stage5_deep_qc"] = deep_qc_signoff
+        log("Stage 5 深度质检跳过：Stage 3/4 机械质检未清零，已阻断发布。")
+    else:
+        phase("5. 完本深度质检放行门（Map/v2建账 → Reduce六大绝症 → 0-Token检索前置+独立核实 → 签章指纹）")
+        tracker.set_phase(5, "5. 完本深度质检门", role="Deep-QC-Gate", model=reviewer_model)
+        loaded_q = mqc.load_manuscript_chapters(cfg, volumes=vol_spec)
+        q_chapters = loaded_q["chapters"]
+        q_fp = mqc.compute_manuscript_fingerprint(cfg, chapters=q_chapters)
+        existing_signoff = pr.verify_deep_qc_signoff(cfg, vol_list, q_fp["manuscript_sha256"])
+        tracker.record_zero_op(1)
+
+        if existing_signoff.get("status") == "completed" and existing_signoff.get("audited_sha256") == q_fp["manuscript_sha256"]:
+            deep_qc_signoff = existing_signoff
+            log(f"Stage 5 复用已完结同指纹深度质检签章：ok={deep_qc_signoff['ok']}｜S={deep_qc_signoff['verified_s_count']} / A={deep_qc_signoff['verified_a_count']}")
+        else:
+            qc_dir = reports_dir / "qc"
+            ledgers_dir = qc_dir / "ledgers"
+            qc_dir.mkdir(parents=True, exist_ok=True)
+            ledgers_dir.mkdir(parents=True, exist_ok=True)
+            master_json_p = reports_dir / "manuscript-qc-master.json"
+            master_md_p = reports_dir / "manuscript-qc-master.md"
+            book_title = str((cfg.book or {}).get("title") or "未命名长篇")
+
+            # 开跑前先写入 running 锁，杜绝质检期间任何并发发布越权放行
+            wt.atomic_replace_text(
+                master_json_p,
+                json.dumps({
+                    "status": "running",
+                    "release_ready": False,
+                    "started_at": wt.now_iso(),
+                    "title": book_title,
+                    "volumes": q_fp["volumes"],
+                    "total_chapters": len(q_chapters),
+                    "manuscript_sha256": q_fp["manuscript_sha256"],
+                    "phases_completed": [],
+                    "message": "book_pipeline Stage 5 深度质检运行中，结束前禁止发布正式版。",
+                }, ensure_ascii=False, indent=2) + "\n",
+            )
+
+            sw_q = mqc.sweep_manuscript(cfg, volumes=vol_spec, write_reports=True)
+            ch_target = int((cfg.qc or {}).get("map_chunk_chars", 20000))
+            chunks_q = mqc.chunk_manuscript(cfg, q_chapters, target_chars=ch_target)
+            gloss_p = cfg.root / chunks_q["glossary_md"]
+            gloss_txt = gloss_p.read_text(encoding="utf-8") if gloss_p.exists() else ""
+            full_ledger_p = qc_dir / "full-book-ledger.md"
+            tracker.record_zero_op(2)
+
+            if wk.has_world_ledger(cfg) and not force_map:
+                mqc.export_world_ledger_as_audit_md(cfg, out_path=full_ledger_p)
+                tracker.record_zero_op(1)
+            elif chunks_q["batches"]:
+                bp_map_schema = {
+                    "type": "object",
+                    "properties": {"batch_range": {"type": "string"}, "ledger_markdown": {"type": "string"}},
+                    "required": ["batch_range", "ledger_markdown"],
+                }
+                parts_md = []
+                for b in chunks_q["batches"]:
+                    lp = ledgers_dir / f"batch_{b['batch_id']:03d}_{b['sha256'][:12]}.md"
+                    if not (lp.exists() and lp.stat().st_size > 80):
+                        m_res = await agent(
+                            "你是严谨小说档案管理员。只提状态变化、硬设定与伏笔（每条附章号与 `检索词: 词1/词2`），按词典统一规范名，禁脑补。\n"
+                            f"读取切片：`{b['abs_path']}`\n{gloss_txt[:3000]}\n返回 JSON {{batch_range, ledger_markdown}}。",
+                            schema=bp_map_schema,
+                            role=f"Archivist-B{b['batch_id']:03d}",
+                            model=act_review_model,
+                        )
+                        lp.write_text(f"## 批次 #{b['batch_id']:03d}：{m_res.get('batch_range', '')}\n\n{(m_res.get('ledger_markdown') or '').strip()}\n", encoding="utf-8", newline="\n")
+                        tracker.record_llm_call(act_review_model, wt.estimate_tokens(b["chars"]) + 800, 1200)
+                    parts_md.append(lp.read_text(encoding="utf-8"))
+                full_ledger_p.write_text(f"# 《{book_title}》全书状态总账（{len(q_chapters)} 章）\n\n" + "\n---\n\n".join(parts_md), encoding="utf-8", newline="\n")
+
+            bp_reduce_schema = {
+                "type": "object",
+                "properties": {
+                    "findings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "ref": {"type": "string"},
+                                "dimension": {"type": "string"},
+                                "severity": {"type": "string", "enum": ["S", "A", "B"]},
+                                "chapters": {"type": "string"},
+                                "conflict_detail": {"type": "string"},
+                                "min_cost_fix": {"type": "string"},
+                                "verify_keywords": {"type": "array", "items": {"type": "string"}},
+                            },
+                            "required": ["ref", "dimension", "severity", "chapters", "conflict_detail", "min_cost_fix", "verify_keywords"],
+                        },
+                    },
+                    "top3_fatal_summary": {"type": "string"},
+                },
+                "required": ["findings", "top3_fatal_summary"],
+            }
+            bp_verify_schema = {
+                "type": "object",
+                "properties": {"ref": {"type": "string"}, "holds": {"type": "boolean"}, "evidence_note": {"type": "string"}},
+                "required": ["ref", "holds", "evidence_note"],
+            }
+            r_res = await agent(
+                f"你是超长篇逻辑审计总监（独立窗口，禁客套、无硬伤不凑数）。请审阅《{book_title}》状态总账 `{full_ledger_p.as_posix()}` 与扫雷报告 `{(qc_dir / 'manuscript-sweep.md').as_posix()}`。\n"
+                "审查六大绝症（战力吃书/人物蒸发与伤势时空/烂尾伏笔/时间线算术/换地图复读/结局自洽）。每条给精确前后矛盾章号、1-4 个 verify_keywords 与最小成本补丁。返回 JSON {findings, top3_fatal_summary}。",
+                schema=bp_reduce_schema,
+                role="DeepQC-Reduce",
+                model=reviewer_model,
+            )
+            red_findings = r_res.get("findings") or []
+            tracker.record_llm_call(reviewer_model, wt.estimate_tokens(full_ledger_p.stat().st_size if full_ledger_p.exists() else 4000) + 1200, 1200)
+
+            ver_sa = []
+            sa_cands = [f for f in red_findings if str(f.get("severity", "")).upper() in ("S", "A")][:15]
+            if sa_cands:
+                ver_agent = agent(
+                    f"你是独立原文核实员（只读不改文件）。项目根目录：`{project_root.as_posix()}`。结合 Python 0-Token 全文检索回执核实每条 S/A 硬伤，若为误报/Map漏记果断判 holds=false。",
+                    role="DeepQC-Verifier",
+                    model=verify_model,
+                )
+                for item in sa_cands:
+                    kws = item.get("verify_keywords") or []
+                    grep_r = mqc.verify_keywords_in_manuscript(q_chapters, kws, max_hits_per_kw=8) if kws else {"results": []}
+                    tracker.record_zero_op(1)
+                    vr = await ver_agent(
+                        "核实条目：\n" + json.dumps(item, ensure_ascii=False)
+                        + "\n\n0-Token 全文检索回执：\n" + json.dumps(grep_r, ensure_ascii=False)[:3200]
+                        + "\n至多读 3 次切片，返回 {ref, holds, evidence_note}。",
+                        schema=bp_verify_schema,
+                    )
+                    tracker.record_llm_call(verify_model, 2800, 240)
+                    if vr.get("holds"):
+                        enr = dict(item)
+                        enr["verified_note"] = vr.get("evidence_note", "")
+                        ver_sa.append(enr)
+                del ver_agent
+
+            blk_sevs = {str(x).upper() for x in ((cfg.qc or {}).get("block_release_severities") or ["S", "A"])}
+            s_cnt = sum(1 for x in ver_sa if str(x.get("severity", "")).upper() == "S")
+            a_cnt = sum(1 for x in ver_sa if str(x.get("severity", "")).upper() == "A")
+            blk_cnt = sum(1 for x in ver_sa if str(x.get("severity", "")).upper() in blk_sevs)
+            rel_ready = bool(sw_q.get("ok_hard_gates") and blk_cnt == 0)
+
+            master_obj = {
+                "status": "completed",
+                "completed_at": wt.now_iso(),
+                "release_ready": rel_ready,
+                "block_release_severities": sorted(blk_sevs),
+                "title": book_title,
+                "volumes": q_fp["volumes"],
+                "manuscript_sha256": q_fp["manuscript_sha256"],
+                "phases_completed": ["sweep", "map", "reduce_verify", "master_report"],
+                "recommended_qc_mode": sw_q["recommended_qc_mode"],
+                "total_chapters": len(q_chapters),
+                "total_chars": sw_q["length"].get("stats", {}).get("total_chars", 0),
+                "hard_blocker_count": sw_q["hard_blocker_count"],
+                "sweep_report": sw_q.get("report_md", ""),
+                "full_ledger": cfg.rel_posix(full_ledger_p) if full_ledger_p.exists() else "",
+                "reduce_candidates": len(red_findings),
+                "reduce_verified_sa": len(ver_sa),
+                "verified_s_count": s_cnt,
+                "verified_a_count": a_cnt,
+                "blocking_verified_count": blk_cnt,
+                "top3_fatal_summary": [r_res.get("top3_fatal_summary") or ""],
+                "verified_reduce_findings": ver_sa,
+                "all_reduce_findings": red_findings,
+            }
+            wt.atomic_replace_text(master_json_p, json.dumps(master_obj, ensure_ascii=False, indent=2) + "\n")
+            md_q = [
+                f"# 《{book_title}》完本深度质检签章报告（book_pipeline Stage 5）",
+                "",
+                f"- 放行签章：**{'PASS（允许发布正式版）' if rel_ready else f'BLOCKED（核实成立 {blk_cnt} 条 {sorted(blk_sevs)} 级硬伤，已阻断发布）'}**",
+                f"- 正文校验指纹：`{q_fp['manuscript_sha256'][:16]}…`｜覆盖卷：{q_fp['volumes']}",
+                f"- 核实硬伤：S={s_cnt} / A={a_cnt}（候选 {len(red_findings)} 条）",
+                "",
+                f"- 致命摘要：{r_res.get('top3_fatal_summary') or '无'}",
+                "",
+            ]
+            for vf in ver_sa:
+                md_q.append(f"- **[{vf['severity']}] {vf['dimension']} ({vf['chapters']})**：{vf['conflict_detail']} → 修补：{vf['min_cost_fix']}")
+            wt.atomic_replace_text(master_md_p, "\n".join(md_q) + "\n")
+            deep_qc_signoff = pr.verify_deep_qc_signoff(cfg, vol_list, q_fp["manuscript_sha256"])
+
+        pipeline_stages["stage5_deep_qc"] = deep_qc_signoff
+        tracker.log_event(
+            f"Stage 5 深度质检门：{'PASS 签章放行' if deep_qc_signoff.get('ok') else 'BLOCKED 阻断发布'}（S={deep_qc_signoff.get('verified_s_count', 0)}/A={deep_qc_signoff.get('verified_a_count', 0)}）",
+            level="ok" if deep_qc_signoff.get("ok") else "warn",
+            phase="深度质检门",
+        )
+        log(f"Stage 5 深度质检门：{'通过' if deep_qc_signoff.get('ok') else '阻断'}（阻塞 {len(deep_qc_signoff.get('blockers') or [])} 项）")
+
+# ==============================================================================
+# Stage 6: 发布正式版（强依赖 Stage 4 机械质检 + Stage 5 深度质检全部完结通过）
 # ==============================================================================
 publish_res = {"published": False, "skipped": not do_publish}
 if do_publish:
-    phase(f"5. 编译发布正式版（{release_version}，0 Token）")
-    tracker.set_phase(6, "5. 发布正式版", role="Python 发布引擎", model="0-token")
-    pub_cli = ["--project", str(project_root), "--volumes", vol_spec, "--version", release_version, "--json"]
-    if force_publish:
-        pub_cli.append("--force")
-    rc_pub, raw_pub = run_py(engine / "publish_release.py", pub_cli, project_root)
-    tracker.record_zero_op(1)
-    try:
-        publish_res = json.loads(raw_pub)
-    except Exception:
-        publish_res = {"published": rc_pub == 0, "raw": raw_pub[:400]}
-    pipeline_stages["stage5_publish"] = publish_res
-    tracker.log_event(
-        f"Stage 5 正式版发布：{'成功 ' + str(publish_res.get('markdown', '')) if publish_res.get('published') else '已阻断（请先清零阻塞项）'}",
-        level="ok" if publish_res.get("published") else "warn",
-        phase="发布正式版",
-    )
+    qc_gate_ok = (not stage3_has_failed) and bool(final_qc_res.get("qc_passed")) and (skip_deep_qc or bool(deep_qc_signoff.get("ok")))
+    if not qc_gate_ok and not force_publish:
+        blk_reasons = list(final_qc_res.get("blockers") or []) + list(deep_qc_signoff.get("blockers") or [])
+        if stage3_has_failed:
+            blk_reasons.insert(0, "Stage 3 存在未清零机械门章节")
+        publish_res = {
+            "published": False,
+            "check_only": False,
+            "qc_passed": False,
+            "blocked_by": "stage4_final_qc" if not final_qc_res.get("qc_passed") else "stage5_deep_qc",
+            "blocker_count": len(blk_reasons),
+            "blockers": blk_reasons[:30],
+            "message": "质检尚未全部通过（存在机械或深度质检阻塞项），已硬阻断 Stage 6 正式版发布！请先修补并复检清零后再发布。",
+        }
+        pipeline_stages["stage6_publish"] = publish_res
+        tracker.log_event("Stage 6 正式版发布已硬阻断（质检未全部清零）", level="warn", phase="发布正式版")
+        log(f"Stage 6 正式版发布已硬阻断：{publish_res['message']}")
+    else:
+        phase(f"6. 编译发布正式版（{release_version}，0 Token）")
+        tracker.set_phase(6, "6. 发布正式版", role="Python 发布引擎", model="0-token")
+        pub_cli = ["--project", str(project_root), "--volumes", vol_spec, "--version", release_version, "--json"]
+        if skip_deep_qc:
+            pub_cli.append("--skip-deep-qc")
+        if force_publish:
+            pub_cli.append("--force")
+        rc_pub, raw_pub = run_py(engine / "publish_release.py", pub_cli, project_root)
+        tracker.record_zero_op(1)
+        try:
+            publish_res = json.loads(raw_pub)
+        except Exception:
+            publish_res = {"published": rc_pub == 0, "raw": raw_pub[:400]}
+        pipeline_stages["stage6_publish"] = publish_res
+        tracker.log_event(
+            f"Stage 6 正式版发布：{'成功 ' + str(publish_res.get('markdown', '')) if publish_res.get('published') else '已阻断（请先清零阻塞项）'}",
+            level="ok" if publish_res.get("published") else "warn",
+            phase="发布正式版",
+        )
 
 rep_path = reports_dir / "book-pipeline-summary.md"
 rep_lines = [
@@ -592,15 +823,16 @@ rep_lines = [
     "",
     f"- 处理卷次：{vol_spec}｜版本号：{release_version}",
     f"- 基线快照：{snap_out or '未更新'}",
-    f"- 完本整体质检：{'PASS' if final_qc_res.get('qc_passed') else 'BLOCKED'}（阻塞 {final_qc_res.get('blocker_count', 0)} 条）",
-    f"- 正式版发布：{'已发布 → ' + str(publish_res.get('markdown', '')) + ' / ' + str(publish_res.get('txt', '')) if publish_res.get('published') else '未发布（见 final-release-qc.md）'}",
+    f"- Stage 4 完本机械质检：{'PASS' if final_qc_res.get('qc_passed') else 'BLOCKED'}（阻塞 {final_qc_res.get('blocker_count', 0)} 条）",
+    f"- Stage 5 完本深度质检门：{'PASS' if deep_qc_signoff.get('ok') else 'BLOCKED'}（状态 {deep_qc_signoff.get('status', 'unknown')}｜S={deep_qc_signoff.get('verified_s_count', 0)} / A={deep_qc_signoff.get('verified_a_count', 0)}）",
+    f"- Stage 6 正式版发布：{'已发布 → ' + str(publish_res.get('markdown', '')) + ' / ' + str(publish_res.get('txt', '')) if publish_res.get('published') else '已阻断/未发布（见 final-release-qc.md 与 manuscript-qc-master.md）'}",
     "",
     "| 卷 | 本次新写 | 续跑跳过 | 机械门残留章 |",
     "| --- | ---: | ---: | --- |",
 ] + [f"| 第{num_to_cn(s['volume'])}卷 | {s['written']} | {s['skipped']} | {s['failed'] or '无'} |" for s in summary_volumes]
 rep_path.write_text("\n".join(rep_lines) + "\n", encoding="utf-8", newline="\n")
 
-any_fail = any(s["failed"] for s in summary_volumes) or (do_publish and not publish_res.get("published"))
+any_fail = stage3_has_failed or (do_final_qc and not final_qc_res.get("qc_passed")) or (do_deep_qc and not deep_qc_signoff.get("ok")) or (do_publish and not publish_res.get("published"))
 tracker.finish_run(
     "warning" if any_fail else "completed",
     f"全链路流水线结束（卷 {vol_spec}｜正式版={'已发布' if publish_res.get('published') else '未发布'}）",

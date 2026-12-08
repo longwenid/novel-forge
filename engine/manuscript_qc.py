@@ -122,6 +122,32 @@ def _cjk_char_count(paras) -> int:
     return sum(len(re.sub(r"\s+", "", p)) for p in paras)
 
 
+def compute_manuscript_fingerprint(cfg, vol_list=None, chapters=None) -> dict:
+    """0-Token 计算当前全书（或指定卷集合）正文的确定性 SHA-256 指纹，用于发布门控校验深度质检时效性。"""
+    if chapters is None:
+        vol_spec = ",".join(str(v) for v in vol_list) if vol_list else None
+        loaded = load_manuscript_chapters(cfg, volumes=vol_spec)
+        chapters = loaded.get("chapters") or []
+    ordered = sorted(chapters, key=lambda c: (int(c.get("volume", 1)), int(c.get("chapter", 0)), str(c.get("file", ""))))
+    h = hashlib.sha256()
+    per_ch = []
+    vols_seen = set()
+    for c in ordered:
+        v = int(c.get("volume", 1))
+        ch = int(c.get("chapter", 0))
+        vols_seen.add(v)
+        body = str(c.get("body") or "").strip()
+        ch_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+        h.update(f"V{v}:C{ch}:{ch_hash}\n".encode("utf-8"))
+        per_ch.append({"volume": v, "chapter": ch, "sha256_16": ch_hash, "chars": int(c.get("chars", 0))})
+    return {
+        "manuscript_sha256": h.hexdigest(),
+        "volumes": sorted(vols_seen),
+        "chapter_count": len(ordered),
+        "per_chapter": per_ch,
+    }
+
+
 def _split_single_manuscript(path: Path) -> list:
     """将单文件全本 .txt / .md 按卷/章标题切分为标准化章节列表。"""
     text = path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")

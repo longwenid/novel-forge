@@ -120,6 +120,24 @@ phase("1. 零 Token 完本扫雷、2 万字边界切片（含规范实体词典�
 tracker.set_phase(1, "1. 0-Token 扫雷与切片", role="Python 扫雷引擎", model="0-token")
 loaded = mqc.load_manuscript_chapters(cfg, source=source_arg, volumes=vol_spec)
 chapters = loaded["chapters"]
+manuscript_fp = mqc.compute_manuscript_fingerprint(cfg, chapters=chapters)
+master_json_path = reports_dir / "manuscript-qc-master.json"
+master_md_path = reports_dir / "manuscript-qc-master.md"
+# 质检开跑前即原子写入 running 锁，防止质检未结束前任何发布命令误放行正式版
+wt.atomic_replace_text(
+    master_json_path,
+    json.dumps({
+        "status": "running",
+        "release_ready": False,
+        "started_at": wt.now_iso(),
+        "title": book_title,
+        "volumes": manuscript_fp["volumes"],
+        "total_chapters": len(chapters),
+        "manuscript_sha256": manuscript_fp["manuscript_sha256"],
+        "phases_completed": [],
+        "message": "完本深度质检正在进行中，质检结束并清零阻塞项前禁止发布正式版。",
+    }, ensure_ascii=False, indent=2) + "\n",
+)
 sweep = mqc.sweep_manuscript(cfg, source=source_arg, volumes=vol_spec, write_reports=True)
 chunks = mqc.chunk_manuscript(cfg, chapters, target_chars=chunk_chars)
 glossary_path = cfg.root / chunks["glossary_md"]
@@ -486,38 +504,70 @@ if do_micro_polish and micro_batches:
 tracker.state["active_run"]["run_completed"] = 5
 
 # ==============================================================================
-# Phase 6: 0-Token 终审总报告汇总落盘
+# Phase 6: 0-Token 终审总报告汇总落盘（含发布门控签章与全书正文 SHA-256 指纹）
 # ==============================================================================
 phase("6. 零 Token 完本质检总报告与索引落盘")
 tracker.set_phase(6, "6. 终审汇总落盘", role="Python 报告引擎", model="0-token")
 tracker.record_zero_op(1)
 
-master_json_path = reports_dir / "manuscript-qc-master.json"
-master_md_path = reports_dir / "manuscript-qc-master.md"
+phases_completed = ["sweep"]
+if do_map_reduce:
+    phases_completed += ["map", "reduce_verify"]
+if do_volume_exam:
+    phases_completed.append("volume_exam")
+if do_micro_polish:
+    phases_completed.append("micro_polish")
+phases_completed.append("master_report")
+
+block_sevs = {str(x).upper() for x in ((cfg.qc or {}).get("block_release_severities") or ["S", "A"])}
+verified_s_count = sum(1 for x in verified_reduce if str(x.get("severity", "")).upper() == "S")
+verified_a_count = sum(1 for x in verified_reduce if str(x.get("severity", "")).upper() == "A")
+blocking_verified_count = sum(1 for x in verified_reduce if str(x.get("severity", "")).upper() in block_sevs)
+vol_scores = [float(v.get("score_1_to_10", 0)) for v in volume_exam_results if v.get("score_1_to_10") is not None]
+min_vol_score = min(vol_scores) if vol_scores else None
+release_ready = bool(
+    sweep.get("ok_hard_gates")
+    and do_map_reduce
+    and blocking_verified_count == 0
+)
 
 master_payload = {
+    "status": "completed",
+    "completed_at": wt.now_iso(),
+    "release_ready": release_ready,
+    "block_release_severities": sorted(block_sevs),
     "title": book_title,
+    "volumes": manuscript_fp["volumes"],
+    "manuscript_sha256": manuscript_fp["manuscript_sha256"],
+    "phases_completed": phases_completed,
     "recommended_qc_mode": sweep["recommended_qc_mode"],
     "total_chapters": len(chapters),
     "total_chars": sweep["length"].get("stats", {}).get("total_chars", 0),
+    "hard_blocker_count": sweep["hard_blocker_count"],
     "sweep_report": sweep.get("report_md", ""),
     "chunks_manifest": chunks.get("manifest_path", ""),
     "prompts_dir": prompts_info.get("output_dir", ""),
     "full_ledger": cfg.rel_posix(full_ledger_path) if full_ledger_path.exists() else "",
     "reduce_candidates": len(reduce_findings),
     "reduce_verified_sa": len(verified_reduce),
+    "verified_s_count": verified_s_count,
+    "verified_a_count": verified_a_count,
+    "blocking_verified_count": blocking_verified_count,
+    "min_volume_score": min_vol_score,
     "top3_fatal_summary": top3_fatal_notes,
     "verified_reduce_findings": verified_reduce,
     "all_reduce_findings": reduce_findings,
     "volume_exams": volume_exam_results,
     "micro_polish_batches": micro_results,
 }
-master_json_path.write_text(json.dumps(master_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+wt.atomic_replace_text(master_json_path, json.dumps(master_payload, ensure_ascii=False, indent=2) + "\n")
 
 md = [
     f"# 《{book_title}》完本全书工业级质检终审总报告",
     "",
-    f"- 作品规模：{len(chapters)} 章 / {master_payload['total_chars']:,} 字｜执行模式：**{sweep['recommended_qc_mode']}**",
+    f"- 放行签章：**{'PASS（全部质检已结束且零阻塞，允许发布正式版）' if release_ready else f'BLOCKED（存在 {blocking_verified_count} 条核实成立的 {sorted(block_sevs)} 级硬伤或机械阻塞，禁止发布正式版）'}**",
+    f"- 作品规模：{len(chapters)} 章 / {master_payload['total_chars']:,} 字｜覆盖卷：{manuscript_fp['volumes']}｜执行模式：**{sweep['recommended_qc_mode']}**",
+    f"- 正文校验指纹：`{manuscript_fp['manuscript_sha256'][:16]}…`（改稿后须重跑复检）",
     f"- 0-Token 扫雷报告：`{sweep.get('report_md', '')}`（硬阻塞 {sweep['hard_blocker_count']}｜形近漂移 {len(sweep['entity_drift'])}｜人物蒸发 {len(sweep['character_evaporation'])}｜黄金10% {sweep['golden_10']['golden_count']} 章）",
     f"- 全书状态总账：`{master_payload['full_ledger'] or '未生成'}`｜定制提示词包：`{prompts_info.get('output_dir', '')}`",
     "",
@@ -564,18 +614,24 @@ if micro_results:
                 md.append(f"  - `[{iss['issue_type']}]` `{iss['excerpt'][:40]}` → {iss['rewrite_demo']}")
             md.append("")
 
-master_md_path.write_text("\n".join(md) + "\n", encoding="utf-8", newline="\n")
+wt.atomic_replace_text(master_md_path, "\n".join(md) + "\n")
 tracker.state["active_run"]["run_completed"] = 6
 tracker.finish_run(
-    "completed",
-    f"完本质检结束：{len(chapters)} 章｜核实 S/A 硬伤 {len(verified_reduce)} 条｜单卷体检 {len(volume_exam_results)} 卷｜黄金精修 {len(micro_results)} 批",
+    "completed" if release_ready else "warning",
+    f"完本质检结束：{len(chapters)} 章｜核实 S/A 硬伤 {len(verified_reduce)} 条（S={verified_s_count}/A={verified_a_count}）｜放行={'PASS' if release_ready else 'BLOCKED'}",
 )
 print(json.dumps({
+    "status": "completed",
+    "release_ready": release_ready,
+    "manuscript_sha256": manuscript_fp["manuscript_sha256"],
     "report": cfg.rel_posix(master_md_path),
     "json": cfg.rel_posix(master_json_path),
     "sweep_report": sweep.get("report_md", ""),
     "prompts_dir": prompts_info.get("output_dir", ""),
+    "verified_s_count": verified_s_count,
+    "verified_a_count": verified_a_count,
     "verified_sa_count": len(verified_reduce),
+    "blocking_verified_count": blocking_verified_count,
     "volume_exams": len(volume_exam_results),
     "micro_batches": len(micro_results),
     "workshop": tracker.summary_dict(),

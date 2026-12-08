@@ -224,12 +224,85 @@ def test_end_to_end_release_pipeline():
         blk = json.loads(r_blk.stdout.decode("utf-8"))
         assert r_blk.returncode != 0 and not blk["published"] and blk["blocker_count"] >= 1, blk
 
-        # 2. Add valid ch2 (>=2000 chars, with END_STATE block that must be stripped in release) -> publish PASS
+        # 2. Add valid ch2 (>=2000 chars, with END_STATE block that must be stripped in release)
         ch2 = pdir / "第002章_远海.md"
         ch2.write_text(
             "# 第 2 章 远海\n\n" + ("铁壳船破开灰雾，罗盘指针微微颤动。" * 150) + "\n\n灯塔亮了。\n\n===END_STATE===\n林舟已出海。\n",
             encoding="utf-8",
         )
+        # 2a. 硬红线：深度质检未执行时，禁止发布正式版！
+        r_no_dqc = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "publish", "--project", str(root), "--volumes", "1", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        no_dqc = json.loads(r_no_dqc.stdout.decode("utf-8"))
+        assert r_no_dqc.returncode != 0 and not no_dqc["published"] and any("深度质检未执行" in b for b in no_dqc["blockers"]), no_dqc
+
+        # 2b. 硬红线：深度质检仍在运行（status=running）时，严禁提前发布！
+        import manuscript_qc as mqc
+        cfg_obj = config_loader.load_config(str(root))
+        fp = mqc.compute_manuscript_fingerprint(cfg_obj, vol_list=[1])
+        master_p = root / "work" / "reports" / "manuscript-qc-master.json"
+        master_p.parent.mkdir(parents=True, exist_ok=True)
+        master_p.write_text(json.dumps({
+            "status": "running", "release_ready": False, "volumes": [1],
+            "manuscript_sha256": fp["manuscript_sha256"],
+        }, ensure_ascii=False), encoding="utf-8")
+        r_run = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "publish", "--project", str(root), "--volumes", "1", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        blk_run = json.loads(r_run.stdout.decode("utf-8"))
+        assert r_run.returncode != 0 and not blk_run["published"] and any("深度质检未结束" in b for b in blk_run["blockers"]), blk_run
+
+        # 2c. 硬红线：正文修改导致指纹过期 → 禁止发布！
+        master_p.write_text(json.dumps({
+            "status": "completed", "release_ready": True, "volumes": [1],
+            "phases_completed": ["sweep", "map", "reduce_verify", "master_report"],
+            "manuscript_sha256": "0" * 64, "verified_s_count": 0, "verified_a_count": 0, "verified_reduce_findings": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        r_stale = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "publish", "--project", str(root), "--volumes", "1", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        blk_stale = json.loads(r_stale.stdout.decode("utf-8"))
+        assert r_stale.returncode != 0 and not blk_stale["published"] and any("深度质检已过期" in b for b in blk_stale["blockers"]), blk_stale
+
+        # 2d. 硬红线：存在核实成立的 S 级硬伤 → 禁止发布！
+        master_p.write_text(json.dumps({
+            "status": "completed", "release_ready": False, "volumes": [1],
+            "phases_completed": ["sweep", "map", "reduce_verify", "master_report"],
+            "manuscript_sha256": fp["manuscript_sha256"], "verified_s_count": 1, "verified_a_count": 0,
+            "verified_reduce_findings": [{"ref": "F1", "severity": "S", "conflict_detail": "吃书"}],
+        }, ensure_ascii=False), encoding="utf-8")
+        r_sa = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "publish", "--project", str(root), "--volumes", "1", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        blk_sa = json.loads(r_sa.stdout.decode("utf-8"))
+        assert r_sa.returncode != 0 and not blk_sa["published"] and any("深度质检未通过" in b for b in blk_sa["blockers"]), blk_sa
+
+        # 2e. 硬红线：工坊遥测显示质检工作流仍在 running 或章节终态未清零 → 禁止发布！
+        import prose_guards
+        ws_p = root / "work" / "reports" / "workshop-state.json"
+        ws_p.write_text(json.dumps({"active_run": {"status": "running", "workflow": "manuscript_audit", "current_phase": "3. Reduce"}}, ensure_ascii=False), encoding="utf-8")
+        prose_guards.save_chapter_status(cfg_obj, 1, 2, "drafted", False, 2400, ch2)
+        master_p.write_text(json.dumps({
+            "status": "completed", "release_ready": True, "volumes": [1],
+            "phases_completed": ["sweep", "map", "reduce_verify", "master_report"],
+            "manuscript_sha256": fp["manuscript_sha256"], "verified_s_count": 0, "verified_a_count": 0, "verified_reduce_findings": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        r_ws = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "publish", "--project", str(root), "--volumes", "1", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        blk_ws = json.loads(r_ws.stdout.decode("utf-8"))
+        assert r_ws.returncode != 0 and not blk_ws["published"]
+        assert any("质检工作流运行中" in b for b in blk_ws["blockers"]) and any("质检未完结" in b for b in blk_ws["blockers"]), blk_ws
+
+        # 2f. 全部质检完结、指纹匹配、S/A 清零且章节已审 → 正常放行发布正式版！
+        ws_p.write_text(json.dumps({"active_run": {"status": "completed", "workflow": "manuscript_audit"}}, ensure_ascii=False), encoding="utf-8")
+        prose_guards.save_chapter_status(cfg_obj, 1, 2, "reviewed", True, 2400, ch2)
         r_pub = subprocess.run(
             [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "publish", "--project", str(root), "--volumes", "1", "--version", "v1.0.0", "--json"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -251,12 +324,11 @@ def test_end_to_end_release_pipeline():
             assert "META-INF/container.xml" in names and "OEBPS/content.opf" in names and "OEBPS/nav.xhtml" in names
             assert "OEBPS/ch0001.xhtml" in names and "OEBPS/ch0002.xhtml" in names
         man = json.loads(man_p.read_text(encoding="utf-8"))
-        assert man["total_chapters"] == 2 and man["qc_passed"] is True
+        assert man["total_chapters"] == 2 and man["qc_passed"] is True and man["deep_qc"]["ok"] is True
+        assert man["manuscript_sha256"] == fp["manuscript_sha256"]
         assert len(man["artifacts"]["txt"]["sha256"]) == 64 and len(man["artifacts"]["epub"]["sha256"]) == 64
 
         # 3. Verify chapter state machine resume (partial draft NOT skipped; reviewed IS skipped) & climax_ranges
-        import prose_guards
-        cfg_obj = config_loader.load_config(str(root))
         assert not prose_guards.is_chapter_completed(cfg_obj, 1, 1, ch1, require_review=True)
         prose_guards.save_chapter_status(cfg_obj, 1, 1, "drafted", False, 2400, ch1)
         assert not prose_guards.is_chapter_completed(cfg_obj, 1, 1, ch1, require_review=True)
@@ -493,9 +565,9 @@ def test_v2_living_artifacts_and_release_integration():
         assert "青铜罗盘" in comp["visual_cast_state"][0]["carried_props"]
         assert comp["dialogue_cues_count"] >= 1
 
-        # 2. Clean publish succeeds and emits MD + TXT + EPUB 3 + Anti-Spoiler Wiki (offline, no external CDN, leak_keywords stripped)
+        # 2. Clean publish with explicit --skip-deep-qc succeeds and emits MD + TXT + EPUB 3 + Anti-Spoiler Wiki (offline, no external CDN, leak_keywords stripped)
         r_ok = subprocess.run(
-            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "publish", "--project", str(root), "--volumes", "1", "--json"],
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "publish", "--project", str(root), "--volumes", "1", "--skip-deep-qc", "--json"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         pub = json.loads(r_ok.stdout.decode("utf-8"))
@@ -510,7 +582,7 @@ def test_v2_living_artifacts_and_release_integration():
             {"tick": 2, "volume": 1, "chapter": 2, "type": "ITEM_CONSUME", "actor": "林舟", "target": "青铜罗盘", "payload": {"item_id": "青铜罗盘", "owner": "林舟"}},
         ])
         r_blk = subprocess.run(
-            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "publish", "--project", str(root), "--volumes", "1", "--json"],
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "publish", "--project", str(root), "--volumes", "1", "--skip-deep-qc", "--json"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         blk = json.loads(r_blk.stdout.decode("utf-8"))

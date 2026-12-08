@@ -179,6 +179,8 @@ DEFAULT_CONFIG = {
         "map_chunk_chars": 20000,
         "golden_opening_chapters": 30,
         "golden_ending_chapters": 20,
+        "require_deep_audit_before_release": True,
+        "block_release_severities": ["S", "A"],
     },
     "budget": {
         "guard_enabled": True,
@@ -558,6 +560,12 @@ def validate_config(raw_cfg):
                 val = qc.get(k_int)
                 if val is not None and (not isinstance(val, int) or isinstance(val, bool) or val < lo_v):
                     errors.append(f"qc.{k_int} 必须为 >={lo_v} 的整数，当前：{val!r}")
+            rd = qc.get("require_deep_audit_before_release")
+            if rd is not None and not isinstance(rd, bool):
+                errors.append(f"qc.require_deep_audit_before_release 必须为布尔值，当前：{rd!r}")
+            bs = qc.get("block_release_severities")
+            if bs is not None and (not isinstance(bs, list) or not all(str(x).upper() in ("S", "A", "B") for x in bs)):
+                errors.append(f"qc.block_release_severities 必须为 ['S','A','B'] 子集列表，当前：{bs!r}")
     return errors
 
 

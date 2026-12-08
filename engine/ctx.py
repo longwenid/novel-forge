@@ -575,6 +575,8 @@ def cmd_publish(a, cfg):
         cli += ["--volumes", a.volumes]
     if a.check_only:
         cli.append("--check-only")
+    if getattr(a, "skip_deep_qc", False):
+        cli.append("--skip-deep-qc")
     if a.force:
         cli.append("--force")
     if a.json:
@@ -978,6 +980,7 @@ def main():
     p.add_argument("--volumes", default=None, help="卷范围，如 1-3（默认全卷）")
     p.add_argument("--version", default="v1.0.0", help="发布版本号")
     p.add_argument("--check-only", action="store_true", help="仅执行完本整体质检不发布")
+    p.add_argument("--skip-deep-qc", action="store_true", help="显式跳过深度质检签章校验（默认必须先完成完本深度质检且无 S/A 阻塞项）")
     p.add_argument("--force", action="store_true", help="忽略质检阻塞项强制发布")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_publish)

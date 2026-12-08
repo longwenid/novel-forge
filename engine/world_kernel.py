@@ -166,6 +166,43 @@ def has_world_ledger(cfg) -> bool:
     return any(edir.glob("*.jsonl"))
 
 
+def world_ledger_coverage(cfg, expected_chapters: int = 0, min_ratio: float = 0.7) -> dict:
+    """统计 ledger/events/*.jsonl 对真实正文（chapter>=1）的覆盖度，防止仅有 world-init 创世桩时误跳过 LLM Map。"""
+    edir = events_dir(cfg)
+    covered = set()
+    real_events = 0
+    total_events = 0
+    if edir.exists():
+        for fp in sorted(edir.glob("*.jsonl")):
+            try:
+                for raw in fp.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    ev = json.loads(raw)
+                    total_events += 1
+                    ch = int(ev.get("chapter") or 0)
+                    vol = int(ev.get("volume") or 1)
+                    if ch >= 1:
+                        real_events += 1
+                        covered.add((vol, ch))
+            except Exception:
+                continue
+    exp = max(0, int(expected_chapters or 0))
+    cov_count = len(covered)
+    ratio = (cov_count / exp) if exp > 0 else (1.0 if cov_count > 0 else 0.0)
+    ready = cov_count > 0 and (exp == 0 or cov_count >= max(1, int(exp * min_ratio)))
+    return {
+        "has_files": has_world_ledger(cfg),
+        "total_events": total_events,
+        "real_events": real_events,
+        "covered_chapters": cov_count,
+        "expected_chapters": exp,
+        "coverage_ratio": round(ratio, 4),
+        "ready_for_audit": ready,
+    }
+
+
 def init_world_ledger(cfg, force: bool = False):
     """初始化 ledger/ 目录、world_rules.json 与主角创世事件（0-Token）。"""
     ldir = ledger_dir(cfg)

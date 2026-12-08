@@ -176,8 +176,9 @@ ledger_by_vol = defaultdict(list)
 map_cached_hits = 0
 
 if do_map_reduce and (chunks["batches"] or wk.has_world_ledger(cfg)):
-    if wk.has_world_ledger(cfg) and not force_map and not source_arg:
-        phase("2. 原生 v2 事件流 0-Token 直出《全书状态总账》（跳过 LLM Map 反推，零失真）")
+    wl_cov = wk.world_ledger_coverage(cfg, expected_chapters=len(chapters))
+    if wl_cov["ready_for_audit"] and not force_map and not source_arg:
+        phase(f"2. 原生 v2 事件流 0-Token 直出《全书状态总账》（覆盖 {wl_cov['covered_chapters']}/{len(chapters)} 章，跳过 LLM Map 反推，零失真）")
         tracker.set_phase(2, "2. v2 事件流直出总账", role="World-Kernel 0-Token", model="0-token")
         wl_res = mqc.export_world_ledger_as_audit_md(cfg, out_path=full_ledger_path)
         for v_k, v_txt in (wl_res.get("vol_ledgers") or {}).items():
@@ -185,6 +186,8 @@ if do_map_reduce and (chunks["batches"] or wk.has_world_ledger(cfg)):
         tracker.record_zero_op(1)
         tracker.log_event(f"原生 v2 事件流直出总账：{wl_res.get('event_count', 0)} 条原子事件（0 Token）", level="ok", phase="Map 建账")
     elif chunks["batches"]:
+        if wl_cov["has_files"] and not force_map and not source_arg:
+            log(f"⚠️ 检测到 ledger/events 仅覆盖 {wl_cov['covered_chapters']}/{len(chapters)} 章（真实事件 {wl_cov['real_events']} 条，未达 70% 覆盖门槛），自动回退至 LLM Map 逐批建账。")
         phase(f"2. Map 切片建账（共 {chunks['batch_count']} 批，每批约 {chunk_chars:,} 字，已注入规范实体词典，模型={map_model}，支持断点续跑）")
         tracker.set_phase(2, f"2. Map 切片建账（{chunks['batch_count']} 批）", role="Archivist-Map", model=map_model)
 
@@ -282,12 +285,13 @@ if do_map_reduce and full_ledger_path.exists():
 
     reduce_streams = (
         [
-            ("人物战力时间线", "聚焦：①战力与数值通胀/吃书；②人物“蒸发”与“诈尸”/伤势时空逻辑；③时间线与年龄算术错乱。"),
-            ("伏笔套路结局线", "聚焦：④烂尾伏笔清单（按主线影响排序）；⑤“换地图复读机”检测（跨卷套路雷同）；⑥核心设定与结局自洽性、剧情因果与机械降神。"),
+            ("规则数值时间线", "聚焦：①战力阶位、能力倍率（如400%与四百倍混写）与大额百分比/资产算术核对；②时间线、倒计时、术后/冷却窗口与人物年龄算术错乱；③核心道具/样本的存放地点与回述错位。"),
+            ("人物身份伏笔", "聚焦：①人物姓名、性别、头衔/职位串写与身份摇摆；②人物“蒸发”与“诈尸”/伤势时空逻辑；③烂尾伏笔清单（区分为确认烂尾 vs 合理留白，须给精确检索词）。"),
+            ("结构伦理结局", "聚焦：①“换地图复读机”与免单-奖励复用节奏；②主角救助伦理失信、延迟救援、涉案资产归属与 OOC 风险；③核心设定与大结局自洽性、剧情因果与机械降神。"),
         ]
-        if ledger_chars > 280000
+        if (len(chapters) >= 100 or ledger_chars > 120000)
         else [
-            ("全书六大绝症", "逐项审计：①战力与数值通胀/世界观吃书；②人物“蒸发”与“诈尸”/伤势时空逻辑；③烂尾伏笔清单；④时间线与年龄算术错乱；⑤“换地图复读机”检测；⑥核心设定与大结局自洽性、剧情因果与机械降神。"),
+            ("全书六大绝症", "逐项审计：①战力与数值通胀/世界观吃书；②人物“蒸发”与“诈尸”/身份串写；③烂尾伏笔清单；④时间线与年龄算术错乱；⑤“换地图复读机”与伦理OOC；⑥核心设定与大结局自洽性、剧情因果与机械降神。"),
         ]
     )
 
@@ -309,8 +313,12 @@ if do_map_reduce and full_ledger_path.exists():
             top3_fatal_notes.append(f"【{stream_name}】{r_res['top3_fatal_summary']}")
         tracker.record_llm_call(reduce_model, wt.estimate_tokens(min(ledger_chars, 160000)) + 1500, wt.estimate_tokens(json.dumps(r_res, ensure_ascii=False)) + 400)
 
-    # Independent verbatim source verification on S & A findings (0-Token full-book grep FIRST, then LLM slice verify!)
-    to_check = [f for f in reduce_findings if f.get("severity") in ("S", "A")][:15]
+    # Independent verbatim source verification on S, A, and B factual findings (0-Token full-book grep FIRST, then LLM slice verify!)
+    sev_order = {"S": 0, "A": 1, "B": 2}
+    to_check = sorted(
+        [f for f in reduce_findings if f.get("severity") in ("S", "A", "B")],
+        key=lambda x: sev_order.get(x.get("severity", "B"), 9),
+    )[:25]
     if to_check:
         tracker.set_phase(3, "3. 0-Token 检索前置 + 独立核实员排幻觉", role="Source-Verifier", model=verify_model)
         verifier = agent(
@@ -387,7 +395,7 @@ if do_volume_exam and chapters:
             "",
             "## 一、本卷状态账本摘录",
             "",
-            ("\n\n".join(ledger_by_vol.get(v) or []))[:30000] or "（未跑 Map 账本，以下结合抽样正文体检）",
+            ("\n\n".join(ledger_by_vol.get(v) or []))[:80000] or "（未跑 Map 账本，以下结合抽样正文体检）",
             "",
             f"## 二、本卷开篇正文（前 {len(open_chs)} 章）",
             "",

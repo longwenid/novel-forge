@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
@@ -158,6 +159,16 @@ def serve_forever(cfg, port: int = 0):
                     self._send(200, "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode("utf-8"))
                 except Exception as e:
                     self._send(500, "application/json; charset=utf-8", json.dumps({"error": str(e)}).encode("utf-8"))
+                return
+            if path == "/api/chapter":
+                try:
+                    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    vol = int((qs.get("volume") or ["1"])[0])
+                    ch = int((qs.get("chapter") or ["1"])[0])
+                    data = wt.read_chapter_prose(str(cfg.root), vol, ch)
+                    self._send(200, "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode("utf-8"))
+                except Exception as e:
+                    self._send(500, "application/json; charset=utf-8", json.dumps({"ok": False, "error": str(e)}).encode("utf-8"))
                 return
             if path == "/api/health":
                 self._send(200, "application/json; charset=utf-8", json.dumps({"ok": True, **meta}).encode("utf-8"))

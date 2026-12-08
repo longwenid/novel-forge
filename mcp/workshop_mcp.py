@@ -135,6 +135,23 @@ TOOLS = [
             "ui": {"visibility": ["app"]},
         },
     },
+    {
+        "name": "get_chapter_prose",
+        "title": "读取单章正文",
+        "description": "仅由工坊看板书本阅读器按需调用，读取指定卷章的正文内容（不暴露给模型，0 Token）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "volume": {"type": "integer"},
+                "chapter": {"type": "integer"},
+            },
+            "required": ["volume", "chapter"],
+        },
+        "_meta": {
+            "ui": {"visibility": ["app"]},
+        },
+    },
 ]
 
 RESOURCES = [
@@ -218,6 +235,17 @@ def _handle_request(req: dict):
                 "result": {
                     "content": [{"type": "text", "text": "ok"}],
                     "structuredContent": st,
+                },
+            }
+        if name == "get_chapter_prose":
+            proj = _detect_project(targs.get("project"))
+            data = wt.read_chapter_prose(proj, targs.get("volume", 1), targs.get("chapter", 1))
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "structuredContent": data,
                 },
             }
         return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}

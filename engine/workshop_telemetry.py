@@ -1361,6 +1361,136 @@ def _refresh_running_elapsed(st: dict) -> dict:
     return st
 
 
+def read_chapter_prose(project_dir=None, volume: int = 1, chapter: int = 1) -> dict:
+    """只读读取单章正文（供工坊看板沉浸式阅读器按需拉取，0-Token）。"""
+    import prose_guards
+
+    try:
+        v = max(1, int(volume))
+        ch = max(1, int(chapter))
+    except (TypeError, ValueError):
+        return {"ok": False, "missing": True, "message": "无效的卷号或章号", "paragraphs": []}
+
+    try:
+        cfg = load_config(project_dir)
+    except SystemExit:
+        cfg = None
+
+    if cfg is None or not getattr(cfg, "has_config", False):
+        # 演示预览模式：返回排版示例段落，方便体验书本阅读器
+        demo_title = f"第{ch}章 墨香示例"
+        demo_paras = [
+            f"（当前处于演示预览模式，尚未挂载真实小说项目。以下为第 {v} 卷 · 第 {ch} 章的书卷排版示例。）",
+            "暮色沉入檐角，案头的铜灯芯轻轻爆出一粒细小的灯花。纸页翻动时带着陈年松烟的气息，墨迹在暖黄的灯晕里显得格外沉静。",
+            "“把这一卷的旧档都调出来。”他指节轻叩桌面，声音不高，却让整间书房骤然安静下来，“凡是经手过的字句，总得留痕。”",
+            "---",
+            "窗外风起，竹影在窗棂上摇晃成零碎的墨点。打开任意一个包含 novel.config.json 的 Novel Forge 真实项目后，点击书架中的章节即可在此直接阅读磁盘上的最新正文，并支持翻页、护眼纸质配色、字号调节与全书目录跳转。",
+        ]
+        demo_chars = sum(len(re.sub(r"\s+", "", p)) for p in demo_paras if p != "---")
+        return {
+            "ok": True,
+            "demo_mode": True,
+            "volume": v,
+            "volume_label": f"第{num_to_cn(v)}卷",
+            "chapter": ch,
+            "title": demo_title,
+            "book_title": "示例长篇",
+            "chars": demo_chars,
+            "paragraphs": demo_paras,
+            "file_path": "",
+            "missing": False,
+            "message": "",
+        }
+
+    vol_label = f"第{num_to_cn(v)}卷"
+    book_title = (cfg.book or {}).get("title") or "未命名长篇"
+    fallback_title = ""
+    try:
+        o = Outline(v, cfg)
+        if o.ok and o.chapters and ch in o.chapters:
+            fallback_title = o.chapters[ch].get("name") or ""
+    except Exception:
+        pass
+
+    pf = ctx_prose_review.find_prose_file(cfg, v, ch)
+    if not pf or not pf.exists():
+        display_title = f"第{ch}章 {fallback_title}".strip() if fallback_title else f"第{ch}章"
+        return {
+            "ok": True,
+            "demo_mode": False,
+            "volume": v,
+            "volume_label": vol_label,
+            "chapter": ch,
+            "title": display_title,
+            "book_title": book_title,
+            "chars": 0,
+            "paragraphs": [],
+            "file_path": "",
+            "missing": True,
+            "message": "本章尚未落稿，暂无正文可阅读。",
+        }
+
+    try:
+        raw_text = pf.read_text(encoding="utf-8")
+    except Exception as ex:
+        return {
+            "ok": False,
+            "demo_mode": False,
+            "volume": v,
+            "volume_label": vol_label,
+            "chapter": ch,
+            "title": f"第{ch}章 {fallback_title}".strip(),
+            "book_title": book_title,
+            "chars": 0,
+            "paragraphs": [],
+            "file_path": cfg.rel_posix(pf),
+            "missing": True,
+            "message": f"读取正文失败：{ex}",
+        }
+
+    text = prose_guards.END_STATE_BLOCK_RE.sub("", raw_text.replace("\r\n", "\n")).strip()
+    lines = text.split("\n")
+    title = ""
+    paragraphs = []
+    for ln in lines:
+        s = ln.strip()
+        if not s or s.startswith("<!--"):
+            continue
+        if not title and s.startswith("# "):
+            title = s[2:].strip()
+            continue
+        if re.match(r"^([-*_])\1{2,}$", s.replace(" ", "")):
+            paragraphs.append("---")
+            continue
+        if s.startswith("#"):
+            paragraphs.append("## " + s.lstrip("#").strip())
+            continue
+        paragraphs.append(s)
+
+    if not title:
+        title = f"第{ch}章 {fallback_title}".strip() if fallback_title else f"第{ch}章"
+
+    chars = sum(
+        len(re.sub(r"\s+", "", p[3:] if p.startswith("## ") else p))
+        for p in paragraphs
+        if p != "---"
+    )
+    return {
+        "ok": True,
+        "demo_mode": False,
+        "volume": v,
+        "volume_label": vol_label,
+        "chapter": ch,
+        "title": title,
+        "book_title": book_title,
+        "chars": chars,
+        "paragraphs": paragraphs,
+        "file_path": cfg.rel_posix(pf),
+        "missing": False,
+        "message": "",
+    }
+
+
 def read_live_state(project_dir=None) -> tuple:
     """只读快路径（供 MCP 轮询与实时面板调用）：严禁写盘、严禁与运行中工作流产生竞态覆盖！"""
     try:

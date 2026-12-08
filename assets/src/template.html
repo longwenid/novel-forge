@@ -481,6 +481,7 @@
     .pi-ch-grid {
       display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 5px;
       overflow-y: auto; min-height: 0; padding-right: 2px;
+      overscroll-behavior: contain;
     }
     .pi-ch-grid::-webkit-scrollbar { width: 4px; }
     .pi-ch-grid::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
@@ -490,11 +491,291 @@
       background: transparent; color: var(--fg); border: 1px solid var(--border-soft);
       font-size: 11px; transition: border-color 0.14s, background 0.14s;
     }
-    .pi-ch:hover { border-color: var(--accent); background: var(--accent-soft); }
+    .pi-ch:hover, .pi-ch.active { border-color: var(--accent); background: var(--accent-soft); }
     .pi-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
     .pi-num { color: var(--muted); flex-shrink: 0; }
     .pi-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .pi-meta { font-size: 10px; flex-shrink: 0; }
+
+    /* Immersive Book-Like Chapter Reader */
+    .br-modal {
+      position: fixed; inset: 0; z-index: 75;
+      display: none; align-items: stretch; justify-content: center;
+      padding: 14px 18px;
+      background: rgba(5, 8, 15, 0.78);
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      --br-bg: #e7dfd0;
+      --br-paper: #f7f2e7;
+      --br-edge: #e4dac7;
+      --br-ink: #2a2219;
+      --br-muted: #7a6d5c;
+      --br-accent: #9d6824;
+      --br-border: rgba(122, 100, 68, 0.22);
+      --br-bar: rgba(244, 237, 224, 0.94);
+      --br-spine: rgba(96, 68, 30, 0.13);
+      --br-font-size: 18px;
+    }
+    .br-modal.open { display: flex; }
+    .br-modal[data-br-theme="sepia"] {
+      --br-bg: #dfd0b4;
+      --br-paper: #efe2c9;
+      --br-edge: #dac8a7;
+      --br-ink: #362718;
+      --br-muted: #7b664b;
+      --br-accent: #8f5319;
+      --br-border: rgba(116, 86, 46, 0.26);
+      --br-bar: rgba(235, 220, 193, 0.95);
+      --br-spine: rgba(94, 62, 22, 0.16);
+    }
+    .br-modal[data-br-theme="sage"] {
+      --br-bg: #c9d9ca;
+      --br-paper: #dde9dd;
+      --br-edge: #c4d5c4;
+      --br-ink: #1e2d22;
+      --br-muted: #566d5c;
+      --br-accent: #2c6e49;
+      --br-border: rgba(54, 92, 66, 0.22);
+      --br-bar: rgba(213, 228, 214, 0.95);
+      --br-spine: rgba(34, 66, 44, 0.12);
+    }
+    .br-modal[data-br-theme="night"] {
+      --br-bg: #0c0f16;
+      --br-paper: #161b26;
+      --br-edge: #1e2534;
+      --br-ink: #d4dae6;
+      --br-muted: #7f8ba3;
+      --br-accent: #e0af5b;
+      --br-border: rgba(154, 174, 210, 0.16);
+      --br-bar: rgba(18, 23, 34, 0.95);
+      --br-spine: rgba(0, 0, 0, 0.35);
+    }
+    .br-shell {
+      position: relative; width: min(1040px, 100%); height: 100%;
+      display: flex; flex-direction: column; overflow: hidden;
+      border-radius: 16px; background: var(--br-bg); color: var(--br-ink);
+      border: 1px solid var(--br-border);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+    .br-progress-bar {
+      position: absolute; top: 0; left: 0; right: 0; height: 3px; z-index: 5;
+      background: transparent;
+    }
+    .br-progress-fill {
+      height: 100%; width: 0%; background: var(--br-accent);
+      transition: width 0.2s ease;
+    }
+    .br-topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 8px 14px; flex-shrink: 0;
+      background: var(--br-bar); border-bottom: 1px solid var(--br-border);
+    }
+    .br-top-left, .br-top-right { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
+    .br-crumb {
+      font-size: 12.5px; font-weight: 600; color: var(--br-ink);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px;
+    }
+    .br-btn {
+      appearance: none; cursor: pointer; font-family: inherit; font-size: 12px;
+      padding: 4px 9px; border-radius: 7px; color: var(--br-ink);
+      background: transparent; border: 1px solid var(--br-border);
+      transition: all 0.15s ease; white-space: nowrap;
+    }
+    .br-btn:hover, .br-btn.active { border-color: var(--br-accent); color: var(--br-accent); background: rgba(157, 104, 36, 0.09); }
+    .br-close { font-size: 15px; line-height: 1; padding: 4px 10px; }
+    .br-seg {
+      display: inline-flex; align-items: center; border-radius: 7px;
+      border: 1px solid var(--br-border); overflow: hidden;
+    }
+    .br-seg-btn {
+      appearance: none; cursor: pointer; font-family: inherit; font-size: 11.5px;
+      padding: 4px 8px; border: none; background: transparent; color: var(--br-muted);
+      transition: all 0.14s ease;
+    }
+    .br-seg-btn:hover { color: var(--br-ink); }
+    .br-seg-btn.active { background: var(--br-accent); color: #fff; font-weight: 600; }
+    .br-font-val { font-size: 11px; color: var(--br-muted); padding: 0 5px; }
+    .br-themes { display: inline-flex; align-items: center; gap: 5px; padding: 0 2px; }
+    .br-swatch {
+      appearance: none; cursor: pointer; width: 17px; height: 17px; border-radius: 50%;
+      border: 1.5px solid var(--br-border); padding: 0; transition: transform 0.14s, box-shadow 0.14s;
+    }
+    .br-swatch:hover { transform: scale(1.14); }
+    .br-swatch.active { border-color: var(--br-accent); box-shadow: 0 0 0 2px var(--br-accent); }
+
+    .br-stage {
+      position: relative; flex: 1; min-height: 0; display: flex; overflow: hidden;
+    }
+    .br-toc {
+      position: absolute; top: 0; bottom: 0; left: 0; width: 278px; max-width: 82%; z-index: 12;
+      display: flex; flex-direction: column;
+      background: var(--br-bar); border-right: 1px solid var(--br-border);
+      box-shadow: 10px 0 30px rgba(0, 0, 0, 0.22);
+      transform: translateX(-102%); transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .br-toc.open { transform: translateX(0); }
+    .br-toc-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 10px 12px; font-size: 13px; font-weight: 700;
+      border-bottom: 1px solid var(--br-border); flex-shrink: 0;
+    }
+    .br-toc-list {
+      flex: 1; min-height: 0; overflow-y: auto; padding: 8px 10px 16px;
+      overscroll-behavior: contain;
+    }
+    .br-toc-list::-webkit-scrollbar { width: 5px; }
+    .br-toc-list::-webkit-scrollbar-thumb { background: var(--br-border); border-radius: 5px; }
+    .br-toc-vol {
+      font-size: 11px; font-weight: 700; color: var(--br-accent);
+      padding: 8px 6px 4px; letter-spacing: 0.04em;
+    }
+    .br-toc-item {
+      appearance: none; cursor: pointer; width: 100%; text-align: left; font-family: inherit;
+      display: flex; align-items: center; gap: 6px; padding: 6px 8px; margin-bottom: 2px;
+      border-radius: 7px; border: 1px solid transparent; background: transparent;
+      color: var(--br-ink); font-size: 12px; transition: background 0.12s, border-color 0.12s;
+    }
+    .br-toc-item:hover { background: rgba(157, 104, 36, 0.1); }
+    .br-toc-item.active {
+      background: rgba(157, 104, 36, 0.16); border-color: var(--br-accent);
+      color: var(--br-accent); font-weight: 600;
+    }
+    .br-toc-item.empty { opacity: 0.55; }
+    .br-toc-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .br-viewport {
+      position: relative; flex: 1; min-height: 0;
+      overflow-y: auto; overscroll-behavior: contain;
+      padding: 18px 24px 26px;
+      display: flex; flex-direction: column; align-items: center;
+    }
+    .br-viewport::-webkit-scrollbar { width: 6px; }
+    .br-viewport::-webkit-scrollbar-thumb { background: var(--br-border); border-radius: 6px; }
+    .br-paper {
+      position: relative; width: min(760px, 100%);
+      min-height: 100%;
+      background: var(--br-paper); color: var(--br-ink);
+      border: 1px solid var(--br-border); border-radius: 4px 10px 10px 4px;
+      padding: 26px 56px 32px;
+      box-shadow:
+        inset 20px 0 26px -18px var(--br-spine),
+        0 14px 36px rgba(0, 0, 0, 0.16),
+        3px 3px 0 var(--br-edge),
+        6px 6px 0 rgba(0, 0, 0, 0.06);
+      display: flex; flex-direction: column;
+    }
+    .br-modal[data-br-font="serif"] .br-content {
+      font-family: "Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", "SimSun", Georgia, serif;
+    }
+    .br-modal[data-br-font="sans"] .br-content {
+      font-family: "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    }
+    .br-running-head, .br-running-foot {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      font-size: 11px; color: var(--br-muted); flex-shrink: 0; user-select: none;
+    }
+    .br-running-head {
+      padding-bottom: 10px; margin-bottom: 18px;
+      border-bottom: 1px solid var(--br-border);
+    }
+    .br-running-foot {
+      padding-top: 12px; margin-top: auto;
+      border-top: 1px solid var(--br-border);
+    }
+    .br-content {
+      flex: 1; font-size: var(--br-font-size); line-height: 1.95; letter-spacing: 0.03em;
+      word-break: break-word;
+    }
+    .br-ch-head {
+      text-align: center; padding: 10px 0 22px; margin-bottom: 18px;
+      border-bottom: 1px dashed var(--br-border);
+    }
+    .br-ch-kicker {
+      font-size: 12px; color: var(--br-accent); letter-spacing: 0.14em; margin-bottom: 8px;
+    }
+    .br-ch-title {
+      margin: 0; font-size: calc(var(--br-font-size) * 1.38); line-height: 1.4;
+      font-weight: 700; color: var(--br-ink);
+    }
+    .br-ch-meta {
+      margin-top: 8px; font-size: 11.5px; color: var(--br-muted);
+    }
+    .br-p {
+      margin: 0 0 0.85em; text-indent: 2em; text-align: justify;
+    }
+    .br-subhead {
+      margin: 1.2em 0 0.7em; text-align: center; font-size: calc(var(--br-font-size) * 1.08);
+      color: var(--br-accent); font-weight: 700;
+    }
+    .br-divider {
+      text-align: center; margin: 1.25em 0; color: var(--br-muted);
+      letter-spacing: 0.5em; font-size: 12px; user-select: none;
+    }
+    .br-end-card {
+      margin: 26px 0 12px; padding: 14px 16px; border-radius: 10px;
+      border: 1px dashed var(--br-border); text-align: center;
+      display: flex; flex-direction: column; align-items: center; gap: 10px;
+    }
+    .br-end-label { font-size: 12px; color: var(--br-muted); letter-spacing: 0.1em; }
+    .br-empty {
+      padding: 64px 20px; text-align: center; color: var(--br-muted);
+      font-size: 14px; line-height: 1.8;
+    }
+    .br-loading {
+      padding: 72px 20px; text-align: center; color: var(--br-muted); font-size: 13px;
+    }
+
+    /* Paged Book Mode */
+    .br-modal[data-br-mode="page"] .br-viewport {
+      overflow: hidden; padding: 14px 48px; justify-content: center;
+    }
+    .br-modal[data-br-mode="page"] .br-paper {
+      height: 100%; min-height: 0; overflow: hidden;
+    }
+    .br-modal[data-br-mode="page"] .br-content {
+      min-height: 0; overflow-y: auto;
+    }
+    .br-modal[data-br-mode="page"] .br-content::-webkit-scrollbar { width: 3px; }
+    .br-modal[data-br-mode="page"] .br-content::-webkit-scrollbar-thumb { background: var(--br-border); }
+    @keyframes brTurnNext { from { opacity: 0.25; transform: translateX(18px); } to { opacity: 1; transform: translateX(0); } }
+    @keyframes brTurnPrev { from { opacity: 0.25; transform: translateX(-18px); } to { opacity: 1; transform: translateX(0); } }
+    .br-content.turn-next { animation: brTurnNext 0.2s ease-out; }
+    .br-content.turn-prev { animation: brTurnPrev 0.2s ease-out; }
+
+    .br-page-zone {
+      display: none; position: absolute; top: 50%; transform: translateY(-50%); z-index: 6;
+      width: 38px; height: 84px; border-radius: 10px;
+      border: 1px solid var(--br-border); background: var(--br-bar); color: var(--br-muted);
+      font-size: 24px; cursor: pointer; place-items: center; transition: all 0.16s ease;
+    }
+    .br-page-zone:hover { color: var(--br-accent); border-color: var(--br-accent); }
+    .br-page-zone.left { left: 8px; }
+    .br-page-zone.right { right: 8px; }
+    .br-modal[data-br-mode="page"] .br-page-zone { display: grid; }
+
+    .br-footbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 8px 16px; flex-shrink: 0;
+      background: var(--br-bar); border-top: 1px solid var(--br-border);
+    }
+    .br-nav-btn {
+      appearance: none; cursor: pointer; font-family: inherit; font-size: 12.5px; font-weight: 600;
+      padding: 5px 14px; border-radius: 8px;
+      color: var(--br-ink); background: transparent; border: 1px solid var(--br-border);
+      transition: all 0.15s ease;
+    }
+    .br-nav-btn:hover:not(:disabled) { border-color: var(--br-accent); color: var(--br-accent); background: rgba(157, 104, 36, 0.09); }
+    .br-nav-btn:disabled { opacity: 0.38; cursor: not-allowed; }
+    .br-foot-info { font-size: 11.5px; color: var(--br-muted); text-align: center; }
+
+    @media (max-width: 720px) {
+      .br-modal { padding: 0; }
+      .br-shell { border-radius: 0; border: none; }
+      .br-viewport { padding: 10px 10px 18px; }
+      .br-paper { padding: 18px 20px 22px; }
+      .br-modal[data-br-mode="page"] .br-viewport { padding: 10px 10px; }
+      .br-page-zone { width: 28px; height: 56px; font-size: 18px; opacity: 0.72; }
+      .br-crumb { max-width: 140px; }
+    }
 
     /* Responsive Side-Pane / Narrow Layout (<920px) */
     @media (max-width: 919px) {
@@ -621,6 +902,67 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Immersive Book-Like Chapter Reader -->
+  <div id="book-reader-modal" class="br-modal" data-br-theme="paper" data-br-mode="scroll" data-br-font="serif" aria-hidden="true">
+    <div class="br-shell">
+      <div class="br-progress-bar"><div id="br-progress-fill" class="br-progress-fill"></div></div>
+      <header class="br-topbar">
+        <div class="br-top-left">
+          <button id="br-btn-toc" class="br-btn" title="展开/收起全书目录">☰ 目录</button>
+          <span id="br-crumb" class="br-crumb">《未命名长篇》</span>
+        </div>
+        <div class="br-top-right">
+          <div class="br-seg" role="group" aria-label="阅读模式">
+            <button id="br-mode-scroll" class="br-seg-btn active" title="连贯书卷上下滚动阅读">书卷</button>
+            <button id="br-mode-page" class="br-seg-btn" title="仿真书页左右翻页阅读">翻页</button>
+          </div>
+          <div class="br-seg" role="group" aria-label="字号调节">
+            <button id="br-font-dec" class="br-seg-btn" title="缩小字号">A-</button>
+            <span id="br-font-val" class="br-font-val mono">18</span>
+            <button id="br-font-inc" class="br-seg-btn" title="放大字号">A+</button>
+          </div>
+          <button id="br-btn-font" class="br-btn" title="切换宋体/黑体">宋体</button>
+          <div class="br-themes" role="group" aria-label="纸张配色">
+            <button class="br-swatch active" data-br-theme="paper" title="温润宣纸" style="background:#f7f2e7"></button>
+            <button class="br-swatch" data-br-theme="sepia" title="复古羊皮" style="background:#efe2c9"></button>
+            <button class="br-swatch" data-br-theme="sage" title="松烟护眼" style="background:#dde9dd"></button>
+            <button class="br-swatch" data-br-theme="night" title="深夜墨韵" style="background:#161b26"></button>
+          </div>
+          <button id="br-btn-close" class="br-btn br-close" title="关闭阅读器 (Esc)">×</button>
+        </div>
+      </header>
+      <div class="br-stage">
+        <aside id="br-toc" class="br-toc" aria-hidden="true">
+          <div class="br-toc-head">
+            <span>全书目录</span>
+            <button id="br-toc-close" class="br-btn">×</button>
+          </div>
+          <div id="br-toc-list" class="br-toc-list"></div>
+        </aside>
+        <div id="br-viewport" class="br-viewport">
+          <article id="br-paper" class="br-paper">
+            <div class="br-running-head">
+              <span id="br-rh-left"></span>
+              <span id="br-rh-right" class="mono"></span>
+            </div>
+            <div id="br-content" class="br-content"></div>
+            <div class="br-running-foot">
+              <span id="br-rf-left" class="mono"></span>
+              <span id="br-rf-right" class="mono"></span>
+            </div>
+          </article>
+          <button id="br-page-prev-zone" class="br-page-zone left" title="上一页 (←)" aria-label="上一页">‹</button>
+          <button id="br-page-next-zone" class="br-page-zone right" title="下一页 (→)" aria-label="下一页">›</button>
+        </div>
+      </div>
+      <footer class="br-footbar">
+        <button id="br-prev-ch" class="br-nav-btn">← 上一章</button>
+        <div id="br-foot-info" class="br-foot-info mono"></div>
+        <button id="br-next-ch" class="br-nav-btn">下一章 →</button>
+      </footer>
+    </div>
   </div>
 
   <script>window.__WORKSHOP_INITIAL_STATE__ = /*__WORKSHOP_INITIAL_STATE__*/null;</script>

@@ -1439,6 +1439,10 @@ class WorkshopUI {
   constructor() {
     this.state = null;
     this._lastSceneSig = '';
+    this._lastUiSig = '';
+    this._lastShelfSig = '';
+    this._lastShelfVol = 0;
+    this._lastPillsSig = '';
     this.activeTab = 'current';
     this.selectedVol = 0; // 0 = all
     this.selectedChapter = null;
@@ -1447,6 +1451,22 @@ class WorkshopUI {
     this.mcpApp = null;
     this.mcpProject = null;
     this.pollTimer = null;
+
+    // Book-like chapter reader state
+    this.readerOpen = false;
+    this.readerTocOpen = false;
+    this.readerTheme = 'paper';
+    this.readerMode = 'scroll'; // 'scroll' | 'page'
+    this.readerFont = 'serif'; // 'serif' | 'sans'
+    this.readerFontSize = 18;
+    this.readerCurrent = null; // { volume, chapter }
+    this.readerData = null;
+    this.readerPages = [];
+    this.readerPageIdx = 0;
+    this.readerCache = new Map();
+    this.readerReqSeq = 0;
+    this._readerWheelLock = 0;
+    this._loadReaderPrefs();
 
     // v2 Four Real-Time Narrative Radars state
     this.v2RadarOpen = false;
@@ -1496,6 +1516,34 @@ class WorkshopUI {
       fileInput: document.getElementById('json-file-input'),
       volPills: document.getElementById('vol-pills'),
       tabBtns: Array.from(document.querySelectorAll('[data-tab]')),
+      // Book reader elements
+      brModal: document.getElementById('book-reader-modal'),
+      brProgressFill: document.getElementById('br-progress-fill'),
+      brBtnToc: document.getElementById('br-btn-toc'),
+      brCrumb: document.getElementById('br-crumb'),
+      brModeScroll: document.getElementById('br-mode-scroll'),
+      brModePage: document.getElementById('br-mode-page'),
+      brFontDec: document.getElementById('br-font-dec'),
+      brFontVal: document.getElementById('br-font-val'),
+      brFontInc: document.getElementById('br-font-inc'),
+      brBtnFont: document.getElementById('br-btn-font'),
+      brSwatches: Array.from(document.querySelectorAll('.br-swatch')),
+      brBtnClose: document.getElementById('br-btn-close'),
+      brToc: document.getElementById('br-toc'),
+      brTocClose: document.getElementById('br-toc-close'),
+      brTocList: document.getElementById('br-toc-list'),
+      brViewport: document.getElementById('br-viewport'),
+      brPaper: document.getElementById('br-paper'),
+      brRhLeft: document.getElementById('br-rh-left'),
+      brRhRight: document.getElementById('br-rh-right'),
+      brContent: document.getElementById('br-content'),
+      brRfLeft: document.getElementById('br-rf-left'),
+      brRfRight: document.getElementById('br-rf-right'),
+      brPagePrevZone: document.getElementById('br-page-prev-zone'),
+      brPageNextZone: document.getElementById('br-page-next-zone'),
+      brPrevCh: document.getElementById('br-prev-ch'),
+      brNextCh: document.getElementById('br-next-ch'),
+      brFootInfo: document.getElementById('br-foot-info'),
     };
 
     // Panel visibility state (auto-collapse right panel on medium widths to preserve 3D space)
@@ -1515,6 +1563,8 @@ class WorkshopUI {
     this.stage.setTheme(this.theme);
 
     this._bindControls();
+    this._bindReaderControls();
+    this._applyReaderPrefs();
     this._syncPanelLayout();
     this._bootstrapTransport();
   }
@@ -1761,6 +1811,31 @@ class WorkshopUI {
     return `${b.title}|${r.status}|${r.volume}|${r.chapter}|${r.phase_index}|${r.current_phase}|${b.completed_chapters}|${vols}`;
   }
 
+  _computeUiSig(st, sceneSig) {
+    const r = st.active_run || {};
+    const t = st.tokens || {};
+    const evs = st.events || [];
+    const v2 = st.v2 || {};
+    const vChars = (st.volumes || []).map((v) => `${v.volume}:${v.chars || 0}:${v.progress_pct || 0}`).join(',');
+    const lastEv = evs.length ? `${evs.length}:${evs[0].ts || ''}:${evs[0].message || ''}` : '0';
+    return [
+      sceneSig,
+      st.updated_at || '',
+      st.demo_mode ? 1 : 0,
+      r.elapsed_sec || 0,
+      r.run_completed || 0,
+      r.run_total || 0,
+      r.summary || '',
+      t.cumulative_total || 0,
+      t.run_total || 0,
+      t.zero_token_ops || 0,
+      vChars,
+      lastEv,
+      (v2.world || {}).events || 0,
+      (v2.pacing || {}).actual_tension || 0,
+    ].join('||');
+  }
+
   applyState(st) {
     if (!st || !st.book) return;
     const first = !this.state;
@@ -1775,7 +1850,11 @@ class WorkshopUI {
     if (first) {
       this.stage.focusOverview();
     }
-    this._renderAll();
+    const uiSig = this._computeUiSig(st, sig);
+    if (first || uiSig !== this._lastUiSig) {
+      this._lastUiSig = uiSig;
+      this._renderAll();
+    }
   }
 
   _handleHover(ud, clientX, clientY) {
@@ -1835,12 +1914,14 @@ class WorkshopUI {
     }
   }
 
-  _renderShelfInspector() {
+  _renderShelfInspector(force = false) {
     const el = this.els.planetInspector;
     if (!el) return;
     if (!this.selectedVol || !this.state) {
       el.classList.remove('visible');
       el.innerHTML = '';
+      this._lastShelfSig = '';
+      this._lastShelfVol = 0;
       return;
     }
     const vols = this.state.volumes || [];
@@ -1848,10 +1929,32 @@ class WorkshopUI {
     if (!v) {
       el.classList.remove('visible');
       el.innerHTML = '';
+      this._lastShelfSig = '';
+      this._lastShelfVol = 0;
       return;
     }
-    const theme = SHELF_THEMES[(v.volume - 1) % SHELF_THEMES.length];
     const chs = v.chapters || [];
+    const selKey = this.selectedChapter ? this.selectedChapter.key : '';
+    const shelfSig = [
+      v.volume,
+      v.label || '',
+      v.completed || 0,
+      v.planned || 0,
+      v.chars || 0,
+      v.progress_pct || 0,
+      selKey,
+      (v.acts || []).map((a) => `${a[0]}-${a[1]}`).join(','),
+      chs.map((c) => `${c.ch}:${c.status}:${c.chars || 0}:${c.tokens || 0}:${c.title || ''}`).join('|'),
+    ].join('::');
+
+    if (!force && shelfSig === this._lastShelfSig && el.classList.contains('visible')) {
+      return;
+    }
+
+    const prevGrid = el.querySelector('.pi-ch-grid');
+    const keepScroll = this._lastShelfVol === Number(v.volume) && prevGrid ? prevGrid.scrollTop : 0;
+
+    const theme = SHELF_THEMES[(v.volume - 1) % SHELF_THEMES.length];
     const vTokens = chs.reduce((acc, c) => acc + Number(c.tokens || 0), 0);
     const acts = v.acts || [];
 
@@ -1872,8 +1975,9 @@ class WorkshopUI {
     const chListHtml = chs.map((c) => {
       const sm = STATUS_META[c.status] || STATUS_META.pending;
       const dotCls = c.status === 'done' ? 'c-ok' : ACTIVE_STATUSES.has(c.status) ? 'c-act' : c.status === 'warning' ? 'c-warn' : 'c-pend';
+      const isAct = selKey === `v${v.volume}-c${c.ch}`;
       return `
-        <button class="pi-ch" data-v="${v.volume}" data-c="${c.ch}" title="第${c.ch}章 ${escHtml(c.title)}">
+        <button class="pi-ch${isAct ? ' active' : ''}" data-v="${v.volume}" data-c="${c.ch}" title="点击阅读：第${c.ch}章 ${escHtml(c.title)}">
           <i class="pi-dot ${dotCls}"></i>
           <span class="pi-num mono">${String(c.ch).padStart(2, '0')}</span>
           <span class="pi-title">${escHtml(c.title || `第${c.ch}章`)}</span>
@@ -1887,7 +1991,7 @@ class WorkshopUI {
           <span class="pi-orb" style="border-radius:6px;background:linear-gradient(135deg, ${theme.spineC}, ${theme.spineA} 55%, ${theme.base})"></span>
           <div>
             <div class="pi-name">${escHtml(v.label || `第${v.volume}卷`)} 书架 <span class="pill pill-active mono">${v.progress_pct || 0}%</span></div>
-            <div class="pi-sub mono muted">${v.completed || 0}/${v.planned || 0} 章 · ${fmtWords(v.chars || 0)}${vTokens ? ` · 耗 ${fmtCompact(vTokens)} tok` : ''}</div>
+            <div class="pi-sub mono muted">${v.completed || 0}/${v.planned || 0} 章 · ${fmtWords(v.chars || 0)}${vTokens ? ` · 耗 ${fmtCompact(vTokens)} tok` : ''} · 点击章节阅读正文</div>
           </div>
         </div>
         <div class="pi-actions">
@@ -1900,13 +2004,20 @@ class WorkshopUI {
     `;
     el.classList.add('visible');
 
+    const newGrid = el.querySelector('.pi-ch-grid');
+    if (newGrid && keepScroll > 0) {
+      newGrid.scrollTop = keepScroll;
+    }
+    this._lastShelfSig = shelfSig;
+    this._lastShelfVol = Number(v.volume);
+
     const btnOv = el.querySelector('#pi-btn-overview');
     const btnCl = el.querySelector('#pi-btn-close');
     const closeInspector = () => {
       this.selectedVol = 0;
       this.stage.focusOverview();
       this._renderVolumePills();
-      this._renderShelfInspector();
+      this._renderShelfInspector(true);
     };
     if (btnOv) btnOv.addEventListener('click', closeInspector);
     if (btnCl) btnCl.addEventListener('click', closeInspector);
@@ -1918,7 +2029,10 @@ class WorkshopUI {
         const chObj = chs.find((x) => x.ch === cn);
         if (chObj) {
           this.selectedChapter = { key: `v${vn}-c${cn}`, volume: vn, volumeLabel: v.label, chapter: chObj };
+          el.querySelectorAll('.pi-ch.active').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
           this._renderOverall();
+          this.openChapterReader(vn, cn);
         }
       });
     });
@@ -1957,6 +2071,9 @@ class WorkshopUI {
 
   _renderVolumePills() {
     const vols = (this.state && this.state.volumes) || [];
+    const pillsSig = `${this.selectedVol}|` + vols.map((v) => `${v.volume}:${v.label}`).join(',');
+    if (pillsSig === this._lastPillsSig) return;
+    this._lastPillsSig = pillsSig;
     const html = [
       `<button class="vpill ${this.selectedVol === 0 ? 'active' : ''}" data-vol="0">全景</button>`,
       ...vols.map((v) => `<button class="vpill ${this.selectedVol === v.volume ? 'active' : ''}" data-vol="${v.volume}">${escHtml(v.label)}</button>`),
@@ -2050,9 +2167,13 @@ class WorkshopUI {
     const selBlock = this.selectedChapter ? `
       <div class="selected-ch">
         <span>已选焦点：<b>${escHtml(this.selectedChapter.volumeLabel)} 第 ${this.selectedChapter.chapter.ch} 章《${escHtml(this.selectedChapter.chapter.title)}》</b></span>
-        <span class="mono muted">${fmtNum(this.selectedChapter.chapter.chars)} 字 · ${fmtCompact(this.selectedChapter.chapter.tokens)} tok</span>
+        <span style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
+          <span class="mono muted">${fmtNum(this.selectedChapter.chapter.chars)} 字</span>
+          <button class="tbtn" id="btn-read-selected-ch" style="padding:2px 7px;font-size:11px">阅读</button>
+        </span>
       </div>` : '';
 
+    const prevOverallScroll = this.els.paneOverall.scrollTop;
     this.els.paneOverall.innerHTML = `
       <div class="card-head">
         <span class="card-kicker">整体进度 · BOOK PROGRESS</span>
@@ -2074,6 +2195,14 @@ class WorkshopUI {
       <div class="vol-list">${volRows || '<div class="empty-hint">暂无分卷细纲数据</div>'}</div>
     `;
 
+    this.els.paneOverall.scrollTop = prevOverallScroll;
+    const readSelBtn = this.els.paneOverall.querySelector('#btn-read-selected-ch');
+    if (readSelBtn && this.selectedChapter) {
+      readSelBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.openChapterReader(this.selectedChapter.volume, this.selectedChapter.chapter.ch);
+      });
+    }
     this.els.paneOverall.querySelectorAll('.cell').forEach((el) => {
       el.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -2185,6 +2314,7 @@ class WorkshopUI {
             ${e.tokens_delta ? `<span class="ev-tok mono">+${fmtCompact(e.tokens_delta)}</span>` : ''}
           </div>`).join('')
       : '<div class="empty-hint">暂无事件记录</div>';
+    const prevEvScroll = this.els.paneEvents.scrollTop;
     this.els.paneEvents.innerHTML = `
       <div class="card-head">
         <span class="card-kicker">编辑部实时动态 · LIVE FEED</span>
@@ -2192,6 +2322,7 @@ class WorkshopUI {
       </div>
       <div class="ev-list">${items}</div>
     `;
+    this.els.paneEvents.scrollTop = prevEvScroll;
   }
 
   // ---------- v2 Four Real-Time Narrative Radar Panels ----------
@@ -2728,6 +2859,580 @@ class WorkshopUI {
         }
       });
     });
+  }
+
+  // ---------- Immersive Book-Like Chapter Reader ----------
+  _loadReaderPrefs() {
+    try {
+      const raw = localStorage.getItem('nf_reader_prefs_v1');
+      if (!raw) return;
+      const p = JSON.parse(raw);
+      if (['paper', 'sepia', 'sage', 'night'].includes(p.theme)) this.readerTheme = p.theme;
+      if (['scroll', 'page'].includes(p.mode)) this.readerMode = p.mode;
+      if (['serif', 'sans'].includes(p.font)) this.readerFont = p.font;
+      if (Number.isFinite(Number(p.fontSize))) {
+        this.readerFontSize = Math.min(26, Math.max(14, Number(p.fontSize)));
+      }
+    } catch (_) {}
+  }
+
+  _saveReaderPrefs() {
+    try {
+      localStorage.setItem('nf_reader_prefs_v1', JSON.stringify({
+        theme: this.readerTheme,
+        mode: this.readerMode,
+        font: this.readerFont,
+        fontSize: this.readerFontSize,
+      }));
+    } catch (_) {}
+  }
+
+  _applyReaderPrefs() {
+    const m = this.els.brModal;
+    if (!m) return;
+    m.dataset.brTheme = this.readerTheme;
+    m.dataset.brMode = this.readerMode;
+    m.dataset.brFont = this.readerFont;
+    m.style.setProperty('--br-font-size', `${this.readerFontSize}px`);
+    if (this.els.brFontVal) this.els.brFontVal.textContent = String(this.readerFontSize);
+    if (this.els.brBtnFont) this.els.brBtnFont.textContent = this.readerFont === 'serif' ? '宋体' : '黑体';
+    if (this.els.brModeScroll) this.els.brModeScroll.classList.toggle('active', this.readerMode === 'scroll');
+    if (this.els.brModePage) this.els.brModePage.classList.toggle('active', this.readerMode === 'page');
+    this.els.brSwatches.forEach((sw) => {
+      sw.classList.toggle('active', sw.dataset.brTheme === this.readerTheme);
+    });
+  }
+
+  _bindReaderControls() {
+    const m = this.els.brModal;
+    if (!m) return;
+
+    const toggleToc = (open) => {
+      this.readerTocOpen = typeof open === 'boolean' ? open : !this.readerTocOpen;
+      if (this.els.brToc) {
+        this.els.brToc.classList.toggle('open', this.readerTocOpen);
+        this.els.brToc.setAttribute('aria-hidden', this.readerTocOpen ? 'false' : 'true');
+      }
+      if (this.els.brBtnToc) this.els.brBtnToc.classList.toggle('active', this.readerTocOpen);
+      if (this.readerTocOpen) {
+        this._renderReaderToc();
+        const act = this.els.brTocList && this.els.brTocList.querySelector('.br-toc-item.active');
+        if (act && act.scrollIntoView) act.scrollIntoView({ block: 'center' });
+      }
+    };
+
+    if (this.els.brBtnToc) this.els.brBtnToc.addEventListener('click', () => toggleToc());
+    if (this.els.brTocClose) this.els.brTocClose.addEventListener('click', () => toggleToc(false));
+    if (this.els.brBtnClose) this.els.brBtnClose.addEventListener('click', () => this.closeChapterReader());
+    m.addEventListener('click', (e) => {
+      if (e.target === m) this.closeChapterReader();
+    });
+
+    const setMode = (mode) => {
+      if (this.readerMode === mode) return;
+      this.readerMode = mode;
+      this._saveReaderPrefs();
+      this._applyReaderPrefs();
+      if (this.readerOpen && this.readerData) this._renderReaderView();
+    };
+    if (this.els.brModeScroll) this.els.brModeScroll.addEventListener('click', () => setMode('scroll'));
+    if (this.els.brModePage) this.els.brModePage.addEventListener('click', () => setMode('page'));
+
+    const stepFont = (delta) => {
+      const next = Math.min(26, Math.max(14, this.readerFontSize + delta));
+      if (next === this.readerFontSize) return;
+      this.readerFontSize = next;
+      this._saveReaderPrefs();
+      this._applyReaderPrefs();
+      if (this.readerOpen && this.readerData && this.readerMode === 'page') {
+        this._renderReaderView(true);
+      }
+    };
+    if (this.els.brFontDec) this.els.brFontDec.addEventListener('click', () => stepFont(-2));
+    if (this.els.brFontInc) this.els.brFontInc.addEventListener('click', () => stepFont(2));
+
+    if (this.els.brBtnFont) {
+      this.els.brBtnFont.addEventListener('click', () => {
+        this.readerFont = this.readerFont === 'serif' ? 'sans' : 'serif';
+        this._saveReaderPrefs();
+        this._applyReaderPrefs();
+        if (this.readerOpen && this.readerData && this.readerMode === 'page') {
+          this._renderReaderView(true);
+        }
+      });
+    }
+
+    this.els.brSwatches.forEach((sw) => {
+      sw.addEventListener('click', () => {
+        this.readerTheme = sw.dataset.brTheme || 'paper';
+        this._saveReaderPrefs();
+        this._applyReaderPrefs();
+      });
+    });
+
+    if (this.els.brPrevCh) {
+      this.els.brPrevCh.addEventListener('click', () => {
+        const adj = this._findAdjacentChapters();
+        if (adj.prev) this.openChapterReader(adj.prev.volume, adj.prev.chapter);
+      });
+    }
+    if (this.els.brNextCh) {
+      this.els.brNextCh.addEventListener('click', () => {
+        const adj = this._findAdjacentChapters();
+        if (adj.next) this.openChapterReader(adj.next.volume, adj.next.chapter);
+      });
+    }
+    if (this.els.brPagePrevZone) {
+      this.els.brPagePrevZone.addEventListener('click', () => this._turnReaderPage(-1));
+    }
+    if (this.els.brPageNextZone) {
+      this.els.brPageNextZone.addEventListener('click', () => this._turnReaderPage(1));
+    }
+
+    if (this.els.brViewport) {
+      this.els.brViewport.addEventListener('scroll', () => {
+        if (this.readerOpen && this.readerMode === 'scroll') {
+          this._updateReaderScrollProgress();
+        }
+      }, { passive: true });
+
+      this.els.brViewport.addEventListener('wheel', (e) => {
+        if (!this.readerOpen || this.readerMode !== 'page') return;
+        const now = Date.now();
+        if (now - this._readerWheelLock < 240) return;
+        if (Math.abs(e.deltaY) < 12) return;
+        e.preventDefault();
+        this._readerWheelLock = now;
+        this._turnReaderPage(e.deltaY > 0 ? 1 : -1);
+      }, { passive: false });
+    }
+
+    window.addEventListener('resize', () => {
+      if (this.readerOpen && this.readerMode === 'page' && this.readerData) {
+        this._renderReaderView(true);
+      }
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (!this.readerOpen) return;
+      if (e.key === 'Escape') {
+        if (this.readerTocOpen) toggleToc(false);
+        else this.closeChapterReader();
+        return;
+      }
+      if (e.key === '[') {
+        const adj = this._findAdjacentChapters();
+        if (adj.prev) this.openChapterReader(adj.prev.volume, adj.prev.chapter);
+        return;
+      }
+      if (e.key === ']') {
+        const adj = this._findAdjacentChapters();
+        if (adj.next) this.openChapterReader(adj.next.volume, adj.next.chapter);
+        return;
+      }
+      if (this.readerMode === 'page') {
+        if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
+          e.preventDefault();
+          this._turnReaderPage(1);
+        } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+          e.preventDefault();
+          this._turnReaderPage(-1);
+        }
+      } else {
+        if (e.key === 'ArrowLeft') {
+          const adj = this._findAdjacentChapters();
+          if (adj.prev) this.openChapterReader(adj.prev.volume, adj.prev.chapter);
+        } else if (e.key === 'ArrowRight') {
+          const adj = this._findAdjacentChapters();
+          if (adj.next) this.openChapterReader(adj.next.volume, adj.next.chapter);
+        }
+      }
+    });
+  }
+
+  _getFlatChapterList() {
+    const out = [];
+    const vols = (this.state && this.state.volumes) || [];
+    for (const v of vols) {
+      for (const c of (v.chapters || [])) {
+        out.push({
+          volume: Number(v.volume),
+          volumeLabel: v.label || `第${v.volume}卷`,
+          chapter: Number(c.ch),
+          title: c.title || `第${c.ch}章`,
+          chars: Number(c.chars || 0),
+          status: c.status || 'pending',
+        });
+      }
+    }
+    return out;
+  }
+
+  _findAdjacentChapters() {
+    if (!this.readerCurrent) return { prev: null, next: null, index: -1, total: 0 };
+    const flat = this._getFlatChapterList();
+    const idx = flat.findIndex(
+      (x) => x.volume === Number(this.readerCurrent.volume) && x.chapter === Number(this.readerCurrent.chapter)
+    );
+    return {
+      prev: idx > 0 ? flat[idx - 1] : null,
+      next: idx >= 0 && idx + 1 < flat.length ? flat[idx + 1] : null,
+      index: idx,
+      total: flat.length,
+    };
+  }
+
+  async _fetchChapterProse(volume, chapter) {
+    const vols = (this.state && this.state.volumes) || [];
+    const vObj = vols.find((x) => Number(x.volume) === Number(volume));
+    const cObj = vObj && (vObj.chapters || []).find((x) => Number(x.ch) === Number(chapter));
+    const cacheKey = `v${volume}-c${chapter}-${cObj ? cObj.chars || 0 : 0}`;
+    if (this.readerCache.has(cacheKey)) {
+      return this.readerCache.get(cacheKey);
+    }
+
+    if (this.mcpApp) {
+      try {
+        const args = { volume: Number(volume), chapter: Number(chapter) };
+        if (this.mcpProject) args.project = this.mcpProject;
+        const res = await this.mcpApp.callServerTool({ name: 'get_chapter_prose', arguments: args });
+        const sc = res && res.structuredContent;
+        if (sc) {
+          this.readerCache.set(cacheKey, sc);
+          return sc;
+        }
+      } catch (err) {
+        return { ok: false, missing: true, message: `通过 MCP 读取正文失败：${err && err.message ? err.message : err}`, paragraphs: [] };
+      }
+    }
+
+    const isHttp = location.protocol === 'http:' || location.protocol === 'https:';
+    if (isHttp && (location.hostname === '127.0.0.1' || location.hostname === 'localhost')) {
+      try {
+        const r = await fetch(`/api/chapter?volume=${encodeURIComponent(volume)}&chapter=${encodeURIComponent(chapter)}`, { cache: 'no-store' });
+        if (r.ok) {
+          const data = await r.json();
+          this.readerCache.set(cacheKey, data);
+          return data;
+        }
+      } catch (err) {
+        return { ok: false, missing: true, message: `本地服务读取正文失败：${err && err.message ? err.message : err}`, paragraphs: [] };
+      }
+    }
+
+    const bookTitle = ((this.state && this.state.book) || {}).title || '未命名长篇';
+    const volLabel = (vObj && vObj.label) || `第${volume}卷`;
+    const chTitle = (cObj && cObj.title) || `第${chapter}章`;
+    if (this.state && this.state.demo_mode) {
+      return {
+        ok: true,
+        demo_mode: true,
+        volume: Number(volume),
+        volume_label: volLabel,
+        chapter: Number(chapter),
+        title: chTitle,
+        book_title: bookTitle,
+        chars: 218,
+        paragraphs: [
+          `（当前处于演示预览模式，以下为 ${volLabel} · 第 ${chapter} 章的书卷阅读示例。）`,
+          '暮色沉入檐角，案头的铜灯芯轻轻爆出一粒细小的灯花。纸页翻动时带着陈年松烟的气息，墨迹在暖黄的灯晕里显得格外沉静。',
+          '“把这一卷的旧档都调出来。”他指节轻叩桌面，声音不高，却让整间书房骤然安静下来，“凡是经手过的字句，总得留痕。”',
+          '---',
+          '在真实 Novel Forge 项目中（通过 Antigravity 工坊面板或本地实时服务打开），点击书架中的任意章节即可直接读取磁盘上的最新正文。',
+        ],
+        missing: false,
+        message: '',
+      };
+    }
+
+    return {
+      ok: false,
+      volume: Number(volume),
+      volume_label: volLabel,
+      chapter: Number(chapter),
+      title: chTitle,
+      book_title: bookTitle,
+      chars: 0,
+      paragraphs: [],
+      missing: true,
+      message: '当前为离线静态 HTML 快照，无法直接读取本地章节文件。请在 Antigravity 工坊面板中打开，或使用本地实时服务（--serve）查看正文。',
+    };
+  }
+
+  async openChapterReader(volume, chapter, startAtEnd = false) {
+    const m = this.els.brModal;
+    if (!m) return;
+    const vn = Number(volume);
+    const cn = Number(chapter);
+    this.readerOpen = true;
+    this.readerCurrent = { volume: vn, chapter: cn };
+    this.readerPageIdx = 0;
+    m.classList.add('open');
+    m.setAttribute('aria-hidden', 'false');
+
+    // Sync selectedChapter in dashboard state
+    const vols = (this.state && this.state.volumes) || [];
+    const vObj = vols.find((x) => Number(x.volume) === vn);
+    const cObj = vObj && (vObj.chapters || []).find((x) => Number(x.ch) === cn);
+    if (vObj && cObj) {
+      this.selectedChapter = { key: `v${vn}-c${cn}`, volume: vn, volumeLabel: vObj.label, chapter: cObj };
+      this._renderOverall();
+    }
+
+    const bookTitle = ((this.state && this.state.book) || {}).title || '未命名长篇';
+    const volLabel = (vObj && vObj.label) || `第${vn}卷`;
+    if (this.els.brCrumb) this.els.brCrumb.textContent = `《${bookTitle}》 · ${volLabel}`;
+    if (this.els.brRhLeft) this.els.brRhLeft.textContent = `《${bookTitle}》`;
+    if (this.els.brRhRight) this.els.brRhRight.textContent = `${volLabel} · 第 ${cn} 章`;
+    if (this.els.brContent) this.els.brContent.innerHTML = '<div class="br-loading">正在展开书页…</div>';
+    if (this.els.brProgressFill) this.els.brProgressFill.style.width = '0%';
+    if (this.readerTocOpen) this._renderReaderToc();
+
+    const seq = ++this.readerReqSeq;
+    const data = await this._fetchChapterProse(vn, cn);
+    if (seq !== this.readerReqSeq || !this.readerOpen) return;
+
+    this.readerData = data;
+    this._renderReaderView(false, startAtEnd);
+  }
+
+  closeChapterReader() {
+    const m = this.els.brModal;
+    if (!m) return;
+    this.readerOpen = false;
+    this.readerTocOpen = false;
+    m.classList.remove('open');
+    m.setAttribute('aria-hidden', 'true');
+    if (this.els.brToc) {
+      this.els.brToc.classList.remove('open');
+      this.els.brToc.setAttribute('aria-hidden', 'true');
+    }
+    if (this.els.brBtnToc) this.els.brBtnToc.classList.remove('active');
+  }
+
+  _renderReaderToc() {
+    const el = this.els.brTocList;
+    if (!el || !this.state) return;
+    const vols = this.state.volumes || [];
+    const curV = this.readerCurrent ? Number(this.readerCurrent.volume) : 0;
+    const curC = this.readerCurrent ? Number(this.readerCurrent.chapter) : 0;
+
+    el.innerHTML = vols.map((v) => {
+      const items = (v.chapters || []).map((c) => {
+        const isAct = Number(v.volume) === curV && Number(c.ch) === curC;
+        const dotCls = c.status === 'done' ? 'c-ok' : ACTIVE_STATUSES.has(c.status) ? 'c-act' : c.status === 'warning' ? 'c-warn' : 'c-pend';
+        const isEmpty = !c.chars && c.status === 'pending';
+        return `
+          <button class="br-toc-item${isAct ? ' active' : ''}${isEmpty ? ' empty' : ''}" data-v="${v.volume}" data-c="${c.ch}">
+            <i class="pi-dot ${dotCls}"></i>
+            <span class="mono muted" style="font-size:11px;flex-shrink:0">${String(c.ch).padStart(2, '0')}</span>
+            <span class="br-toc-title">${escHtml(c.title || `第${c.ch}章`)}</span>
+            <span class="mono muted" style="font-size:10px;flex-shrink:0">${c.chars ? fmtCompact(c.chars) : '待写'}</span>
+          </button>`;
+      }).join('');
+      return `<div class="br-toc-vol">${escHtml(v.label || `第${v.volume}卷`)} (${v.completed || 0}/${v.planned || 0})</div>${items}`;
+    }).join('');
+
+    el.querySelectorAll('.br-toc-item').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const vn = Number(btn.dataset.v);
+        const cn = Number(btn.dataset.c);
+        this.readerTocOpen = false;
+        if (this.els.brToc) {
+          this.els.brToc.classList.remove('open');
+          this.els.brToc.setAttribute('aria-hidden', 'true');
+        }
+        if (this.els.brBtnToc) this.els.brBtnToc.classList.remove('active');
+        this.openChapterReader(vn, cn);
+      });
+    });
+  }
+
+  _buildChapterHeaderHtml(d) {
+    const mins = Math.max(1, Math.round((d.chars || 0) / 500));
+    const meta = d.chars ? `${fmtNum(d.chars)} 字 · 约 ${mins} 分钟阅读` : '';
+    return `
+      <header class="br-ch-head">
+        <div class="br-ch-kicker">${escHtml(d.volume_label || `第${d.volume}卷`)} · 第 ${d.chapter} 章</div>
+        <h2 class="br-ch-title">${escHtml(d.title || `第${d.chapter}章`)}</h2>
+        ${meta ? `<div class="br-ch-meta mono">${escHtml(meta)}</div>` : ''}
+      </header>`;
+  }
+
+  _buildParaHtml(p) {
+    if (p === '---') return '<div class="br-divider">✦ &nbsp; ✦ &nbsp; ✦</div>';
+    if (p.startsWith('## ')) return `<h3 class="br-subhead">${escHtml(p.slice(3))}</h3>`;
+    return `<p class="br-p">${escHtml(p)}</p>`;
+  }
+
+  _renderReaderView(preserveRatio = false, startAtEnd = false) {
+    const d = this.readerData;
+    if (!d || !this.els.brContent) return;
+    const adj = this._findAdjacentChapters();
+
+    if (this.els.brCrumb) this.els.brCrumb.textContent = `《${d.book_title || '未命名长篇'}》 · ${d.volume_label || `第${d.volume}卷`}`;
+    if (this.els.brRhLeft) this.els.brRhLeft.textContent = `《${d.book_title || '未命名长篇'}》`;
+    if (this.els.brRhRight) this.els.brRhRight.textContent = `${d.volume_label || `第${d.volume}卷`} · 第 ${d.chapter} 章`;
+    if (this.els.brPrevCh) this.els.brPrevCh.disabled = !adj.prev;
+    if (this.els.brNextCh) this.els.brNextCh.disabled = !adj.next;
+
+    if (d.missing || !(d.paragraphs && d.paragraphs.length)) {
+      this.readerPages = [];
+      this.els.brContent.innerHTML = `
+        ${this._buildChapterHeaderHtml(d)}
+        <div class="br-empty">${escHtml(d.message || '本章暂无正文内容。')}</div>
+      `;
+      if (this.els.brRfLeft) this.els.brRfLeft.textContent = `第 ${d.chapter} 章`;
+      if (this.els.brRfRight) this.els.brRfRight.textContent = '0%';
+      if (this.els.brFootInfo) this.els.brFootInfo.textContent = `${d.volume_label || ''} · 第 ${d.chapter} 章 · 暂无正文`;
+      if (this.els.brProgressFill) this.els.brProgressFill.style.width = '0%';
+      return;
+    }
+
+    if (this.readerMode === 'page') {
+      const oldRatio = preserveRatio && this.readerPages.length > 1
+        ? this.readerPageIdx / (this.readerPages.length - 1)
+        : 0;
+      this._paginateReaderContent(d);
+      if (startAtEnd) {
+        this.readerPageIdx = Math.max(0, this.readerPages.length - 1);
+      } else if (preserveRatio) {
+        this.readerPageIdx = Math.min(this.readerPages.length - 1, Math.round(oldRatio * (this.readerPages.length - 1)));
+      } else {
+        this.readerPageIdx = 0;
+      }
+      this._renderReaderPage(0);
+      return;
+    }
+
+    // Scroll book mode
+    const endCardHtml = `
+      <div class="br-end-card">
+        <div class="br-end-label">— 本章完 —</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+          ${adj.prev ? `<button class="br-nav-btn" id="br-end-prev">← 上一章</button>` : ''}
+          ${adj.next ? `<button class="br-nav-btn" id="br-end-next">继续阅读下一章 →</button>` : '<span class="muted" style="font-size:12px">已读至目录末章</span>'}
+        </div>
+      </div>`;
+
+    this.els.brContent.innerHTML = this._buildChapterHeaderHtml(d)
+      + d.paragraphs.map((p) => this._buildParaHtml(p)).join('')
+      + endCardHtml;
+
+    const endPrev = this.els.brContent.querySelector('#br-end-prev');
+    const endNext = this.els.brContent.querySelector('#br-end-next');
+    if (endPrev && adj.prev) endPrev.addEventListener('click', () => this.openChapterReader(adj.prev.volume, adj.prev.chapter));
+    if (endNext && adj.next) endNext.addEventListener('click', () => this.openChapterReader(adj.next.volume, adj.next.chapter));
+
+    if (this.els.brViewport) this.els.brViewport.scrollTop = 0;
+    if (this.els.brRfLeft) this.els.brRfLeft.textContent = `${fmtNum(d.chars || 0)} 字`;
+    if (this.els.brFootInfo) {
+      const posTxt = adj.total ? `${adj.index + 1} / ${adj.total} 章` : `第 ${d.chapter} 章`;
+      this.els.brFootInfo.textContent = `${posTxt} · ${fmtNum(d.chars || 0)} 字 · 书卷模式`;
+    }
+    this._updateReaderScrollProgress();
+  }
+
+  _paginateReaderContent(d) {
+    const contentEl = this.els.brContent;
+    if (!contentEl) return;
+    const availH = Math.max(220, contentEl.clientHeight - 6);
+    const width = Math.max(260, contentEl.clientWidth);
+
+    // Offscreen measurement probe with identical typography & width
+    const probe = document.createElement('div');
+    probe.className = 'br-content';
+    probe.style.cssText = `position:fixed;left:-9999px;top:0;visibility:hidden;pointer-events:none;width:${width}px;font-size:${this.readerFontSize}px;line-height:1.95;letter-spacing:0.03em;`;
+    probe.style.fontFamily = this.readerFont === 'serif'
+      ? '"Songti SC","STSong","Noto Serif SC","Source Han Serif SC","SimSun",Georgia,serif'
+      : '"PingFang SC","Microsoft YaHei UI","Segoe UI",system-ui,sans-serif';
+    document.body.appendChild(probe);
+
+    const blocks = [this._buildChapterHeaderHtml(d), ...d.paragraphs.map((p) => this._buildParaHtml(p))];
+    const pages = [];
+    let curPage = [];
+
+    for (const blk of blocks) {
+      const wrap = document.createElement('div');
+      wrap.innerHTML = blk;
+      const node = wrap.firstElementChild;
+      if (!node) continue;
+      probe.appendChild(node);
+      if (probe.scrollHeight > availH && curPage.length > 0) {
+        probe.removeChild(node);
+        pages.push(curPage);
+        curPage = [blk];
+        probe.innerHTML = '';
+        probe.appendChild(node);
+      } else {
+        curPage.push(blk);
+      }
+    }
+    if (curPage.length) pages.push(curPage);
+    document.body.removeChild(probe);
+
+    this.readerPages = pages.length ? pages : [[this._buildChapterHeaderHtml(d)]];
+  }
+
+  _renderReaderPage(dir = 0) {
+    const d = this.readerData;
+    if (!d || !this.els.brContent || !this.readerPages.length) return;
+    const total = this.readerPages.length;
+    const idx = Math.min(total - 1, Math.max(0, this.readerPageIdx));
+    this.readerPageIdx = idx;
+    const adj = this._findAdjacentChapters();
+
+    let html = this.readerPages[idx].join('');
+    if (idx === total - 1) {
+      html += `
+        <div class="br-end-card" style="margin-top:16px;padding:10px 12px">
+          <div class="br-end-label">— 本章完 —</div>
+          ${adj.next ? '<button class="br-nav-btn" id="br-page-end-next">翻至下一章 →</button>' : ''}
+        </div>`;
+    }
+    this.els.brContent.classList.remove('turn-next', 'turn-prev');
+    this.els.brContent.innerHTML = html;
+    this.els.brContent.scrollTop = 0;
+    if (dir !== 0) {
+      void this.els.brContent.offsetWidth;
+      this.els.brContent.classList.add(dir > 0 ? 'turn-next' : 'turn-prev');
+    }
+
+    const endNext = this.els.brContent.querySelector('#br-page-end-next');
+    if (endNext && adj.next) {
+      endNext.addEventListener('click', () => this.openChapterReader(adj.next.volume, adj.next.chapter));
+    }
+
+    const pct = Math.round(((idx + 1) / total) * 100);
+    if (this.els.brProgressFill) this.els.brProgressFill.style.width = `${pct}%`;
+    if (this.els.brRfLeft) this.els.brRfLeft.textContent = `${fmtNum(d.chars || 0)} 字`;
+    if (this.els.brRfRight) this.els.brRfRight.textContent = `第 ${idx + 1} / ${total} 页`;
+    if (this.els.brFootInfo) this.els.brFootInfo.textContent = `第 ${idx + 1} / ${total} 页 · ${pct}% · 翻页模式`;
+  }
+
+  _turnReaderPage(delta) {
+    if (!this.readerOpen || this.readerMode !== 'page' || !this.readerPages.length) return;
+    const nextIdx = this.readerPageIdx + delta;
+    if (nextIdx >= 0 && nextIdx < this.readerPages.length) {
+      this.readerPageIdx = nextIdx;
+      this._renderReaderPage(delta);
+      return;
+    }
+    const adj = this._findAdjacentChapters();
+    if (nextIdx >= this.readerPages.length && adj.next) {
+      this.openChapterReader(adj.next.volume, adj.next.chapter, false);
+    } else if (nextIdx < 0 && adj.prev) {
+      this.openChapterReader(adj.prev.volume, adj.prev.chapter, true);
+    }
+  }
+
+  _updateReaderScrollProgress() {
+    const vp = this.els.brViewport;
+    if (!vp) return;
+    const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+    const pct = maxScroll > 0 ? Math.min(100, Math.round((vp.scrollTop / maxScroll) * 100)) : 100;
+    if (this.els.brProgressFill) this.els.brProgressFill.style.width = `${pct}%`;
+    if (this.els.brRfRight) this.els.brRfRight.textContent = `${pct}%`;
   }
 }
 

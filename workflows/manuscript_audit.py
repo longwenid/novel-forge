@@ -201,6 +201,7 @@ if do_map_reduce and (chunks["batches"] or wk.has_world_ledger(cfg)):
             else:
                 to_run.append((b, lpath))
 
+        tracker.record_cache(hits=map_cached_hits, misses=len(to_run))
         if to_run:
             # Process in parallel windows of 4 to avoid rate spikes while maximizing speed
             glossary_brief = glossary_md_text[:3200]
@@ -242,6 +243,8 @@ if do_map_reduce and (chunks["batches"] or wk.has_world_ledger(cfg)):
         full_ledger_text = f"# 《{book_title}》全书状态总账（Map 汇总｜{len(chapters)} 章）\n\n" + "\n---\n\n".join(ledger_parts)
         full_ledger_path.write_text(full_ledger_text, encoding="utf-8", newline="\n")
         tracker.log_event(f"Map 建账完成：{len(chunks['batches'])} 批（缓存命中 {map_cached_hits}）→ {len(full_ledger_text):,} 字总账", level="ok", phase="Map 建账")
+        # 登记传统全书无 Map-Reduce 逐章重读基线，避免 savings_pct 退化为 0.0%
+        tracker.record_zero_op(0, baseline_saved=max(1, len(chapters)) * wt.TRADITIONAL_BASELINE_TOKENS_PER_CHAPTER)
 tracker.state["active_run"]["run_completed"] = 2
 
 # ==============================================================================
@@ -279,7 +282,8 @@ verified_reduce = []
 top3_fatal_notes = []
 
 if do_map_reduce and full_ledger_path.exists():
-    ledger_chars = full_ledger_path.stat().st_size
+    ledger_text = full_ledger_path.read_text(encoding="utf-8")
+    ledger_chars = len(ledger_text)
     phase(f"3. Reduce 全局逻辑与六大绝症终审（模型={reduce_model}）+ 独立核实原文防幻觉（模型={verify_model}）")
     tracker.set_phase(3, "3. Reduce 全局终审+原文核实", role="Reduce-Auditor", model=reduce_model)
 
@@ -311,7 +315,7 @@ if do_map_reduce and full_ledger_path.exists():
         reduce_findings.extend(r_res.get("findings") or [])
         if r_res.get("top3_fatal_summary"):
             top3_fatal_notes.append(f"【{stream_name}】{r_res['top3_fatal_summary']}")
-        tracker.record_llm_call(reduce_model, wt.estimate_tokens(ledger_chars) + 1500, wt.estimate_tokens(json.dumps(r_res, ensure_ascii=False)) + 400)
+        tracker.record_llm_call(reduce_model, wt.estimate_tokens(ledger_text) + 1500, wt.estimate_tokens(json.dumps(r_res, ensure_ascii=False)) + 400)
 
     # Independent verbatim source verification on S, A, and B factual findings (0-Token full-book grep FIRST, then LLM slice verify!)
     sev_order = {"S": 0, "A": 1, "B": 2}
@@ -327,19 +331,23 @@ if do_map_reduce and full_ledger_path.exists():
             role="Source-Verifier",
             model=verify_model,
         )
-        for item in to_check:
+        for idx_v, item in enumerate(to_check):
             kws = item.get("verify_keywords") or []
             grep_res = mqc.verify_keywords_in_manuscript(chapters, kws, max_hits_per_kw=8) if kws else {"keyword_count": 0, "results": []}
             tracker.record_zero_op(1)
-            v_res = await verifier(
+            v_prompt = (
                 "核实条目：\n"
                 + json.dumps(item, ensure_ascii=False)
                 + "\n\nPython 0-Token 全书精确检索回执（以此为硬事实基线，必要时再读切片确认）：\n"
                 + json.dumps(grep_res, ensure_ascii=False)[:3500]
-                + "\n至多 3 次读文件，返回 {ref, holds, evidence_note}。",
-                schema=VERIFY_SCHEMA,
+                + "\n至多 3 次读文件，返回 {ref, holds, evidence_note}。"
             )
-            tracker.record_llm_call(verify_model, 3200, 260)
+            v_res = await verifier(v_prompt, schema=VERIFY_SCHEMA)
+            tracker.record_llm_call(
+                verify_model,
+                wt.estimate_tokens(v_prompt) + 900 + idx_v * 350,
+                wt.estimate_tokens(json.dumps(v_res, ensure_ascii=False)) + 200,
+            )
             if v_res.get("holds"):
                 enriched = dict(item)
                 enriched["grep_summary"] = grep_res.get("results") or []

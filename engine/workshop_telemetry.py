@@ -77,20 +77,172 @@ def normalize_tier(model_name):
     m = str(model_name or "inherit").strip().lower()
     if m in ("0-token", "zero", "zero_token", "python", "none"):
         return "zero_token"
-    if "lite" in m:
+    if "lite" in m or "nano" in m:
         return "flash_lite"
-    if "flash" in m:
+    if any(k in m for k in ("flash", "hydrogen", "mini", "haiku")):
         return "flash"
     return "inherit"
 
 
 def _empty_tiers():
     return {
-        "zero_token": {"label": "0-Token Python", "ops": 0, "calls": 0, "input": 0, "output": 0, "tokens": 0},
-        "flash_lite": {"label": "flash_lite", "ops": 0, "calls": 0, "input": 0, "output": 0, "tokens": 0},
-        "flash": {"label": "flash", "ops": 0, "calls": 0, "input": 0, "output": 0, "tokens": 0},
-        "inherit": {"label": "主模型 (inherit)", "ops": 0, "calls": 0, "input": 0, "output": 0, "tokens": 0},
+        "zero_token": {"label": "0-Token Python", "ops": 0, "calls": 0, "input": 0, "cache_read": 0, "output": 0, "tokens": 0},
+        "flash_lite": {"label": "flash_lite", "ops": 0, "calls": 0, "input": 0, "cache_read": 0, "output": 0, "tokens": 0},
+        "flash": {"label": "flash", "ops": 0, "calls": 0, "input": 0, "cache_read": 0, "output": 0, "tokens": 0},
+        "inherit": {"label": "主模型 (inherit)", "ops": 0, "calls": 0, "input": 0, "cache_read": 0, "output": 0, "tokens": 0},
     }
+
+
+def _find_antigravity_brain_dir():
+    """定位 Antigravity 会话日志根目录（不存在则返回 None，平滑降级为确定性估算）。"""
+    env_dir = os.environ.get("ANTIGRAVITY_BRAIN_DIR")
+    if env_dir:
+        p = Path(env_dir)
+        if p.is_dir():
+            return p
+    cand = Path.home() / ".gemini" / "antigravity" / "brain"
+    return cand if cand.is_dir() else None
+
+
+_WORKFLOW_AGENT_MARKERS = (
+    "独立新窗口",
+    "档案管理员",
+    "原文核实员",
+    "逻辑审计总监",
+    "毒舌出版",
+    "资深文字编辑",
+    "返回严格 json",
+    "返回 json",
+    "work/qc/",
+    "work/volumes/",
+    "work\\qc\\",
+    "work\\volumes\\",
+    "/ctx/ch",
+    "\\ctx\\ch",
+    "manuscript-ledger",
+    "writing_pack",
+    "章包",
+    "审稿包",
+)
+
+
+def _project_path_needles(cfg: BookConfig) -> list:
+    """生成用于精确识别本项目子 Agent transcript 的路径指纹（归一化小写）。"""
+    needles = []
+    try:
+        rp = cfg.root.resolve()
+        for s in (rp.as_posix(), str(rp)):
+            sl = s.lower()
+            if sl and sl not in needles:
+                needles.append(sl)
+    except Exception:
+        pass
+    name = cfg.root.name.lower() if cfg and cfg.root else ""
+    return needles, name
+
+
+def _is_project_workflow_transcript(first_content: str, path_needles: list, proj_name: str) -> bool:
+    """判断 transcript 首行是否属于本小说项目的 workflow 子 Agent（排除普通主对话）。"""
+    if not first_content:
+        return False
+    low = first_content.lower().replace("\\\\", "\\")
+    has_full_path = any(n in low or n.replace("/", "\\") in low for n in path_needles)
+    has_marker = any(m in low for m in _WORKFLOW_AGENT_MARKERS)
+    if has_full_path and has_marker:
+        return True
+    # 某些极简 prompt 可能只包含项目目录名 + 明确工作流指令标记，排除 /novel-forge 入口对话
+    if proj_name and len(proj_name) >= 3 and proj_name in low and has_marker:
+        if "/novel-forge" not in low[:120] and "<context_summary>" not in low[:200]:
+            return True
+    return False
+
+
+def _read_transcript_usage(tr_path: Path, path_needles: list, proj_name: str):
+    """读取单个 transcript.jsonl 的真实 Token 账单；非本项目子 Agent 返回 None。"""
+    try:
+        with tr_path.open("r", encoding="utf-8", errors="replace") as f:
+            first_line = f.readline()
+            if not first_line:
+                return None
+            o0 = json.loads(first_line)
+            c0 = str(o0.get("content", ""))
+            if not _is_project_workflow_transcript(c0, path_needles, proj_name):
+                return None
+            in_tok = 0
+            cache_tok = 0
+            out_tok = 0
+            calls = 0
+            tier_usage = {}
+            first_ts = o0.get("created_at") or ""
+            for line in f:
+                if '"input_tokens"' not in line and '"output_tokens"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                if "input_tokens" not in o and "output_tokens" not in o:
+                    continue
+                i_t = int(o.get("input_tokens") or 0)
+                c_t = int(o.get("cache_read_tokens") or 0)
+                o_t = int(o.get("output_tokens") or 0)
+                t_name = normalize_tier(o.get("model") or "inherit")
+                if t_name == "zero_token":
+                    t_name = "inherit"
+                in_tok += i_t
+                cache_tok += c_t
+                out_tok += o_t
+                calls += 1
+                tu = tier_usage.setdefault(t_name, {"calls": 0, "input": 0, "cache_read": 0, "output": 0, "tokens": 0})
+                tu["calls"] += 1
+                tu["input"] += i_t
+                tu["cache_read"] += c_t
+                tu["output"] += o_t
+                tu["tokens"] += i_t + o_t
+            if calls == 0:
+                return None
+            return {
+                "cid": tr_path.parent.parent.parent.name,
+                "mtime": tr_path.stat().st_mtime,
+                "created_at": first_ts,
+                "calls": calls,
+                "input": in_tok,
+                "cache_read": cache_tok,
+                "output": out_tok,
+                "tokens": in_tok + out_tok,
+                "tiers": tier_usage,
+            }
+    except Exception:
+        return None
+
+
+def scan_project_transcripts(cfg: BookConfig, min_mtime: float = 0.0, brain_dir: Path = None) -> list:
+    """扫描 Antigravity brain 目录中属于本项目的子 Agent 真实 Token 消耗。"""
+    bdir = brain_dir or _find_antigravity_brain_dir()
+    if not bdir or not bdir.is_dir():
+        return []
+    path_needles, proj_name = _project_path_needles(cfg)
+    if not path_needles and not proj_name:
+        return []
+    out = []
+    try:
+        entries = list(bdir.iterdir())
+    except OSError:
+        return []
+    for d in entries:
+        if not d.is_dir():
+            continue
+        tr = d / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            st_stat = tr.stat()
+        except OSError:
+            continue
+        if min_mtime > 0.0 and st_stat.st_mtime < min_mtime:
+            continue
+        u = _read_transcript_usage(tr, path_needles, proj_name)
+        if u is not None:
+            out.append(u)
+    return out
 
 
 def _default_state(project_root=""):
@@ -138,11 +290,17 @@ def _default_state(project_root=""):
             "accounting_mode": "deterministic_estimate",
             "run_total": 0,
             "run_input": 0,
+            "run_cache_read": 0,
             "run_output": 0,
+            "run_gross_total": 0,
             "cumulative_total": 0,
             "cumulative_input": 0,
+            "cumulative_cache_read": 0,
             "cumulative_output": 0,
+            "cumulative_gross_total": 0,
+            "prompt_cache_hit_pct": 0.0,
             "avg_per_chapter": 0,
+            "tracked_chapters_total": 0,
             "traditional_baseline_per_chapter": TRADITIONAL_BASELINE_TOKENS_PER_CHAPTER,
             "traditional_baseline_total": 0,
             "saved_tokens": 0,
@@ -153,6 +311,7 @@ def _default_state(project_root=""):
             "avg_pack_chars": 0,
             "avg_review_pack_chars": 0,
             "zero_token_ops": 0,
+            "reconciled_transcripts": 0,
             "tiers": _empty_tiers(),
             "chapter_history": [],
         },
@@ -333,8 +492,8 @@ def scan_project_state(cfg: BookConfig, existing: dict = None) -> dict:
 
             pk = ctx_dir / f"ch{ch:03d}.md"
             rpk = ctx_dir / f"review-prose-ch{ch:03d}.md"
-            pack_chars = pk.stat().st_size if pk.exists() else int(prev.get("pack_chars", 0))
-            rpack_chars = rpk.stat().st_size if rpk.exists() else int(prev.get("review_pack_chars", 0))
+            pack_chars = int(pk.stat().st_size // 3) if pk.exists() else int(prev.get("pack_chars", 0))
+            rpack_chars = int(rpk.stat().st_size // 3) if rpk.exists() else int(prev.get("review_pack_chars", 0))
             if pk.exists():
                 try:
                     pack_chars = len(pk.read_text(encoding="utf-8"))
@@ -794,6 +953,16 @@ def _recompute_token_derived(st: dict):
     for k, dv in _empty_tiers().items():
         if k not in tiers:
             tiers[k] = copy.deepcopy(dv)
+        else:
+            tiers[k].setdefault("cache_read", 0)
+
+    tok.setdefault("run_cache_read", 0)
+    tok.setdefault("cumulative_cache_read", 0)
+    tok["run_gross_total"] = int(tok.get("run_input", 0)) + int(tok.get("run_cache_read", 0)) + int(tok.get("run_output", 0))
+    tok["cumulative_gross_total"] = int(tok.get("cumulative_input", 0)) + int(tok.get("cumulative_cache_read", 0)) + int(tok.get("cumulative_output", 0))
+    cum_in = int(tok.get("cumulative_input", 0))
+    cum_cache = int(tok.get("cumulative_cache_read", 0))
+    tok["prompt_cache_hit_pct"] = round((cum_cache / (cum_in + cum_cache) * 100.0) if (cum_in + cum_cache) > 0 else 0.0, 1)
 
     hits = int(tok.get("cache_hits", 0))
     misses = int(tok.get("cache_misses", 0))
@@ -801,9 +970,11 @@ def _recompute_token_derived(st: dict):
 
     hist = tok.get("chapter_history") or []
     completed = int(st.get("book", {}).get("completed_chapters", 0))
+    tracked_chs = max(int(tok.get("tracked_chapters_total", 0)), len(hist))
+    tok["tracked_chapters_total"] = tracked_chs
     cum = int(tok.get("cumulative_total", 0))
-    denom_chs = max(len(hist), completed)
-    if hist:
+    denom_chs = max(tracked_chs, completed)
+    if hist and tracked_chs <= len(hist):
         tok["avg_per_chapter"] = int(round(sum(int(h.get("tokens", 0)) for h in hist) / len(hist)))
     elif denom_chs > 0 and cum > 0:
         tok["avg_per_chapter"] = int(round(cum / denom_chs))
@@ -811,10 +982,11 @@ def _recompute_token_derived(st: dict):
         tok["avg_per_chapter"] = 0
 
     base_per_ch = int(tok.get("traditional_baseline_per_chapter", TRADITIONAL_BASELINE_TOKENS_PER_CHAPTER))
-    # 对比基准：基于历史处理章数（或活跃工作流累计对比基准）
-    baseline_chs = max(len(hist), 1 if cum > 0 else 0)
+    # 对比基准：优先显式基准，其次按已追踪章数（突破 60 章历史上限），若全书审计无 chapter_history 则按已完成章数折算
+    wf_name = str((st.get("active_run") or {}).get("workflow") or "")
+    fallback_chs = max(tracked_chs, completed if (wf_name in ("manuscript_audit", "consistency_audit", "book_pipeline") and completed > 0) else 0, 1 if cum > 0 else 0)
     explicit_base = int(tok.get("explicit_baseline_total", 0))
-    baseline_total = max(explicit_base, baseline_chs * base_per_ch)
+    baseline_total = max(explicit_base, fallback_chs * base_per_ch)
     tok["traditional_baseline_total"] = baseline_total
     if baseline_total > 0 and cum > 0:
         saved = max(0, baseline_total - cum)
@@ -823,6 +995,78 @@ def _recompute_token_derived(st: dict):
     else:
         tok["saved_tokens"] = 0
         tok["savings_pct"] = 0.0
+
+
+def reconcile_project_transcripts(cfg: BookConfig, st: dict, brain_dir: Path = None) -> dict:
+    """用 Antigravity 真实 transcript.jsonl 校准项目累计与当次 Token 账单（0-Token 离线/实时通用）。"""
+    items = scan_project_transcripts(cfg, min_mtime=0.0, brain_dir=brain_dir)
+    if not items:
+        return {"ok": False, "matched": 0, "reason": "no_matching_transcripts"}
+
+    tok = st.setdefault("tokens", _default_state(cfg.root.as_posix())["tokens"])
+    zero_ops = int(tok.get("zero_token_ops", 0))
+    tiers = _empty_tiers()
+    tiers["zero_token"]["ops"] = zero_ops
+
+    # 判定当前 run 起始时间戳（用于拆分 run_* 与 cumulative_*）
+    run_start_epoch = 0.0
+    started_iso = (st.get("active_run") or {}).get("started_at") or ""
+    if started_iso:
+        try:
+            run_start_epoch = datetime.datetime.fromisoformat(started_iso).timestamp() - 5.0
+        except Exception:
+            run_start_epoch = 0.0
+
+    cum_in = cum_cache = cum_out = 0
+    run_in = run_cache = run_out = 0
+    run_matched = 0
+    for it in items:
+        cum_in += it["input"]
+        cum_cache += it["cache_read"]
+        cum_out += it["output"]
+        if run_start_epoch > 0.0 and it["mtime"] >= run_start_epoch:
+            run_in += it["input"]
+            run_cache += it["cache_read"]
+            run_out += it["output"]
+            run_matched += 1
+        for tk, tv in (it.get("tiers") or {}).items():
+            td = tiers.setdefault(tk, {"label": tk, "ops": 0, "calls": 0, "input": 0, "cache_read": 0, "output": 0, "tokens": 0})
+            td["calls"] += tv["calls"]
+            td["input"] += tv["input"]
+            td["cache_read"] += tv["cache_read"]
+            td["output"] += tv["output"]
+            td["tokens"] += tv["tokens"]
+
+    tok["accounting_mode"] = "transcript_actual"
+    tok["cumulative_input"] = cum_in
+    tok["cumulative_cache_read"] = cum_cache
+    tok["cumulative_output"] = cum_out
+    tok["cumulative_total"] = cum_in + cum_out
+    if run_matched > 0:
+        tok["run_input"] = run_in
+        tok["run_cache_read"] = run_cache
+        tok["run_output"] = run_out
+        tok["run_total"] = run_in + run_out
+    else:
+        tok["run_input"] = cum_in
+        tok["run_cache_read"] = cum_cache
+        tok["run_output"] = cum_out
+        tok["run_total"] = cum_in + cum_out
+    tok["tiers"] = tiers
+    tok["reconciled_transcripts"] = len(items)
+    tok["reconciled_at"] = now_iso()
+    _recompute_token_derived(st)
+    return {
+        "ok": True,
+        "matched": len(items),
+        "run_matched": run_matched,
+        "cumulative_input": cum_in,
+        "cumulative_cache_read": cum_cache,
+        "cumulative_output": cum_out,
+        "cumulative_total": cum_in + cum_out,
+        "prompt_cache_hit_pct": tok["prompt_cache_hit_pct"],
+        "savings_pct": tok["savings_pct"],
+    }
 
 
 def build_demo_state() -> dict:
@@ -1064,8 +1308,70 @@ class WorkshopTracker:
         self.dashboard_file = dashboard_path_for(cfg)
         self._start_ts = time.time()
         self._ch_tokens = {}  # (vol, ch) -> tokens in current run
+        self._run_actual_mode = False
+        self._pre_run_snapshot = None
+        self._last_transcript_sync_ts = 0.0
         existing = _read_existing_state(self.state_file)
         self.state = scan_project_state(cfg, existing)
+
+    def _snapshot_pre_run_tokens(self):
+        tok = self.state["tokens"]
+        self._pre_run_snapshot = {
+            "cumulative_input": int(tok.get("cumulative_input", 0)),
+            "cumulative_cache_read": int(tok.get("cumulative_cache_read", 0)),
+            "cumulative_output": int(tok.get("cumulative_output", 0)),
+            "cumulative_total": int(tok.get("cumulative_total", 0)),
+            "tiers": copy.deepcopy(tok.get("tiers") or _empty_tiers()),
+        }
+
+    def sync_live_transcripts(self, force: bool = False, brain_dir: Path = None) -> bool:
+        """从 Antigravity 真实 transcript.jsonl 同步本次 run 实测账单（防双重计数，无 transcript 自动保持估算）。"""
+        now_t = time.time()
+        if not force and (now_t - self._last_transcript_sync_ts) < 1.5:
+            return self._run_actual_mode
+        self._last_transcript_sync_ts = now_t
+        if self._pre_run_snapshot is None:
+            self._snapshot_pre_run_tokens()
+
+        items = scan_project_transcripts(self.cfg, min_mtime=max(0.0, self._start_ts - 5.0), brain_dir=brain_dir)
+        if not items:
+            return False
+
+        self._run_actual_mode = True
+        run_in = sum(it["input"] for it in items)
+        run_cache = sum(it["cache_read"] for it in items)
+        run_out = sum(it["output"] for it in items)
+        run_tot = run_in + run_out
+
+        snap = self._pre_run_snapshot
+        tok = self.state["tokens"]
+        tok["accounting_mode"] = "transcript_actual"
+        tok["run_input"] = run_in
+        tok["run_cache_read"] = run_cache
+        tok["run_output"] = run_out
+        tok["run_total"] = run_tot
+        tok["cumulative_input"] = snap["cumulative_input"] + run_in
+        tok["cumulative_cache_read"] = snap["cumulative_cache_read"] + run_cache
+        tok["cumulative_output"] = snap["cumulative_output"] + run_out
+        tok["cumulative_total"] = snap["cumulative_total"] + run_tot
+        tok["reconciled_transcripts"] = len(items)
+
+        tiers = copy.deepcopy(snap["tiers"])
+        for k, dv in _empty_tiers().items():
+            tiers.setdefault(k, copy.deepcopy(dv))
+            tiers[k].setdefault("cache_read", 0)
+        # 保留当前 run 的 zero_token ops 增量
+        tiers["zero_token"]["ops"] = int(tok.get("zero_token_ops", tiers["zero_token"].get("ops", 0)))
+        for it in items:
+            for tk, tv in (it.get("tiers") or {}).items():
+                td = tiers.setdefault(tk, {"label": tk, "ops": 0, "calls": 0, "input": 0, "cache_read": 0, "output": 0, "tokens": 0})
+                td["calls"] = int(td.get("calls", 0)) + tv["calls"]
+                td["input"] = int(td.get("input", 0)) + tv["input"]
+                td["cache_read"] = int(td.get("cache_read", 0)) + tv["cache_read"]
+                td["output"] = int(td.get("output", 0)) + tv["output"]
+                td["tokens"] = int(td.get("tokens", 0)) + tv["tokens"]
+        tok["tiers"] = tiers
+        return True
 
     def _find_ch(self, volume: int, chapter: int):
         for vobj in self.state.get("volumes") or []:
@@ -1079,6 +1385,7 @@ class WorkshopTracker:
         self.state["updated_at"] = now_iso()
         run = self.state["active_run"]
         if run.get("status") == "running":
+            self.sync_live_transcripts(force=render_html)
             elapsed = max(0, int(time.time() - self._start_ts))
             run["elapsed_sec"] = elapsed
             rc = int(run.get("run_completed", 0))
@@ -1102,11 +1409,16 @@ class WorkshopTracker:
                   run_total=1, phases=None, active_role="编排器", active_model="0-token"):
         self._start_ts = time.time()
         self._ch_tokens = {}
+        self._run_actual_mode = False
+        self._last_transcript_sync_ts = 0.0
+        self._snapshot_pre_run_tokens()
         # 重置本次 run 计数，保留全书累计计数
         tok = self.state["tokens"]
         tok["run_total"] = 0
         tok["run_input"] = 0
+        tok["run_cache_read"] = 0
         tok["run_output"] = 0
+        tok["run_gross_total"] = 0
         # 清理上次遗留的半途活跃章节状态
         for vobj in self.state.get("volumes") or []:
             for cobj in vobj.get("chapters") or []:
@@ -1241,6 +1553,9 @@ class WorkshopTracker:
             if ch_tok > 0:
                 hist = tok.setdefault("chapter_history", [])
                 key = f"v{volume}-c{chapter}"
+                existed = any(h.get("key") == key for h in hist)
+                if not existed:
+                    tok["tracked_chapters_total"] = int(tok.get("tracked_chapters_total", len(hist))) + 1
                 entry = {
                     "key": key,
                     "label": f"V{volume}·{chapter:03d}",
@@ -1253,6 +1568,14 @@ class WorkshopTracker:
 
         self.flush(render_html=render_html)
 
+    def record_cache(self, hits: int = 0, misses: int = 0):
+        """显式登记磁盘/切片缓存命中与未命中次数（供 Map-Reduce 等非单章流使用）。"""
+        tok = self.state["tokens"]
+        if hits > 0:
+            tok["cache_hits"] = int(tok.get("cache_hits", 0)) + int(hits)
+        if misses > 0:
+            tok["cache_misses"] = int(tok.get("cache_misses", 0)) + int(misses)
+
     def record_zero_op(self, ops: int = 1, baseline_saved: int = 0):
         tok = self.state["tokens"]
         tok["zero_token_ops"] = int(tok.get("zero_token_ops", 0)) + int(ops)
@@ -1263,28 +1586,16 @@ class WorkshopTracker:
 
     def record_llm_call(self, model: str, input_tokens: int, output_tokens: int,
                         volume: int = None, chapter: int = None, calls: int = 1,
-                        baseline_tokens: int = 0):
+                        baseline_tokens: int = 0, cache_read_tokens: int = 0):
         tier = normalize_tier(model)
         inp = max(0, int(input_tokens))
+        cache_r = max(0, int(cache_read_tokens))
         outp = max(0, int(output_tokens))
         tot = inp + outp
 
         tok = self.state["tokens"]
-        tok["run_input"] = int(tok.get("run_input", 0)) + inp
-        tok["run_output"] = int(tok.get("run_output", 0)) + outp
-        tok["run_total"] = int(tok.get("run_total", 0)) + tot
-        tok["cumulative_input"] = int(tok.get("cumulative_input", 0)) + inp
-        tok["cumulative_output"] = int(tok.get("cumulative_output", 0)) + outp
-        tok["cumulative_total"] = int(tok.get("cumulative_total", 0)) + tot
         if baseline_tokens > 0:
             tok["explicit_baseline_total"] = int(tok.get("explicit_baseline_total", 0)) + int(baseline_tokens)
-
-        tiers = tok.setdefault("tiers", _empty_tiers())
-        td = tiers[tier]
-        td["calls"] = int(td.get("calls", 0)) + int(calls)
-        td["input"] = int(td.get("input", 0)) + inp
-        td["output"] = int(td.get("output", 0)) + outp
-        td["tokens"] = int(td.get("tokens", 0)) + tot
 
         if volume is not None and chapter is not None:
             k = (int(volume), int(chapter))
@@ -1292,6 +1603,27 @@ class WorkshopTracker:
             _, cobj = self._find_ch(volume, chapter)
             if cobj is not None:
                 cobj["tokens"] = self._ch_tokens[k]
+
+        # 若当前 run 已接入 Antigravity 真实 transcript 账单，跳过估算累加防止双重计数
+        if self._run_actual_mode:
+            return
+
+        tok["run_input"] = int(tok.get("run_input", 0)) + inp
+        tok["run_cache_read"] = int(tok.get("run_cache_read", 0)) + cache_r
+        tok["run_output"] = int(tok.get("run_output", 0)) + outp
+        tok["run_total"] = int(tok.get("run_total", 0)) + tot
+        tok["cumulative_input"] = int(tok.get("cumulative_input", 0)) + inp
+        tok["cumulative_cache_read"] = int(tok.get("cumulative_cache_read", 0)) + cache_r
+        tok["cumulative_output"] = int(tok.get("cumulative_output", 0)) + outp
+        tok["cumulative_total"] = int(tok.get("cumulative_total", 0)) + tot
+
+        tiers = tok.setdefault("tiers", _empty_tiers())
+        td = tiers[tier]
+        td["calls"] = int(td.get("calls", 0)) + int(calls)
+        td["input"] = int(td.get("input", 0)) + inp
+        td["cache_read"] = int(td.get("cache_read", 0)) + cache_r
+        td["output"] = int(td.get("output", 0)) + outp
+        td["tokens"] = int(td.get("tokens", 0)) + tot
 
     def log_event(self, message: str, level: str = "info", phase: str = "", tokens_delta: int = 0, flush: bool = True):
         ev = {
@@ -1308,6 +1640,7 @@ class WorkshopTracker:
             self.flush(render_html=False)
 
     def finish_run(self, status: str = "completed", summary: str = ""):
+        self.sync_live_transcripts(force=True)
         run = self.state["active_run"]
         run["status"] = status
         run["summary"] = summary
@@ -1531,16 +1864,34 @@ def main():
     ap = argparse.ArgumentParser(description="Novel Forge 零 Token 遥测扫描与状态导出")
     ap.add_argument("--project", default=None)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--reconcile", "--reconcile-transcripts", dest="reconcile", action="store_true",
+                    help="用 Antigravity 真实 transcript.jsonl 校准项目 Token 账单并刷新看板快照")
     a = ap.parse_args()
     cfg, st = load_or_scan_state(a.project)
+    rec_info = None
+    if a.reconcile and cfg is not None:
+        rec_info = reconcile_project_transcripts(cfg, st)
+        if rec_info.get("ok"):
+            _atomic_write_json(state_path_for(cfg), st)
+            try:
+                import workshop_dashboard  # noqa: E402
+                workshop_dashboard.render_dashboard_html(cfg, st)
+            except Exception:
+                pass
     sys.stdout.reconfigure(encoding="utf-8")
     if a.json:
         print(json.dumps(st, ensure_ascii=False, indent=2))
     else:
         b = st["book"]
         t = st["tokens"]
+        mode_lbl = "实测账单" if t.get("accounting_mode") == "transcript_actual" else "确定性估算"
         print(f"《{b['title']}》整体进度：{b['completed_chapters']}/{b['planned_chapters']} 章（{b['overall_progress_pct']}%｜{b['total_chars']} 字）")
-        print(f"Token 累计：{t['cumulative_total']:,}｜本次：{t['run_total']:,}｜较传统省耗：{t['savings_pct']}%｜0-Token 操作：{t['zero_token_ops']} 次")
+        print(
+            f"Token 累计({mode_lbl})：{t['cumulative_total']:,}（新入 {t['cumulative_input']:,} / 缓存读 {t.get('cumulative_cache_read', 0):,} / 出 {t['cumulative_output']:,}）"
+            f"｜本次：{t['run_total']:,}｜较传统省耗：{t['savings_pct']}%｜0-Token 操作：{t['zero_token_ops']} 次"
+        )
+        if rec_info is not None:
+            print(f"Transcript 校准：{rec_info}")
         if cfg:
             print(f"状态文件：{cfg.rel_posix(state_path_for(cfg))}")
 

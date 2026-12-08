@@ -225,7 +225,9 @@ def main():
         "overall_progress_pct": st["book"]["overall_progress_pct"],
         "completed_chapters": st["book"]["completed_chapters"],
         "planned_chapters": st["book"]["planned_chapters"],
+        "accounting_mode": st["tokens"].get("accounting_mode", "deterministic_estimate"),
         "cumulative_tokens": st["tokens"]["cumulative_total"],
+        "cumulative_cache_read": st["tokens"].get("cumulative_cache_read", 0),
         "savings_pct": st["tokens"]["savings_pct"],
     }
     sys.stdout.reconfigure(encoding="utf-8")

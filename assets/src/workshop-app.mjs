@@ -1826,8 +1826,11 @@ class WorkshopUI {
       r.run_completed || 0,
       r.run_total || 0,
       r.summary || '',
+      t.accounting_mode || '',
       t.cumulative_total || 0,
+      t.cumulative_cache_read || 0,
       t.run_total || 0,
+      t.savings_pct || 0,
       t.zero_token_ops || 0,
       vChars,
       lastEv,
@@ -2259,18 +2262,29 @@ class WorkshopUI {
       ? `<span class="save-badge">省耗 ${t.savings_pct}% · 约省 ${fmtCompact(t.saved_tokens)}</span>`
       : '<span class="save-badge muted">低耗引擎就绪</span>';
 
-    const modeTag = t.accounting_mode === 'demo_preview' ? '演示数据' : '确定性核算';
+    const isActual = t.accounting_mode === 'transcript_actual';
+    const modeTag = t.accounting_mode === 'demo_preview'
+      ? '演示数据'
+      : (isActual ? '实测账单' : '确定性估算');
+    const cacheRead = Number(t.cumulative_cache_read || 0);
+    const ioLine = cacheRead > 0
+      ? `新入 ${fmtCompact(t.cumulative_input)} · 缓存读 ${fmtCompact(cacheRead)} · 出 ${fmtCompact(t.cumulative_output)}`
+      : `入 ${fmtCompact(t.cumulative_input)} · 出 ${fmtCompact(t.cumulative_output)}`;
+    const cacheLabel = (isActual && cacheRead > 0) ? 'Prompt 缓存' : '缓存命中';
+    const cacheVal = (isActual && cacheRead > 0)
+      ? `${t.prompt_cache_hit_pct || 0}%`
+      : `${t.cache_hit_pct || 0}%`;
 
     this.els.paneTokens.innerHTML = `
       <div class="card-head">
         <span class="card-kicker">整体 Token 消耗 · ECONOMICS</span>
-        <span class="muted small-tag">${modeTag}</span>
+        <span class="muted small-tag" title="${isActual ? '来自 Antigravity 真实 transcript 账单（主数值为新入+输出净消耗）' : '确定性文本字符估算（未检测到本地 transcript 日志）'}">${modeTag}</span>
       </div>
       <div class="tok-hero">
         <div>
-          <div class="tok-label">全书累计消耗</div>
+          <div class="tok-label">${isActual ? '全书净消耗（实测）' : '全书累计消耗'}</div>
           <div class="tok-big mono">${fmtCompact(t.cumulative_total)}</div>
-          <div class="tok-io mono muted">入 ${fmtCompact(t.cumulative_input)} · 出 ${fmtCompact(t.cumulative_output)}</div>
+          <div class="tok-io mono muted" title="${cacheRead > 0 ? `总上下文吞吐 ${fmtNum(t.cumulative_gross_total || (Number(t.cumulative_total || 0) + cacheRead))}（含 Prompt Cache 复用读取）` : ''}">${ioLine}</div>
         </div>
         <div class="tok-right">
           <div class="tok-label">本次工作流</div>
@@ -2294,7 +2308,7 @@ class WorkshopUI {
 
       <div class="kpi-strip">
         <div><span class="k">均章 Token</span><span class="v mono">${t.avg_per_chapter ? fmtCompact(t.avg_per_chapter) : '—'}</span></div>
-        <div><span class="k">缓存命中</span><span class="v mono">${t.cache_hit_pct || 0}%</span></div>
+        <div><span class="k">${cacheLabel}</span><span class="v mono">${cacheVal}</span></div>
         <div><span class="k">均章包</span><span class="v mono">${t.avg_pack_chars ? fmtCompact(t.avg_pack_chars) + '字' : '—'}</span></div>
         <div><span class="k">审稿包</span><span class="v mono">${t.avg_review_pack_chars ? fmtCompact(t.avg_review_pack_chars) + '字' : '—'}</span></div>
       </div>

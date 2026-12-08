@@ -158,13 +158,15 @@ if to_verify:
         role="Audit-Verifier",
         model=verify_model,
     )
-    for f in to_verify:
-        v = await verifier(
-            f"核实条目 {f['ref']}：\n" + json.dumps(f, ensure_ascii=False) + "\n返回 {ref, holds, note}。至多 4 次工具调用。",
-            schema=VERIFY_SCHEMA,
-        )
+    for idx_v, f in enumerate(to_verify):
+        vp_txt = f"核实条目 {f['ref']}：\n" + json.dumps(f, ensure_ascii=False) + "\n返回 {ref, holds, note}。至多 4 次工具调用。"
+        v = await verifier(vp_txt, schema=VERIFY_SCHEMA)
         verdicts.append(v)
-        tracker.record_llm_call(verify_model, 3600, 260)
+        tracker.record_llm_call(
+            verify_model,
+            wt.estimate_tokens(vp_txt) + 1200 + idx_v * 400,
+            wt.estimate_tokens(json.dumps(v, ensure_ascii=False)) + 180,
+        )
     del verifier
 
 held_refs = {v["ref"] for v in verdicts if v.get("holds")}

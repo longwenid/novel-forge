@@ -645,6 +645,7 @@ if do_deep_qc:
                 for b in chunks_q["batches"]:
                     lp = ledgers_dir / f"batch_{b['batch_id']:03d}_{b['sha256'][:12]}.md"
                     if not (lp.exists() and lp.stat().st_size > 80):
+                        tracker.record_cache(misses=1)
                         m_res = await agent(
                             "你是严谨小说档案管理员。只提状态变化、硬设定与伏笔（每条附章号与 `检索词: 词1/词2`），按词典统一规范名，禁脑补。\n"
                             f"读取切片：`{b['abs_path']}`\n{gloss_txt[:3000]}\n返回 JSON {{batch_range, ledger_markdown}}。",
@@ -652,8 +653,11 @@ if do_deep_qc:
                             role=f"Archivist-B{b['batch_id']:03d}",
                             model=act_review_model,
                         )
-                        lp.write_text(f"## 批次 #{b['batch_id']:03d}：{m_res.get('batch_range', '')}\n\n{(m_res.get('ledger_markdown') or '').strip()}\n", encoding="utf-8", newline="\n")
-                        tracker.record_llm_call(act_review_model, wt.estimate_tokens(b["chars"]) + 800, 1200)
+                        out_md = f"## 批次 #{b['batch_id']:03d}：{m_res.get('batch_range', '')}\n\n{(m_res.get('ledger_markdown') or '').strip()}\n"
+                        lp.write_text(out_md, encoding="utf-8", newline="\n")
+                        tracker.record_llm_call(act_review_model, wt.estimate_tokens(b["chars"] + len(gloss_txt[:3000])) + 600, wt.estimate_tokens(out_md) + 200)
+                    else:
+                        tracker.record_cache(hits=1)
                     parts_md.append(lp.read_text(encoding="utf-8"))
                 full_ledger_p.write_text(f"# 《{book_title}》全书状态总账（{len(q_chapters)} 章）\n\n" + "\n---\n\n".join(parts_md), encoding="utf-8", newline="\n")
 
@@ -693,8 +697,8 @@ if do_deep_qc:
                 model=reviewer_model,
             )
             red_findings = r_res.get("findings") or []
-            ledger_txt_for_tok = full_ledger_p.read_text(encoding="utf-8") if full_ledger_p.exists() else 4000
-            tracker.record_llm_call(reviewer_model, wt.estimate_tokens(ledger_txt_for_tok) + 1200, 1200)
+            ledger_txt_for_tok = full_ledger_p.read_text(encoding="utf-8") if full_ledger_p.exists() else ""
+            tracker.record_llm_call(reviewer_model, wt.estimate_tokens(ledger_txt_for_tok) + 1200, wt.estimate_tokens(json.dumps(r_res, ensure_ascii=False)) + 300)
 
             ver_sa = []
             sa_cands = [f for f in red_findings if str(f.get("severity", "")).upper() in ("S", "A")][:15]
@@ -704,17 +708,21 @@ if do_deep_qc:
                     role="DeepQC-Verifier",
                     model=verify_model,
                 )
-                for item in sa_cands:
+                for idx_v, item in enumerate(sa_cands):
                     kws = item.get("verify_keywords") or []
                     grep_r = mqc.verify_keywords_in_manuscript(q_chapters, kws, max_hits_per_kw=8) if kws else {"results": []}
                     tracker.record_zero_op(1)
-                    vr = await ver_agent(
+                    vp_txt = (
                         "核实条目：\n" + json.dumps(item, ensure_ascii=False)
                         + "\n\n0-Token 全文检索回执：\n" + json.dumps(grep_r, ensure_ascii=False)[:3200]
-                        + "\n至多读 3 次切片，返回 {ref, holds, evidence_note}。",
-                        schema=bp_verify_schema,
+                        + "\n至多读 3 次切片，返回 {ref, holds, evidence_note}。"
                     )
-                    tracker.record_llm_call(verify_model, 2800, 240)
+                    vr = await ver_agent(vp_txt, schema=bp_verify_schema)
+                    tracker.record_llm_call(
+                        verify_model,
+                        wt.estimate_tokens(vp_txt) + 800 + idx_v * 350,
+                        wt.estimate_tokens(json.dumps(vr, ensure_ascii=False)) + 180,
+                    )
                     if vr.get("holds"):
                         enr = dict(item)
                         enr["verified_note"] = vr.get("evidence_note", "")

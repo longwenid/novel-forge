@@ -77,11 +77,13 @@ def _summary_text(st, html_file=""):
     r = st["active_run"]
     t = st["tokens"]
     mode_tag = " [示例预览]" if st.get("demo_mode") else ""
+    tok_mode = "实测" if t.get("accounting_mode") == "transcript_actual" else "估算"
+    cache_part = f"（缓存读 {t.get('cumulative_cache_read', 0):,}，命中 {t.get('prompt_cache_hit_pct', 0)}%）" if t.get("cumulative_cache_read", 0) > 0 else ""
     lines = [
         f"Novel Forge 工坊看板已就绪{mode_tag}：《{b['title']}》",
         f"- 当前进度：{r['workflow_label']}（{r['status']}）｜卷{r['volume']} 第{r['chapter']}章｜阶段：{r['current_phase']}（{r['run_completed']}/{r['run_total']}，{r['run_progress_pct']}%）",
         f"- 整体进度：{b['completed_chapters']}/{b['planned_chapters']} 章（{b['overall_progress_pct']}%）｜累计 {b['total_chars']:,} 字",
-        f"- Token 消耗：本次 {t['run_total']:,}｜全书累计 {t['cumulative_total']:,}｜较传统省耗 {t['savings_pct']}%｜0-Token 操作 {t['zero_token_ops']} 次",
+        f"- Token 消耗({tok_mode})：本次 {t['run_total']:,}｜全书净消耗 {t['cumulative_total']:,}{cache_part}｜较传统省耗 {t['savings_pct']}%｜0-Token 操作 {t['zero_token_ops']} 次",
     ]
     if st.get("server_url"):
         lines.append(f"- 本地实时地址：{st['server_url']}")

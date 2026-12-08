@@ -189,8 +189,8 @@ def build_chapters(ctx, lo, hi, include_prev_tail=True):
     hard_list = list(st["hard"])
     selfcheck_list = list(st_eng.selfcheck(st["dialog"], ctx.manual))
     if cfg.style.get("forbid_date_opening", True):
-        hard_list.append(("开场禁令", "正文首段不得以裸日期开头（「×月×日」「×年」「YYYY-MM-DD」一律禁用）。以动作、声音、物件或对白切入，时间自然融进叙事。"))
-        selfcheck_list.append(("开场日期检查", "首段若以裸日期开头 → 不通过。"))
+        hard_list.append(("开场禁令", "正文首段不得以裸日期或报时开头（「×月×日」「×年」「YYYY-MM-DD」「周日晚，二十一点三十分。」「凌晨两点十五分，…」一律禁用）。必须以动作、声音、物件或对白切入，时间自然融进叙事。"))
+        selfcheck_list.append(("开场日期/报时检查", "首段若以裸日期或时钟报时开头 → 不通过。"))
 
     note = "写每句对白前看该人声纹卡；只写卡上人物的台词。轨迹、称谓与分期均已机械截断至本章，不含未来信息。"
     blocks = [
@@ -477,12 +477,11 @@ def cmd_check(a, cfg):
             n_ascii = len(re.findall(r"[\"']", body))
             if n_ascii:
                 supp_issues.append("ASCII 引号 %d 个（对白只用弯引号）" % n_ascii)
-        head_para_idx, head_para = next(((i, ln.strip()) for i, ln in enumerate(lines[1:], 2) if ln.strip()), (2, ""))
-        if cfg.style.get("forbid_date_opening", True) and re.match(
-            r"^[〇零一二三四五六七八九十0-9]{1,6}月|^[〇零一二三四五六七八九十0-9]{1,8}年|^\d{4}-", head_para
-        ):
-            issue_lines.add(head_para_idx)
-            supp_issues.append("L%03d: 开场即日期「%s…」——时间须融进叙事，首段不得以裸日期开头" % (head_para_idx, head_para[:18]))
+        if cfg.style.get("forbid_date_opening", True):
+            t_hit = prose_guards.detect_time_opening(lines)
+            if t_hit:
+                issue_lines.add(t_hit["line"])
+                supp_issues.append("L%03d: 开场即日期/报时「%s…」——时间须融进叙事，首段不得以裸日期或报时开头" % (t_hit["line"], t_hit["snippet"][:24]))
         g_issues, g_lines = prose_guards.run_guards(lines, a.chapter, guard_cfg)
         if g_issues:
             supp_issues.extend(g_issues)
@@ -875,6 +874,40 @@ def cmd_clean_md(a, cfg):
             ", ".join(f"{k}={v}" for k, v in sorted(tot_counts.items())) or "无"))
 
 
+def cmd_clean_openings(a, cfg):
+    loaded = mqc.load_manuscript_chapters(cfg, volumes=a.volumes)
+    changed_files = []
+    mode_counts = Counter()
+    samples = []
+    for ch in loaded["chapters"]:
+        fp = cfg.root / ch["file"]
+        if not fp.exists():
+            continue
+        raw = fp.read_text(encoding="utf-8")
+        cleaned, info = prose_guards.clean_time_opening(raw)
+        if info["changed"]:
+            changed_files.append(ch["file"])
+            mode_counts[info["mode"]] += 1
+            if len(samples) < 15:
+                samples.append({"file": ch["file"], "mode": info["mode"], "before": info.get("before", ""), "after": info.get("after", "")})
+            if not a.dry_run:
+                fp.write_text(cleaned, encoding="utf-8", newline="\n")
+    res = {
+        "dry_run": bool(a.dry_run),
+        "scanned_chapters": len(loaded["chapters"]),
+        "changed_chapters": len(changed_files),
+        "modes": dict(mode_counts),
+        "samples": samples,
+    }
+    if a.json:
+        out(json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        mode_lbl = "预览（未写入）" if a.dry_run else "已清洗写回"
+        out("章首报时开场清理%s：扫描 %d 章，变更 %d 章｜分布：%s" % (
+            mode_lbl, res["scanned_chapters"], res["changed_chapters"],
+            ", ".join(f"{k}={v}" for k, v in sorted(mode_counts.items())) or "无"))
+
+
 def cmd_audit(a, cfg):
     ctx = load_ctx(cfg, a.volume)
     sizes, named, groups, people_n, hits, failed = [], Counter(), Counter(), [], Counter(), []
@@ -1164,6 +1197,12 @@ def main():
     p.add_argument("--dry-run", action="store_true", help="仅预览统计，不写回文件")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_clean_md)
+
+    p = sub.add_parser("clean-openings", help="[v2.2] 0-Token 批量消除章首裸日期与警情日志式报时开场句")
+    p.add_argument("--volumes", default=None, help="卷范围，如 1-5")
+    p.add_argument("--dry-run", action="store_true", help="仅预览统计与前后对照，不写回文件")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_clean_openings)
 
     # Allow --project before OR after subcommand
     argv = sys.argv[1:]

@@ -603,3 +603,129 @@ def clean_markdown_prose(raw_text: str) -> tuple:
         cleaned = cleaned.rstrip("\n") + "\n" + end_state_tail.lstrip("\n")
     changed = cleaned != raw_text.replace("\r\n", "\n")
     return cleaned, {"changed": changed, "counts": counts}
+
+
+# ── 章首报时/裸日期开场检测与确定性清洗（0-Token） ────────────────────────────
+
+_DAY_PART = r"(?:清晨|凌晨|深夜|午夜|傍晚|黄昏|上午|下午|午后|中午|正午|晚上|夜晚|晚间|夜里|入夜|早上|破晓|黎明|拂晓|夜|晚)"
+_WEEK_OR_DATE = (
+    r"(?:次日|翌日|当天|当晚|同日|次周|隔日|翌晨|翌日清晨|"
+    r"周[一二三四五六日天]|星期[一二三四五六日天]|"
+    r"[〇零一二三四五六七八九十\d]{1,4}年(?:[〇零一二三四五六七八九十\d]{1,2}月)?(?:[〇零一二三四五六七八九十\d]{1,2}[日号])?|"
+    r"[〇零一二三四五六七八九十\d]{1,2}月[〇零一二三四五六七八九十\d]{1,2}[日号]|"
+    r"\d{4}-\d{1,2}-\d{1,2})"
+)
+_CLOCK_EXPR = (
+    r"(?:[〇零一二三四五六七八九十两\d]{1,3}点(?:[〇零一二三四五六七八九十\d]{1,3}分(?:[〇零一二三四五六七八九十\d]{1,3}秒)?|半|整|一刻|三刻)?(?:整)?|"
+    r"[〇零一二三四五六七八九十两\d]{1,3}时(?:[〇零一二三四五六七八九十\d]{1,3}分(?:[〇零一二三四五六七八九十\d]{1,3}秒)?)?(?:整)?|"
+    r"\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)"
+)
+
+# 匹配章首“裸日期 / 报时前缀”：不含“周一清晨的寒风...”这类带“的”的自然定语主语
+TIME_OPENING_PREFIX_RE = re.compile(
+    r"^(?:"
+    + _WEEK_OR_DATE + r"(?:至" + _WEEK_OR_DATE + r")?" + _DAY_PART + r"?[，,]?\s*" + _CLOCK_EXPR + r"|"
+    + _DAY_PART + r"[，,]?\s*" + _CLOCK_EXPR + r"|"
+    + _CLOCK_EXPR + r"|"
+    + _WEEK_OR_DATE + r"(?:至" + _WEEK_OR_DATE + r")?" + _DAY_PART + r"|"
+    + r"(?:[〇零一二三四五六七八九十\d]{1,4}年[〇零一二三四五六七八九十\d]{1,2}月|[〇零一二三四五六七八九十\d]{1,2}月[〇零一二三四五六七八九十\d]{1,2}[日号]|\d{4}-\d{1,2}-\d{1,2})"
+    + r")(?=[，。！？、\s]|$)"
+)
+
+
+def detect_time_opening(lines: list) -> dict:
+    """检测章首第一段是否以裸日期或警情日志式报时开头（如「周日晚，二十一点三十分。」「凌晨两点十五分，...」）。"""
+    for idx, raw_ln in enumerate(lines, 1):
+        s = raw_ln.strip()
+        if not s or (idx == 1 and s.startswith("#")) or s.startswith("<!--"):
+            continue
+        m = TIME_OPENING_PREFIX_RE.match(s)
+        if m:
+            return {"line": idx, "prefix": m.group(0), "snippet": s[:60]}
+        return {}
+    return {}
+
+
+_LOC_SUFFIX_RE = re.compile(
+    r"(?:室|房|厅|楼|街|巷|路|区|处|所|站|港|厂|院|馆|场|桥|门|口|层|廊|堂|阁|店|铺|舱|库|亭|岛|湾|村|镇|市|城|台|角|署|部|局|科|组|间|棚|沟|井|塔|车|船|号|点|地|里|内|外|旁|边|深处|大院|走廊|码头|基地|广场|套房|包厢|宿舍|甲板|舰桥|荒原|废墟|公园|夹层)$"
+)
+_CLAUSE_PRED_RE = re.compile(
+    r"(?:[“”！？；]|像|得|了|着|过|在|是|有|被|把|让|给|已经|依旧|依然|仍|还|却|但|而|正|刚|砸|刮|卷|吹|渗|淌|穿|投|洒|笼|照|飘|响|亮|停|落|来|去|走|站|坐|躺|看|听|拿|握|拎|披|踩|弥漫|阴沉|寒冷|炙热|难得|终于|突然|忽然|比|更|最|极)"
+)
+
+
+def _is_pure_location_phrase(text: str) -> bool:
+    """判断剥离时间前缀后剩余的短句是否为纯地点标头（无主谓叙事动作）。"""
+    s = text.strip().rstrip("。！？")
+    if not s or len(s) > 32:
+        return False
+    if _CLAUSE_PRED_RE.search(s):
+        return False
+    return bool(_LOC_SUFFIX_RE.search(s))
+
+
+def clean_time_opening(raw_text: str) -> tuple:
+    """确定性消除章首报时/裸日期开场：
+    1. 纯报时独行（如「周日晚，二十一点三十分。」）→ 直接删除，让下一段实景/动作直接开篇；
+    2. 报时+纯地点独行（如「周日傍晚六点十分，平安巷筒子楼四零一室。」）→ 去时间，若下段已提该地点则删标头，否则将地点自然并入下段段首；
+    3. 报时+完整叙事句（如「凌晨两点三十五分，夜风潮湿而阴冷……」）→ 仅剥离句首报时前缀，保留完整叙事句。
+    """
+    text = raw_text.replace("\r\n", "\n")
+    end_state_tail = ""
+    m_es = END_STATE_BLOCK_RE.search(text)
+    if m_es:
+        end_state_tail = m_es.group(0)
+        text = text[:m_es.start()]
+
+    lines = text.split("\n")
+    p1_idx = None
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if not s or (i == 0 and s.startswith("#")) or s.startswith("<!--"):
+            continue
+        p1_idx = i
+        break
+    if p1_idx is None:
+        return raw_text, {"changed": False, "mode": "none"}
+
+    p1 = lines[p1_idx].strip()
+    m = TIME_OPENING_PREFIX_RE.match(p1)
+    if not m:
+        return raw_text, {"changed": False, "mode": "none"}
+
+    rest = p1[m.end():].lstrip("，,、 \t")
+    # Locate next non-empty paragraph index
+    p2_idx = None
+    for j in range(p1_idx + 1, len(lines)):
+        if lines[j].strip() and not lines[j].strip().startswith("<!--"):
+            p2_idx = j
+            break
+
+    mode = "strip_prefix"
+    if not rest or rest in ("。", "！", "？"):
+        # Case 1: pure clock header line -> remove line
+        mode = "drop_clock_header"
+        lines.pop(p1_idx)
+    elif _is_pure_location_phrase(rest) and p2_idx is not None:
+        loc = rest.rstrip("。！？").strip()
+        p2 = lines[p2_idx].strip()
+        # Check if P2 already mentions a core 3+ char location token from loc
+        loc_tokens = [tok for tok in re.split(r"[，,、·\s（）()【】的之]+", loc) if len(tok) >= 3]
+        already_in_p2 = any(tok in p2[:50] for tok in loc_tokens)
+        if already_in_p2 or p2.startswith(("“", "「", "【")):
+            mode = "drop_redundant_loc_header"
+            lines.pop(p1_idx)
+        else:
+            mode = "merge_loc_into_p2"
+            lines[p2_idx] = f"{loc}，{p2}"
+            lines.pop(p1_idx)
+    else:
+        # Case 3: time prefix + full narrative clause -> keep narrative clause
+        mode = "strip_time_prefix"
+        lines[p1_idx] = rest
+
+    cleaned = "\n".join(lines)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip("\n") + "\n"
+    if end_state_tail:
+        cleaned = cleaned.rstrip("\n") + "\n" + end_state_tail.lstrip("\n")
+    return cleaned, {"changed": cleaned != raw_text.replace("\r\n", "\n"), "mode": mode, "before": p1[:60], "after": (lines[p1_idx].strip()[:60] if p1_idx < len(lines) and lines[p1_idx].strip() else (lines[p1_idx + 1].strip()[:60] if p1_idx + 1 < len(lines) else ""))}

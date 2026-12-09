@@ -30,7 +30,13 @@ def _detect_project(explicit=None):
         p = Path(explicit)
         if p.exists():
             _LAST_PROJECT = str(p.resolve())
+            wt.record_active_project(_LAST_PROJECT)
             return _LAST_PROJECT
+    # 优先跟随跨进程最新活跃项目指针（任何新启动的工作流或 open_workshop_dashboard 都会刷新它）
+    active_p = wt.read_active_project()
+    if active_p:
+        _LAST_PROJECT = active_p
+        return _LAST_PROJECT
     for env_k in ("NOVEL_FORGE_PROJECT", "WORKSPACE_ROOT", "AGY_WORKSPACE"):
         v = os.environ.get(env_k)
         if v and (Path(v) / "novel.config.json").exists():

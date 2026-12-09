@@ -645,14 +645,15 @@
     .br-viewport {
       position: relative; flex: 1; min-height: 0;
       overflow-y: auto; overscroll-behavior: contain;
-      padding: 18px 24px 26px;
-      display: flex; flex-direction: column; align-items: center;
+      padding: 18px 24px 32px;
+      display: block;
     }
     .br-viewport::-webkit-scrollbar { width: 6px; }
     .br-viewport::-webkit-scrollbar-thumb { background: var(--br-border); border-radius: 6px; }
     .br-paper {
       position: relative; width: min(760px, 100%);
-      min-height: 100%;
+      margin: 0 auto;
+      height: auto; min-height: 100%; flex: 0 0 auto;
       background: var(--br-paper); color: var(--br-ink);
       border: 1px solid var(--br-border); border-radius: 4px 10px 10px 4px;
       padding: 26px 56px 32px;
@@ -726,10 +727,11 @@
 
     /* Paged Book Mode */
     .br-modal[data-br-mode="page"] .br-viewport {
-      overflow: hidden; padding: 14px 48px; justify-content: center;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      overflow: hidden; padding: 14px 48px;
     }
     .br-modal[data-br-mode="page"] .br-paper {
-      height: 100%; min-height: 0; overflow: hidden;
+      flex: 0 0 100%; height: 100%; min-height: 0; margin: 0; overflow: hidden;
     }
     .br-modal[data-br-mode="page"] .br-content {
       min-height: 0; overflow-y: auto;

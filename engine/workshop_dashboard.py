@@ -50,11 +50,13 @@ def render_dashboard_html(cfg, state: dict = None) -> Path:
     return out_path
 
 
-def _check_existing_server(meta_path: Path):
+def _check_existing_server(meta_path: Path, expected_project: str = ""):
     if not meta_path.exists():
         return None
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if expected_project and meta.get("project") and Path(meta["project"]).resolve() != Path(expected_project).resolve():
+            return None
         url = meta.get("url", "").rstrip("/")
         if not url:
             return None
@@ -82,7 +84,7 @@ def _pick_free_port(preferred: int = 0) -> int:
 def start_background_server(cfg, port: int = 0) -> dict:
     """后台启动（或复用已存活的）本地实时看板服务并返回元数据。"""
     meta_path = wt.server_meta_path_for(cfg)
-    alive = _check_existing_server(meta_path)
+    alive = _check_existing_server(meta_path, expected_project=str(cfg.root))
     if alive:
         return alive
 
@@ -108,7 +110,7 @@ def start_background_server(cfg, port: int = 0) -> dict:
     # 等待就绪（至多 3 秒）
     for _ in range(30):
         time.sleep(0.1)
-        alive = _check_existing_server(meta_path)
+        alive = _check_existing_server(meta_path, expected_project=str(cfg.root))
         if alive:
             return alive
     return {"url": f"http://127.0.0.1:{chosen_port}/", "port": chosen_port, "pid": 0}
@@ -153,6 +155,7 @@ def serve_forever(cfg, port: int = 0):
                 try:
                     if state_file.exists():
                         data = json.loads(state_file.read_text(encoding="utf-8"))
+                        wt._refresh_running_elapsed(data)
                     else:
                         _, data = wt.load_or_scan_state(str(cfg.root))
                     data["server_url"] = url

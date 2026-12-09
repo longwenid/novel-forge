@@ -18,6 +18,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import time
 from collections import deque
 from pathlib import Path
@@ -37,6 +38,49 @@ SCHEMA_VERSION = 1
 TRADITIONAL_BASELINE_TOKENS_PER_CHAPTER = 480000  # 传统整卷反复喂入上下文均章基准估算
 MAX_EVENTS = 48
 MAX_CHAPTER_HISTORY = 60
+STALE_RUNNING_TIMEOUT_SEC = 1800  # 30 分钟无心跳更新视为意外中断，避免旧任务永远卡在 running
+
+
+def active_project_pointer_path() -> Path:
+    """跨进程共享的当前活跃小说项目指针（供全局看板自动跟随新任务，零污染项目目录）。"""
+    env_p = os.environ.get("NOVEL_FORGE_ACTIVE_POINTER")
+    if env_p:
+        return Path(env_p)
+    return Path(tempfile.gettempdir()) / "novel-forge-active-project.json"
+
+
+def record_active_project(cfg_or_dir, run_id: str = "", workflow: str = ""):
+    """记录最近启动/打开的小说项目根目录，使已打开的 MCP 看板能自动切至新任务。"""
+    try:
+        root = cfg_or_dir.root if hasattr(cfg_or_dir, "root") else Path(str(cfg_or_dir))
+        rp = root.resolve()
+        if not (rp / "novel.config.json").exists():
+            return
+        payload = {
+            "project_root": rp.as_posix(),
+            "run_id": str(run_id or ""),
+            "workflow": str(workflow or ""),
+            "updated_at": now_iso(),
+            "epoch": time.time(),
+        }
+        _atomic_write_json(active_project_pointer_path(), payload)
+    except Exception:
+        pass
+
+
+def read_active_project() -> str:
+    """读取最近活跃的小说项目根目录（无效或不存在则返回空串）。"""
+    try:
+        p = active_project_pointer_path()
+        if not p.exists():
+            return ""
+        data = json.loads(p.read_text(encoding="utf-8"))
+        pr = str(data.get("project_root") or "").strip()
+        if pr and (Path(pr) / "novel.config.json").exists():
+            return str(Path(pr).resolve())
+    except Exception:
+        pass
+    return ""
 
 WORKFLOW_LABELS = {
     "write_chapter": "单章极低耗写稿",
@@ -1312,6 +1356,7 @@ class WorkshopTracker:
         self._ch_tokens = {}  # (vol, ch) -> tokens in current run
         self._run_actual_mode = False
         self._pre_run_snapshot = None
+        self._pre_run_cids = set()
         self._last_transcript_sync_ts = 0.0
         existing = _read_existing_state(self.state_file)
         self.state = scan_project_state(cfg, existing)
@@ -1326,6 +1371,21 @@ class WorkshopTracker:
             "tiers": copy.deepcopy(tok.get("tiers") or _empty_tiers()),
         }
 
+    def _capture_pre_run_cids(self, brain_dir: Path = None):
+        """记录启动瞬间已存在的 transcript cid 集合，彻底避免 5 秒内连续启动新任务串入旧任务 Token。"""
+        bdir = brain_dir or _find_antigravity_brain_dir()
+        cids = set()
+        if bdir and bdir.is_dir():
+            try:
+                for d in bdir.iterdir():
+                    if d.is_dir():
+                        tr = d / ".system_generated" / "logs" / "transcript.jsonl"
+                        if tr.exists():
+                            cids.add(d.name)
+            except OSError:
+                pass
+        self._pre_run_cids = cids
+
     def sync_live_transcripts(self, force: bool = False, brain_dir: Path = None) -> bool:
         """从 Antigravity 真实 transcript.jsonl 同步本次 run 实测账单（防双重计数，无 transcript 自动保持估算）。"""
         now_t = time.time()
@@ -1335,7 +1395,9 @@ class WorkshopTracker:
         if self._pre_run_snapshot is None:
             self._snapshot_pre_run_tokens()
 
-        items = scan_project_transcripts(self.cfg, min_mtime=max(0.0, self._start_ts - 5.0), brain_dir=brain_dir)
+        raw_items = scan_project_transcripts(self.cfg, min_mtime=max(0.0, self._start_ts - 2.0), brain_dir=brain_dir)
+        # 仅计入本次 run 启动之后新建的子 Agent transcript（避免刚结束的旧任务污染本次 run_total）
+        items = [it for it in raw_items if it.get("cid") not in self._pre_run_cids]
         if not items:
             return False
 
@@ -1414,13 +1476,16 @@ class WorkshopTracker:
         self._run_actual_mode = False
         self._last_transcript_sync_ts = 0.0
         self._snapshot_pre_run_tokens()
-        # 重置本次 run 计数，保留全书累计计数
+        self._capture_pre_run_cids()
+        # 重置本次 run 计数与事件流，保留全书累计计数
         tok = self.state["tokens"]
         tok["run_total"] = 0
         tok["run_input"] = 0
         tok["run_cache_read"] = 0
         tok["run_output"] = 0
         tok["run_gross_total"] = 0
+        tok["reconciled_transcripts"] = 0
+        self.state["events"] = []
         # 清理上次遗留的半途活跃章节状态
         for vobj in self.state.get("volumes") or []:
             for cobj in vobj.get("chapters") or []:
@@ -1437,8 +1502,10 @@ class WorkshopTracker:
                 nm, md = str(ph), "0-token"
             phase_objs.append({"name": nm, "status": "active" if idx == 0 else "pending", "model": md})
 
+        now_dt = datetime.datetime.now()
+        run_id = f"{now_dt.strftime('%Y%m%d-%H%M%S')}-{int(now_dt.microsecond // 1000):03d}-{self.workflow}"
         self.state["active_run"] = {
-            "run_id": f"{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{self.workflow}",
+            "run_id": run_id,
             "workflow": self.workflow,
             "workflow_label": WORKFLOW_LABELS.get(self.workflow, self.workflow),
             "status": "running",
@@ -1460,6 +1527,7 @@ class WorkshopTracker:
             "eta_sec": None,
             "summary": "",
         }
+        record_active_project(self.cfg, run_id=run_id, workflow=self.workflow)
         self.log_event(
             f"启动工作流「{WORKFLOW_LABELS.get(self.workflow, self.workflow)}」",
             level="info", phase="启动", flush=False,
@@ -1678,10 +1746,32 @@ class WorkshopTracker:
         }
 
 
+def _is_stale_running(st: dict) -> bool:
+    """判断 running 状态是否已超过心跳超时阈值（如工作流异常中断/宿主重启）。"""
+    run = st.get("active_run") or {}
+    if run.get("status") != "running":
+        return False
+    ts_str = st.get("updated_at") or run.get("started_at") or ""
+    if not ts_str:
+        return False
+    try:
+        dt = datetime.datetime.fromisoformat(ts_str)
+        now = datetime.datetime.now(dt.tzinfo) if dt.tzinfo else datetime.datetime.now()
+        return (now - dt).total_seconds() > STALE_RUNNING_TIMEOUT_SEC
+    except Exception:
+        return False
+
+
 def _refresh_running_elapsed(st: dict) -> dict:
-    """对正在运行中的状态在内存中顺延计算最新 elapsed_sec（不写盘）。"""
+    """对正在运行中的状态在内存中顺延计算最新 elapsed_sec（不写盘）；超时失活则停止递增。"""
     run = st.get("active_run") or {}
     if run.get("status") == "running" and run.get("started_at"):
+        if _is_stale_running(st):
+            run["status"] = "interrupted"
+            run["eta_sec"] = 0
+            if not run.get("summary"):
+                run["summary"] = "上次任务已中断或超时无心跳，启动新任务将自动重置。"
+            return st
         try:
             dt = datetime.datetime.fromisoformat(run["started_at"])
             now = datetime.datetime.now(dt.tzinfo) if dt.tzinfo else datetime.datetime.now()
@@ -1854,9 +1944,11 @@ def load_or_scan_state(project_dir=None) -> tuple:
         return None, build_demo_state()
     sf = state_path_for(cfg)
     existing = _read_existing_state(sf)
-    if existing is not None and (existing.get("active_run") or {}).get("status") == "running":
+    if existing is not None and (existing.get("active_run") or {}).get("status") == "running" and not _is_stale_running(existing):
         # 工作流运行期间严禁外部扫描覆盖写入 workshop-state.json（防竞态抹零 Token/阶段）
         return cfg, _refresh_running_elapsed(existing)
+    if existing is not None and _is_stale_running(existing):
+        _refresh_running_elapsed(existing)
     st = scan_project_state(cfg, existing)
     _atomic_write_json(sf, st)
     return cfg, st

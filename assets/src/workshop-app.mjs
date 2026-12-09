@@ -1443,6 +1443,8 @@ class WorkshopUI {
     this._lastShelfSig = '';
     this._lastShelfVol = 0;
     this._lastPillsSig = '';
+    this._lastProjectRoot = '';
+    this._lastRunId = '';
     this.activeTab = 'current';
     this.selectedVol = 0; // 0 = all
     this.selectedChapter = null;
@@ -1450,6 +1452,7 @@ class WorkshopUI {
     this.transportLabel = '离线快照';
     this.mcpApp = null;
     this.mcpProject = null;
+    this.pinnedProject = null;
     this.pollTimer = null;
 
     // Book-like chapter reader state
@@ -1733,7 +1736,12 @@ class WorkshopUI {
         this.mcpApp = app;
 
         app.ontoolinput = ({ arguments: toolArgs }) => {
-          if (toolArgs && toolArgs.project) this.mcpProject = toolArgs.project;
+          if (toolArgs && toolArgs.project) {
+            this.pinnedProject = toolArgs.project;
+            this.mcpProject = toolArgs.project;
+          } else {
+            this.pinnedProject = null;
+          }
         };
         app.ontoolresult = (result) => {
           const sc = result && result.structuredContent;
@@ -1773,11 +1781,12 @@ class WorkshopUI {
   async _pollMcpState() {
     if (document.hidden || !this.mcpApp) return;
     try {
-      const args = this.mcpProject ? { project: this.mcpProject } : {};
+      // 仅当由带明确 project 参数的工具调用打开时才固定轮询该项目；否则自动跟随 MCP 最新活跃项目
+      const args = this.pinnedProject ? { project: this.pinnedProject } : {};
       const res = await this.mcpApp.callServerTool({ name: 'get_workshop_state', arguments: args });
       const sc = res && res.structuredContent;
       if (sc && sc.book) {
-        if (sc.project_root && !sc.demo_mode && !this.mcpProject) {
+        if (sc.project_root && !sc.demo_mode) {
           this.mcpProject = sc.project_root;
         }
         const nowStr = new Date().toTimeString().slice(0, 8);
@@ -1808,7 +1817,7 @@ class WorkshopUI {
       `${v.volume}:${v.completed}/${v.planned}:` +
       (v.chapters || []).map((c) => c.status).join(',')
     ).join('|');
-    return `${b.title}|${r.status}|${r.volume}|${r.chapter}|${r.phase_index}|${r.current_phase}|${b.completed_chapters}|${vols}`;
+    return `${st.project_root || ''}|${b.title}|${r.run_id || ''}|${r.workflow || ''}|${r.status}|${r.volume}|${r.chapter}|${r.phase_index}|${r.current_phase}|${r.active_role || ''}|${b.completed_chapters}|${vols}`;
   }
 
   _computeUiSig(st, sceneSig) {
@@ -1818,10 +1827,15 @@ class WorkshopUI {
     const v2 = st.v2 || {};
     const vChars = (st.volumes || []).map((v) => `${v.volume}:${v.chars || 0}:${v.progress_pct || 0}`).join(',');
     const lastEv = evs.length ? `${evs.length}:${evs[0].ts || ''}:${evs[0].message || ''}` : '0';
+    const phasesSig = (r.phases || []).map((p) => `${p.name}:${p.status}:${p.model || ''}`).join(',');
     return [
       sceneSig,
       st.updated_at || '',
       st.demo_mode ? 1 : 0,
+      r.run_id || '',
+      r.workflow_label || '',
+      r.active_model || '',
+      phasesSig,
       r.elapsed_sec || 0,
       r.run_completed || 0,
       r.run_total || 0,
@@ -1839,22 +1853,59 @@ class WorkshopUI {
     ].join('||');
   }
 
+  _resetForNewTask(isProjectSwitch) {
+    this._lastSceneSig = '';
+    this._lastUiSig = '';
+    this._lastShelfSig = '';
+    this._lastShelfVol = 0;
+    this._lastPillsSig = '';
+    this.selectedDagEventId = null;
+    if (this.dagAffectedChKeys) this.dagAffectedChKeys.clear();
+    if (this.dagSafeChKeys) this.dagSafeChKeys.clear();
+    if (this.stage) this.stage.setDagHighlight([], []);
+    if (this.els.paneEvents) this.els.paneEvents.scrollTop = 0;
+
+    if (isProjectSwitch) {
+      this.selectedVol = 0;
+      this.selectedChapter = null;
+      this.selectedEcgKey = null;
+      this.selectedForeshadowId = null;
+      this.readerCache.clear();
+      this.readerCurrent = null;
+      this.readerData = null;
+      if (this.readerOpen) this.closeChapterReader();
+      if (this.els.planetInspector) this.els.planetInspector.classList.remove('visible');
+      if (this.stage) this.stage.focusOverview();
+    }
+  }
+
   applyState(st) {
     if (!st || !st.book) return;
     const first = !this.state;
+    const nextProj = String(st.project_root || '');
+    const nextRunId = String((st.active_run && st.active_run.run_id) || '');
+    const isProjectSwitch = !first && nextProj && this._lastProjectRoot && nextProj !== this._lastProjectRoot;
+    const isNewRun = !first && nextRunId && this._lastRunId && nextRunId !== this._lastRunId;
+
+    if (isProjectSwitch || isNewRun) {
+      this._resetForNewTask(Boolean(isProjectSwitch));
+    }
+    if (nextProj) this._lastProjectRoot = nextProj;
+    if (nextRunId) this._lastRunId = nextRunId;
+
     this.state = st;
     const sig = this._computeSceneSig(st);
-    if (sig !== this._lastSceneSig) {
+    if (first || isProjectSwitch || isNewRun || sig !== this._lastSceneSig) {
       this._lastSceneSig = sig;
       this.stage.updateState(st);
     } else {
       this.stage.state = st;
     }
-    if (first) {
+    if (first || isProjectSwitch) {
       this.stage.focusOverview();
     }
     const uiSig = this._computeUiSig(st, sig);
-    if (first || uiSig !== this._lastUiSig) {
+    if (first || isProjectSwitch || isNewRun || uiSig !== this._lastUiSig) {
       this._lastUiSig = uiSig;
       this._renderAll();
     }

@@ -82,19 +82,28 @@ class StyleEngine:
         if tabs:
             lines.append("- **避忌习惯**：" + "；".join(tabs))
         if met.get("enabled", True):
+            max_para = int(self.cfg.style.get("prose_max_para_chars", met.get("max_para_chars", 220)))
+            max_no_dlg = int(self.cfg.style.get("prose_max_no_dialog_run_chars", 650))
+            end_max = int(self.cfg.style.get("prose_ending_max_chars", 150))
+            cliche_max = int(self.cfg.style.get("prose_ai_cliche_max_hits", 2))
             lines.append(
-                "- **量化参考带**：均句长 %d—%d 字｜对白 %d%%—%d%%｜单段 ≤%d 字｜「的」≤%d‰｜「了」≤%d‰｜「！」≤%d‰｜「…」≤%d‰"
+                "- **量化参考带与硬门**：均句长 %d—%d 字｜对白 ≥%d%%（上限参考 %d%%）｜单段 ≤%d 字（防文字墙）｜连续无对白 ≤%d 字｜「的」≤%d‰｜「了」≤%d‰｜「！」≤%d‰｜「…」≤%d‰"
                 % (
                     int(met.get("avg_sent_min", 12)),
                     int(met.get("avg_sent_max", 28)),
-                    int(met.get("dialog_pct_min", 10)),
+                    int(self.cfg.style.get("prose_dialog_pct_min", met.get("dialog_pct_min", 20))),
                     int(met.get("dialog_pct_max", 55)),
-                    int(met.get("max_para_chars", 300)),
+                    max_para,
+                    max_no_dlg,
                     int(met.get("de_per_1k_max", 48)),
                     int(met.get("le_per_1k_max", 32)),
                     int(met.get("exclam_per_1k_max", 12)),
                     int(met.get("ellipsis_per_1k_max", 10)),
                 )
+            )
+            lines.append(
+                "- **起点/番茄手机端硬规**：章首黄金 150 字禁纯景物/天气慢热起手；一话一段禁多人对话粘连；AI 套话（空气仿佛凝固/嘴角勾起一抹/眼中闪过一丝等）全章 ≤%d 处；末段 ≤%d 字短句断章且禁「一夜无话/沉沉睡去/各自散去」等泄气收尾"
+                % (cliche_max, end_max)
             )
         return "\n".join(lines)
 

@@ -173,9 +173,24 @@ def test_b1d47aba_regressions():
         r_long = subprocess.run([sys.executable, "-X", "utf8", str(ENGINE_DIR / "check_prose.py"), "--project", str(root), str(ch1), "--json"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         assert r_long.returncode != 0 and not json.loads(r_long.stdout.decode("utf-8"))["ok"]
 
+        # 1b. Hard dialogue-ratio gate (>=20%): 0% narration-only fails, >=20% dialogue passes, --no-dialog-gate bypasses
         ch1.write_text("# 第 1 章 启程\n\n" + ("海风吹过栈桥上的铁锚与缆绳。" * 180) + "\n\n风停了。\n", encoding="utf-8")
+        r_nodlg = subprocess.run([sys.executable, "-X", "utf8", str(ENGINE_DIR / "check_prose.py"), "--project", str(root), str(ch1), "--json"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        nodlg_res = json.loads(r_nodlg.stdout.decode("utf-8"))
+        assert r_nodlg.returncode != 0 and not nodlg_res["ok"] and any("对白比例不足" in e for e in nodlg_res["results"][0]["errors"]), nodlg_res
+
+        r_bypass = subprocess.run([sys.executable, "-X", "utf8", str(ENGINE_DIR / "check_prose.py"), "--project", str(root), str(ch1), "--no-dialog-gate", "--no-webnovel-gates", "--json"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert r_bypass.returncode == 0 and json.loads(r_bypass.stdout.decode("utf-8"))["ok"]
+
+        ch1.write_text(
+            "# 第 1 章 启程\n\n"
+            + ("海风吹过栈桥上的铁锚与缆绳，林舟道：“今晚潮水涨得比昨日更快，必须立刻启航。”\n" * 70)
+            + "\n风停了。\n",
+            encoding="utf-8",
+        )
         r_ok = subprocess.run([sys.executable, "-X", "utf8", str(ENGINE_DIR / "check_prose.py"), "--project", str(root), str(ch1), "--json"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        assert r_ok.returncode == 0 and json.loads(r_ok.stdout.decode("utf-8"))["ok"]
+        ok_res = json.loads(r_ok.stdout.decode("utf-8"))
+        assert r_ok.returncode == 0 and ok_res["ok"] and ok_res["results"][0]["dialog_pct"] >= 20.0, ok_res
 
         # 2. Duplicate chapter files (DUPS) caught by ctx.py check and check_prose_continuity.py
         (pdir / "第001章_旧标题残留.md").write_text("# 第 1 章 旧标题残留\n\n旧稿。\n", encoding="utf-8")
@@ -214,7 +229,7 @@ def test_end_to_end_release_pipeline():
         pdir = root / "prose" / "第一卷"
         pdir.mkdir(parents=True, exist_ok=True)
         ch1 = pdir / "第001章_起航.md"
-        ch1.write_text("# 第 1 章 起航\n\n" + ("夜潮拍打着码头石阶，远方灯火渐明。" * 150) + "\n\n风起了。\n", encoding="utf-8")
+        ch1.write_text("# 第 1 章 起航\n\n" + ("夜潮拍打着码头石阶，林舟低声道：“今晚风向不对，准备起航。”\n" * 85) + "\n风起了。\n", encoding="utf-8")
 
         # 1. Missing ch2 -> publish must be BLOCKED (exit 2)
         r_blk = subprocess.run(
@@ -227,7 +242,7 @@ def test_end_to_end_release_pipeline():
         # 2. Add valid ch2 (>=2000 chars, with END_STATE block that must be stripped in release)
         ch2 = pdir / "第002章_远海.md"
         ch2.write_text(
-            "# 第 2 章 远海\n\n" + ("铁壳船破开灰雾，罗盘指针微微颤动。" * 150) + "\n\n灯塔亮了。\n\n===END_STATE===\n林舟已出海。\n",
+            "# 第 2 章 远海\n\n" + ("铁壳船破开灰雾，水手喊道：“前方灯塔信号已亮，保持航向！”\n" * 85) + "\n灯塔亮了。\n\n===END_STATE===\n林舟已出海。\n",
             encoding="utf-8",
         )
         # 2a. 硬红线：深度质检未执行时，禁止发布正式版！
@@ -549,7 +564,7 @@ def test_v2_living_artifacts_and_release_integration():
         pdir = root / "prose" / "第一卷"
         pdir.mkdir(parents=True, exist_ok=True)
         ch1 = pdir / "第001章_潮声.md"
-        ch1.write_text("# 第 1 章 潮声\n\n" + ("林舟道：“收锚。”海风掠过甲板与铁链。" * 150) + "\n\n钟声响了。\n", encoding="utf-8")
+        ch1.write_text("# 第 1 章 潮声\n\n" + ("林舟道：“立刻收锚，风暴来了！”海风掠过甲板与铁链。\n" * 120) + "\n钟声响了。\n", encoding="utf-8")
 
         wk.init_world_ledger(cfg)
         wk.append_events(cfg, [
@@ -957,6 +972,88 @@ def test_e2e_discovered_regressions():
         assert "not in open_keys" in ma_src, "manuscript_audit.py 缺失短卷开篇/高潮去重逻辑"
 
 
+def test_webnovel_qidian_tomato_gates():
+    """起点/番茄手机端完读率 6 项 0-Token 机械门正反例回归测试。"""
+    import check_prose
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="法医夜班", protagonist="许平生", volumes=1, acts=1, chapters_per_act=2)
+        root = Path(root)
+        cfg = config_loader.load_config(str(root))
+        fp = root / "prose" / "第一卷" / "第001章_测试.md"
+        fp.parent.mkdir(parents=True, exist_ok=True)
+
+        good_para = "许平生推开铁门，沉声道：“今晚九区的遗体按规矩明早白班交接，谁也不许越界。”"
+        good_base = "\n\n".join([good_para] * 60)  # ~2400 chars, ~50% dialog, each para ~40 chars
+
+        # 0. Clean good chapter passes all gates (including same-speaker continuation & action-scenery opening)
+        clean_txt = (
+            "# 第 1 章 测试\n\n"
+            "暮色刚沉，许平生推开铁门，把解剖刀放回托盘。\n\n"
+            "他沉声道：“按考勤条例第四款，一点半之后不收非命案。”顿了顿又道：“把推尸车退回电梯里。”\n\n"
+            + good_base + "\n\n电梯门缓缓合拢，里头却传来一声轻响。\n"
+        )
+        fp.write_text(clean_txt, encoding="utf-8")
+        r_clean = check_prose.check_file(fp, [], "", cfg, 2000, 8000)
+        assert r_clean["ok"], r_clean["errors"]
+
+        # 1. Wall of text (>220 chars single paragraph)
+        wall_txt = "# 第 1 章 测试\n\n" + ("走廊灯光惨白而刺眼，墙角积水泛着冷光。" * 16) + "\n\n" + good_base + "\n\n灯灭了。\n"
+        fp.write_text(wall_txt, encoding="utf-8")
+        r1 = check_prose.check_file(fp, [], "", cfg, 2000, 8000)
+        assert not r1["ok"] and any("单段超长文字墙" in e for e in r1["errors"]), r1["errors"]
+
+        # 2. Merged multi-speaker dialogue in one paragraph
+        merge_txt = (
+            "# 第 1 章 测试\n\n"
+            "马国富笑道：“小许啊还没歇着呢！”许平生冷声道：“按条例一点半之后归白班接手。”\n\n"
+            + good_base + "\n\n灯灭了。\n"
+        )
+        fp.write_text(merge_txt, encoding="utf-8")
+        r2 = check_prose.check_file(fp, [], "", cfg, 2000, 8000)
+        assert not r2["ok"] and any("对话粘连" in e for e in r2["errors"]), r2["errors"]
+
+        # 3. Consecutive no-dialogue info-dump run (>650 chars)
+        infodump = "\n\n".join(["九区治安署的排班制度沿袭旧历，夜班法医只负责接收涉案遗体并登记铅封编号，其余例行检疫一概留待次日清晨交接。"] * 15)
+        run_txt = "# 第 1 章 测试\n\n" + infodump + "\n\n" + good_base + "\n\n灯灭了。\n"
+        fp.write_text(run_txt, encoding="utf-8")
+        r3 = check_prose.check_file(fp, [], "", cfg, 2000, 8000)
+        assert not r3["ok"] and any("连续叙述无对白超限" in e for e in r3["errors"]), r3["errors"]
+
+        # 4. AI cliche density (>2 hits)
+        cliche_txt = (
+            "# 第 1 章 测试\n\n"
+            "许平生抬眼，空气仿佛凝固。\n\n"
+            "马国富嘴角勾起一抹冷笑。\n\n"
+            "旁人眼中闪过一丝骇然。\n\n"
+            + good_base + "\n\n灯灭了。\n"
+        )
+        fp.write_text(cliche_txt, encoding="utf-8")
+        r4 = check_prose.check_file(fp, [], "", cfg, 2000, 8000)
+        assert not r4["ok"] and any("AI 套话过密" in e for e in r4["errors"]), r4["errors"]
+
+        # 5. Flat ending & overly long ending paragraph (>150 chars)
+        flat_txt = "# 第 1 章 测试\n\n" + good_base + "\n\n众人各自散去，一夜无话。\n"
+        fp.write_text(flat_txt, encoding="utf-8")
+        r5a = check_prose.check_file(fp, [], "", cfg, 2000, 8000)
+        assert not r5a["ok"] and any("泄气收尾词" in e for e in r5a["errors"]), r5a["errors"]
+
+        long_end_txt = "# 第 1 章 测试\n\n" + good_base + "\n\n" + ("雨点敲打着铁皮屋檐，远处的街灯在雾气里昏黄闪烁，夜班的钟声渐渐远去。" * 6) + "\n"
+        fp.write_text(long_end_txt, encoding="utf-8")
+        r5b = check_prose.check_file(fp, [], "", cfg, 2000, 8000)
+        assert not r5b["ok"] and any("章末收尾段过长" in e for e in r5b["errors"]), r5b["errors"]
+
+        # 6. Slow scenery opening (scenery start + first 2 paras have no dialog & no character action)
+        slow_txt = (
+            "# 第 1 章 测试\n\n"
+            "夕阳西下，晚霞染红了半边天际，微风拂过寂静的街道。\n\n"
+            "远处的铁桥笼罩在一片薄雾之中，河面波光粼粼。\n\n"
+            + good_base + "\n\n灯灭了。\n"
+        )
+        fp.write_text(slow_txt, encoding="utf-8")
+        r6 = check_prose.check_file(fp, [], "", cfg, 2000, 8000)
+        assert not r6["ok"] and any("章首慢热开篇" in e for e in r6["errors"]), r6["errors"]
+
+
 def main():
     tests = [
         test_python_compile,
@@ -974,6 +1071,7 @@ def main():
         test_v22_manuscript_qc_scope,
         test_workflow_ast_hygiene_and_mcp_handshake,
         test_e2e_discovered_regressions,
+        test_webnovel_qidian_tomato_gates,
     ]
     for fn in tests:
         fn()

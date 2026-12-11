@@ -23,6 +23,27 @@ from ctx_integ import load_parts, md_dates, year_map  # noqa: E402
 from ctx_lib import Arch, Outline, match_key, name_keys, read_text, table_rows  # noqa: E402
 
 
+def act_for_chapter(arch, cfg, vol, ch):
+    """章号 → 幕号：优先架构幕表（arch.acts()），幕表为空回退配置；两源不一致时 stderr 警告。"""
+    got = next((m for m, lo, hi in arch.acts() if lo <= ch <= hi), None)
+    if got is None:
+        return cfg.act_of_chapter(vol, ch)
+    if arch.act_ranges:
+        cfg_m = cfg.act_of_chapter(vol, ch)
+        if cfg_m != got:
+            sys.stderr.write("警告：卷%s ch%s 幕号两源不一致（架构幕表 %d ≠ 配置 %d），采用架构幕表\n" % (num_to_cn(vol), ch, got, cfg_m))
+    return got
+
+
+def hook_col(arch):
+    """从章位表表头行解析「章末钩子」列索引；找不到列头时回退模板默认第 8 列（r[7]）并告警。"""
+    for r in table_rows(arch.sec.get("二", "").split("\n")):
+        if r and r[0] in ("章", "章号") and "章末钩子" in r:
+            return r.index("章末钩子")
+    sys.stderr.write("警告：章位表表头未找到「章末钩子」列，回退默认第 8 列（r[7]）\n")
+    return 7
+
+
 def cmd_date(a, cfg):
     arch = Arch(a.volume, cfg)
     chapters = load_parts(cfg, a.volume)
@@ -46,7 +67,7 @@ def cmd_date(a, cfg):
             skipped.append((n, "字段里出现不止一次"))
             continue
         new = "%04d-%02d-%02d" % (yrs[n], md[0], md[1])
-        act_m = cfg.act_of_chapter(a.volume, n)
+        act_m = act_for_chapter(arch, cfg, a.volume, n)
         items.append((act_m, n, "时间地点", m.group(0), new))
     out_path = Path(a.out) if a.out else (cfg.volume_work_dir(a.volume) / "fixes_dates.py")
     body = [
@@ -67,7 +88,8 @@ def cmd_hook(a, cfg):
     if not arch.ok:
         sys.exit("找不到卷架构：%s" % arch.path)
     base = cfg.volume_work_dir(a.volume)
-    hooks = {int(k): r[7].strip() for k, r in arch.rows.items()}
+    col = hook_col(arch)
+    hooks = {int(k): r[col].strip() for k, r in arch.rows.items() if len(r) > col}
     ch = []
     for m, lo, hi in arch.acts():
         p = base / "parts" / ("act%d.md" % m)
@@ -82,8 +104,15 @@ def cmd_hook(a, cfg):
             except ValueError:
                 continue
             old = t[s:e].split("：", 1)[1].strip()
-            if old != hooks[k]:
-                ch.append((m, k, "章末钩子", old, hooks[k]))
+            new = hooks[k]
+            if old == new:
+                continue
+            if old:
+                ch.append((m, k, "章末钩子", old, new))
+            else:
+                # 空字段值用空串定位在 apply_fixes 永不唯一命中（会拒写整批）：改用字段行前缀定位
+                pre = "- **章末钩子**："
+                ch.append((m, k, "章末钩子", pre, pre + new))
     out_path = Path(a.out) if a.out else (base / "fixes_hooks.py")
     body = "# -*- coding: utf-8 -*-\nVOL = %d\n\nCH = [\n" % a.volume
     body += "".join("    (%d, %d, '章末钩子', %r, %r),\n" % (x[0], x[1], x[3], x[4]) for x in ch) + "]\n"

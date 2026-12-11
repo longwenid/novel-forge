@@ -11,14 +11,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_loader import load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline  # noqa: E402
-
-
-def chn(text):
-    return re.findall(r"ch\s*(\d+)", text or "")
+from outline_clue_util import clue_chapters  # noqa: E402
 
 
 def nums_in(text):
-    return sorted({int(x) for x in chn(text)})
+    """线索行 → 章号列表：兼容 chN 记法与多卷裸数字列（共用 outline_clue_util）。"""
+    return clue_chapters(text)
 
 
 def linecodes(field, lines_chars):
@@ -86,8 +84,8 @@ def run(v, cfg):
         m = re.search(r"ch\s*(\d+)", row[2] if len(row) > 2 else "")
         if m:
             dens[int(m.group(1))] = dens.get(int(m.group(1)), 0) + 1
-    bad = {k: n for k, n in sorted(dens.items()) if n > new_max}
-    print("② 新具名密度：" + ("★ " + "、".join("ch%d=%d人" % (k, n) for k, n in bad.items()) + "（阈值 ≤%d/章）" % new_max if bad else "无超标"))
+    bad = {k: n for k, n in sorted(dens.items()) if n > new_max and k != 1}  # 开篇章豁免，与分诊口径一致
+    print("② 新具名密度（开篇章豁免）：" + ("★ " + "、".join("ch%d=%d人" % (k, n) for k, n in bad.items()) + "（阈值 ≤%d/章）" % new_max if bad else "无超标"))
 
     rows = []
     for code, rowtext in (o.clues or {}).items():

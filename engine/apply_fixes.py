@@ -44,13 +44,22 @@ def field_span(text, ch, field):
 def is_readonly_authority(cfg, target_path):
     """强制执行权威只读红线：总纲、串联总表、口径裁定、参照包默认禁止通过修单改写。"""
     try:
-        rel = Path(target_path).resolve().relative_to(cfg.root.resolve()).as_posix()
+        target = Path(target_path).resolve()
+        rel = target.relative_to(cfg.root.resolve()).as_posix()
     except Exception:
         return False
     for key in ("outline_master", "series_seams", "ruling"):
         v = str(cfg.paths.get(key, "")).replace("\\", "/").strip()
-        if v and rel == v:
-            return True
+        if not v:
+            continue
+        p = Path(v)
+        if not p.is_absolute():
+            p = cfg.root / p
+        try:
+            if p.resolve() == target:  # 归一后比较，兼容 './docs/总纲.md' 与绝对路径写法
+                return True
+        except OSError:
+            continue
     canon_pat = str(cfg.paths.get("canon_pattern", "work/canon/vol{vol}.md")).replace("\\", "/")
     canon_prefix = canon_pat.split("{", 1)[0]
     if canon_prefix and rel.startswith(canon_prefix):
@@ -80,21 +89,32 @@ def main():
 
     ch, gl = ns.get("CH", []), ns.get("GL", [])
     vol_default = int(ns.get("VOL", 1))
-    texts, plan, bad = {}, [], 0
+
+    def canon(p):
+        # 归一化去重键：'docs/../x' 与 '@1/x' 解析出不同字符串但同一文件，归一后合并到同一 key
+        return str(Path(p).resolve())
+
+    texts, original_texts, plan, bad = {}, {}, [], 0
     for act, c, field, old, new in ch:
-        p = str(cfg.volume_work_dir(vol_default) / "parts" / ("act%d.md" % act))
+        p = canon(cfg.volume_work_dir(vol_default) / "parts" / ("act%d.md" % act))
         plan.append(("幕%d 第%d章 %s" % (act, c, field), p, old, new, c, field))
     for rel, old, new in gl:
-        plan.append((rel, str(cfg.resolve_at_path(rel)), old, new, None, None))
+        plan.append((rel, canon(cfg.resolve_at_path(rel)), old, new, None, None))
 
     details = []
     for label, p, old, new, c, field in plan:
+        if not old:
+            details.append(dict(ok=False, label=label, reason="空定位串修单，跳过并提示重新生成（空串永不唯一命中；gen_fixes 已改用字段行前缀定位）"))
+            bad += 1
+            continue
         if not a.allow_readonly and is_readonly_authority(cfg, p):
             details.append(dict(ok=False, label=label, reason="权威只读红线拦截：禁止修改只读权威文件（需显式 --allow-readonly）"))
             bad += 1
             continue
         if p not in texts:
             texts[p] = read(p) if os.path.exists(p) else None
+            if texts[p] is not None:
+                original_texts[p] = texts[p]  # 保留改前原文，供落笔失败时回滚
         t = texts[p]
         if t is None:
             details.append(dict(ok=False, label=label, reason="文件不存在"))
@@ -128,12 +148,38 @@ def main():
             for p in texts:
                 dst = bdir / cfg.rel_posix(p)
                 dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.exists():  # 已有同名备份不覆盖（.bak2、.bak3…），改前状态链不断
+                    k = 2
+                    while Path("%s.bak%d" % (dst, k)).exists():
+                        k += 1
+                    dst = Path("%s.bak%d" % (dst, k))
                 shutil.copy2(p, dst)
             backup_rel = cfg.rel_posix(bdir)
-        for p, t in texts.items():
-            with io.open(p, "w", encoding="utf-8", newline="\n") as f:
-                f.write(t)
-        applied = True
+        tmps, done = [], []
+        try:
+            for p, t in texts.items():
+                tmp = Path(str(p) + ".applyfix.tmp")  # 先全部写同目录临时文件，再逐个原子替换
+                with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(t)
+                tmps.append((tmp, p))
+            for tmp, p in tmps:
+                os.replace(tmp, p)
+                done.append(p)
+            applied = True
+        except OSError as ex:
+            for p in done:  # 任一替换失败：按内存中保留的原文回滚已替换文件
+                try:
+                    with io.open(p, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(original_texts.get(p, ""))
+                except OSError:
+                    pass
+            for tmp, _p in tmps:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            sys.exit("写入失败已中止：%s；已回滚 %d 个已替换文件（%s），请重试或手动检查" % (
+                ex, len(done), "、".join(cfg.rel_posix(p) for p in done) or "无"))
 
     if a.json:
         print(json.dumps({

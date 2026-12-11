@@ -2105,6 +2105,8 @@ class WorkshopUI {
       completed: { text: '已完成', cls: 'ok' },
       warning: { text: '完成（含告警）', cls: 'warn' },
       failed: { text: '中断异常', cls: 'err' },
+      // 心跳超时被后端置为 interrupted（详见 workshop_telemetry._refresh_running_elapsed），黄色警示而非灰色待命
+      interrupted: { text: '任务中断', cls: 'warn' },
       idle: { text: '编辑部待命', cls: 'idle' },
     };
     const sm = statusMap[run.status] || statusMap.idle;
@@ -2199,7 +2201,8 @@ class WorkshopUI {
     const dash = circ * (1 - pct / 100);
 
     const volRows = vols.map((v) => {
-      const cells = (v.chapters || []).slice(0, 60).map((c) => {
+      // 渲染全部章节格（.cell-strip 为 flex-wrap 自适应换行，百万字 8 卷×100 章规模 ≤1000 格可接受），避免第 61 章起状态点静默消失
+      const cells = (v.chapters || []).map((c) => {
         const cls = ACTIVE_STATUSES.has(c.status) ? 'c-act' : c.status === 'done' ? 'c-ok' : c.status === 'warning' ? 'c-warn' : 'c-pend';
         const ck = `v${v.volume}-c${c.ch}`;
         const dagCls = this.dagAffectedChKeys.has(ck) ? ' dag-aff' : (this.dagSafeChKeys.has(ck) ? ' dag-safe' : '');
@@ -3155,10 +3158,15 @@ class WorkshopUI {
     if (this.readerCache.has(cacheKey)) {
       return this.readerCache.get(cacheKey);
     }
+    // 失败兜底所需的卷/章上下文（供 _buildChapterHeaderHtml 与页脚渲染，避免出现「第undefined卷」）
+    const bookTitle = ((this.state && this.state.book) || {}).title || '未命名长篇';
+    const volLabel = (vObj && vObj.label) || `第${volume}卷`;
+    const chTitle = (cObj && cObj.title) || `第${chapter}章`;
 
     if (this.mcpApp) {
       try {
-        const args = { volume: Number(volume), chapter: Number(chapter) };
+        // full:true：阅读器 UI 需要整章正文（MCP 服务端默认仅回元信息+前 10 段预览，防普通宿主把正文拉进对话）
+        const args = { volume: Number(volume), chapter: Number(chapter), full: true };
         if (this.mcpProject) args.project = this.mcpProject;
         const res = await this.mcpApp.callServerTool({ name: 'get_chapter_prose', arguments: args });
         const sc = res && res.structuredContent;
@@ -3167,7 +3175,18 @@ class WorkshopUI {
           return sc;
         }
       } catch (err) {
-        return { ok: false, missing: true, message: `通过 MCP 读取正文失败：${err && err.message ? err.message : err}`, paragraphs: [] };
+        return {
+          ok: false,
+          volume: Number(volume),
+          volume_label: volLabel,
+          chapter: Number(chapter),
+          title: chTitle,
+          book_title: bookTitle,
+          chars: 0,
+          paragraphs: [],
+          missing: true,
+          message: `通过 MCP 读取正文失败：${err && err.message ? err.message : err}`,
+        };
       }
     }
 
@@ -3181,13 +3200,21 @@ class WorkshopUI {
           return data;
         }
       } catch (err) {
-        return { ok: false, missing: true, message: `本地服务读取正文失败：${err && err.message ? err.message : err}`, paragraphs: [] };
+        return {
+          ok: false,
+          volume: Number(volume),
+          volume_label: volLabel,
+          chapter: Number(chapter),
+          title: chTitle,
+          book_title: bookTitle,
+          chars: 0,
+          paragraphs: [],
+          missing: true,
+          message: `本地服务读取正文失败：${err && err.message ? err.message : err}`,
+        };
       }
     }
 
-    const bookTitle = ((this.state && this.state.book) || {}).title || '未命名长篇';
-    const volLabel = (vObj && vObj.label) || `第${volume}卷`;
-    const chTitle = (cObj && cObj.title) || `第${chapter}章`;
     if (this.state && this.state.demo_mode) {
       return {
         ok: true,

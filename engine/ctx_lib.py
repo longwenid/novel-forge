@@ -222,6 +222,14 @@ def display_name(token):
     return re.sub(r"[（(〔\[「『].*$", "", str(token)).strip() or str(token)
 
 
+CH_REF_RE = re.compile(r"ch\s*(\d+)|第\s*(\d+)\s*章", re.IGNORECASE)
+
+
+def _ch_refs(text):
+    """片段中的章号引用（chN 不限大小写，兼容手写「第N章」记法）。"""
+    return [int(a or b) for a, b in CH_REF_RE.findall(str(text))]
+
+
 def upto_k(text, k):
     """轨迹「截至第 k 章」机械截取：含晚于 k 的章号分句去掉。"""
     out = []
@@ -229,15 +237,11 @@ def upto_k(text, k):
         seg = seg.strip()
         if not seg:
             continue
-        refs = [int(x) for x in re.findall(r"ch\s*(\d+)", seg)]
+        refs = _ch_refs(seg)
         if refs and max(refs) > k:
             pieces = [p.strip() for p in re.split(r"[、，,]", seg) if p.strip()]
-            if len(pieces) > 1 and any(re.search(r"ch\s*\d+", p) for p in pieces):
-                keep = [
-                    p for p in pieces
-                    if re.search(r"ch\s*\d+", p)
-                    and max(int(x) for x in re.findall(r"ch\s*(\d+)", p)) <= k
-                ]
+            if len(pieces) > 1 and any(_ch_refs(p) for p in pieces):
+                keep = [p for p in pieces if _ch_refs(p) and max(_ch_refs(p)) <= k]
                 if keep:
                     out.append("、".join(keep))
             continue
@@ -511,4 +515,6 @@ class Manual:
             c_hi = int(item.get("ch_max", 99999))
             if (v_lo, c_lo) <= (volume, k) <= (v_hi, c_hi):
                 matched.extend(r for r in self.protagonist_rows if name in r[0])
-        return matched or [self.protagonist_rows[-1]]
+        # 命中期为空（章号早于第一期或落在分期间隙）时返回空表，
+        # 由消费方输出「沿用基础档」占位；严禁回退到最后一期，把全书后期声纹注入早期章包。
+        return matched

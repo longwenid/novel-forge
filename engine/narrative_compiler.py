@@ -9,7 +9,7 @@
    GREEN（绿灯自动 Commit）/ YELLOW（黄灯入卷末摘要异步审）/ RED（红灯硬阻断叫作者）；
 3. 写后双向对账（reconcile_prose_contract）：
    核对正文是否落地 ENSURE 契约，并扫描视点人物禁知秘密的 leak_keywords 物理防剧透（精确到 Lxxx 行号）；
-4. KV-Cache 双区对齐 + 最小因果光锥（compile_light_cone）：
+4. 规范指纹 + 最小因果光锥（compile_light_cone）——"冻结前缀哈希"是风格/世界规则规范化后的确定性指纹（审计与比对用途，不保证供应商 KV/prefix caching 命中：章包头部含章号等逐章可变内容）：
    - 冻结前缀区（带稳定 SHA-256，全卷字节一致以吃满 Prompt Cache 折扣）；
    - 最小因果光锥后缀区（仅裁取本场在场角色面板 + POV 三层认知雾 + 到期伏笔微回响 + 幕后世界传闻）；
 5. 改纲蝴蝶效应静态分析与安全章数学证明（analyze_retcon_impact）：
@@ -19,10 +19,15 @@ import hashlib
 import json
 import math
 import re
+import sys
 from collections import deque
 from pathlib import Path
 
 import world_kernel as wk
+
+# 每个因果键最多连边到最近 100 个历史写者：超出部分跳过（保持「最近写者优先」语义），
+# 防止同键海量事件（如主角实体键每章都被读写）下因果边 O(N²) 爆炸。
+CAUSAL_WRITER_CAP = 100
 
 
 def _eval_require(conn, req: dict, pov: str = "") -> str:
@@ -259,12 +264,12 @@ def reconcile_prose_contract(cfg, prose_path, contract: dict) -> dict:
 
 
 def compile_light_cone(cfg, volume: int, chapter: int, pov: str = "", present_actors=None, location: str = "") -> dict:
-    """编译 KV-Cache 双区对齐包：冻结前缀哈希 + 最小因果光锥动态切片（0-Token）。"""
+    """编译规范指纹对齐包：冻结前缀哈希（确定性指纹，非 KV 缓存保证）+ 最小因果光锥动态切片（0-Token）。"""
     tick = wk.chapter_to_tick(cfg, volume, chapter)
     pov = str(pov or (cfg.book or {}).get("protagonist") or "").strip()
     conn, hist_v, rules = wk.materialize(cfg, up_to_tick=max(0, tick - 1))
 
-    # 1. Frozen Prefix Zone (canonicalized & deterministic across an entire volume -> maximizes KV-Cache hits)
+    # 1. Frozen Prefix Zone（全书卷级规范化确定性指纹；注意：仅作哈希指纹输出，章包头部逐章可变，不构成供应商 KV/prefix 缓存命中保证）
     dna = (cfg.style or {}).get("dna") or {}
     frozen_obj = {
         "book_title": (cfg.book or {}).get("title", ""),
@@ -440,6 +445,19 @@ def _event_resource_keys(ev: dict) -> tuple:
     return reads, writes
 
 
+def _prose_chapters_without_events(cfg, event_chapters: set) -> list:
+    """复用 ctx_prose_review.scan_prose_dir 扫描各卷正文目录，返回有正文但 ledger 无事件的 (卷, 章) 列表。"""
+    try:
+        import ctx_prose_review
+    except Exception:
+        return []
+    prose_set = set()
+    for v in range(1, max(1, cfg.volume_count()) + 1):
+        for ch in ctx_prose_review.scan_prose_dir(cfg.prose_dir(v)):
+            prose_set.add((int(v), int(ch)))
+    return sorted(prose_set - set(event_chapters))
+
+
 def analyze_retcon_impact(cfg, target_event_id: str) -> dict:
     """Event DAG 改纲蝴蝶效应静态分析 + 安全章数学证明（0-Token）。"""
     events = wk.load_events(cfg)
@@ -452,19 +470,30 @@ def analyze_retcon_impact(cfg, target_event_id: str) -> dict:
     # 2) implicit temporal dataflow edges: earlier write(K) -> later read/write(K)
     adj = {str(e["event_id"]): set() for e in events}
     last_writers = {}
+    cap_warned = False
+    dangling_refs = []  # (event_id, 悬空目标)：depends_on 指向不存在的事件，不静默丢弃
     for ev in events:
         eid = str(ev["event_id"])
         for dep in (ev.get("depends_on") or []):
             dep = str(dep)
             if dep in adj and dep != eid:
                 adj[dep].add(eid)
+            elif dep not in adj:
+                dangling_refs.append((eid, dep))
         reads, writes = _event_resource_keys(ev)
         for k in reads | writes:
-            for prev_w in last_writers.get(k, []):
+            writers = last_writers.setdefault(k, deque(maxlen=CAUSAL_WRITER_CAP))
+            if len(writers) >= writers.maxlen and not cap_warned:
+                cap_warned = True
+                sys.stderr.write(
+                    f"[RETCON_DAG][WARNING] 存在超过 {CAUSAL_WRITER_CAP} 个历史写者的因果键，"
+                    f"已截断连边至最近 {CAUSAL_WRITER_CAP} 个写者（保持最近写者优先，更早写者不再连边，波及范围为近似）。\n"
+                )
+            for prev_w in writers:
                 if prev_w != eid:
                     adj[prev_w].add(eid)
         for k in writes:
-            last_writers.setdefault(k, []).append(eid)
+            last_writers.setdefault(k, deque(maxlen=CAUSAL_WRITER_CAP)).append(eid)
 
     # BFS forward propagation from target_event_id
     visited = {target_event_id}
@@ -481,8 +510,31 @@ def analyze_retcon_impact(cfg, target_event_id: str) -> dict:
     affected_events.sort(key=lambda e: (int(e["tick"]), str(e["event_id"])))
     all_chapters = sorted({(int(e["volume"]), int(e["chapter"])) for e in events if int(e["chapter"]) > 0})
     affected_chapters = sorted({(int(e["volume"]), int(e["chapter"])) for e in affected_events if int(e["chapter"]) > 0})
+
+    # 悬空 depends_on 不静默丢弃：输出警告并把引用方所在章视为受影响
+    if dangling_refs:
+        preview = "；".join(f"{e_id}->{dep}" for e_id, dep in dangling_refs[:8])
+        more = f"（等共 {len(dangling_refs)} 条）" if len(dangling_refs) > 8 else ""
+        sys.stderr.write(f"[RETCON_DAG][WARNING] 检测到悬空 depends_on 引用（目标事件不存在）：{preview}{more}\n")
+    dangling_chs = set()
+    for ref_eid, _dep in dangling_refs:
+        ref_ev = ev_map.get(ref_eid)
+        if ref_ev and int(ref_ev.get("chapter", 0)) > 0:
+            dangling_chs.add((int(ref_ev["volume"]), int(ref_ev["chapter"])))
+    affected_chapters = sorted(set(affected_chapters) | dangling_chs)
+
+    # Ledger 覆盖检查（口径同 world_kernel.world_ledger_coverage / manuscript_audit Map 阶段用法）：
+    # 有正文但 ledger 无事件的章不纳入 proven_safe——仅有创世桩或部分章漏写事件时，安全证明不成立，须警告列出
+    uncovered_prose = _prose_chapters_without_events(cfg, set(all_chapters))
+    if uncovered_prose:
+        preview = ", ".join(f"卷{v}第{c}章" for v, c in uncovered_prose[:12])
+        more = f" 等共 {len(uncovered_prose)} 章" if len(uncovered_prose) > 12 else ""
+        sys.stderr.write(
+            f"[RETCON_COVERAGE][WARNING] 以下章节有正文但 ledger 无事件，不纳入安全证明（防止静默误判安全）：{preview}{more}；"
+            "请先补建事件流（如 manuscript_audit 的 Map 阶段）后重新分析。\n"
+        )
     affected_set = set(affected_chapters)
-    proven_safe_chapters = [c for c in all_chapters if c not in affected_set]
+    proven_safe_chapters = [c for c in all_chapters if c not in affected_set and c not in set(uncovered_prose)]
 
     return {
         "ok": True,
@@ -491,6 +543,8 @@ def analyze_retcon_impact(cfg, target_event_id: str) -> dict:
         "affected_event_ids": [e["event_id"] for e in affected_events],
         "affected_chapters": [{"volume": v, "chapter": c} for v, c in affected_chapters],
         "proven_safe_chapters": [{"volume": v, "chapter": c} for v, c in proven_safe_chapters],
+        "uncovered_prose_chapters": [{"volume": v, "chapter": c} for v, c in uncovered_prose],
+        "dangling_depends_on": [{"event_id": e_id, "missing_target": dep} for e_id, dep in dangling_refs],
         "blast_radius_ratio": round(len(affected_chapters) / max(1, len(all_chapters)), 4),
         "surgical_plan": [
             {
@@ -666,10 +720,13 @@ def compile_wargame_sandbox(
         epi = wk.query_epistemic_view(conn, ent_id)
         # HARD ISOLATION: Only known + suspected + actor's own believed_value for false beliefs!
         # NEVER include forbidden_secrets, ground truth of false beliefs, or other actors' inventory/secrets!
+        # false_beliefs 绝不允许回退到 summary——summary 是客观真值，回退等于把真值以 assumed_true 塞进对手情报包泄密；
+        # believed_value 缺失说明该角色对误判事实没有主观版本，直接跳过整条以守住上方硬隔离承诺。
         private_knowledge = (
             [{"fact_id": x["fact_id"], "info": x["summary"], "certainty": "known"} for x in epi["known"]]
             + [{"fact_id": x["fact_id"], "info": x["summary"], "certainty": "suspected"} for x in epi["suspected"]]
-            + [{"fact_id": x["fact_id"], "info": x["believed_value"] or x["summary"], "certainty": "assumed_true"} for x in epi["false_beliefs"]]
+            + [{"fact_id": x["fact_id"], "info": x["believed_value"], "certainty": "assumed_true"}
+               for x in epi["false_beliefs"] if x.get("believed_value")]
         )
         rels = [
             {"target": r[0], "score": r[1], "label": r[2]}
@@ -867,7 +924,7 @@ def simulate_retcon_branch(
     """四步改纲蝴蝶效应重构闭环（0-Token）：
       Step 1 (06→02 MVCC Branch)：克隆平行事件分支，在 Rewrite Anchor 替换/删除而不污染主干；
       Step 2 (02→05 Event DAG)：计算因果依赖波及范围与零耦合安全章；
-      Step 3 (05→01 Broken Asserts)：在平行分支真实重放下游事件并跑全套 Narrative LSP 断言，精准分离“真正崩溃章”与“仅关联但仍合法章”；
+      Step 3 (05→01 Broken Asserts)：在平行分支真实重放下游事件并跑全套 Narrative LSP 断言（先重放原时间线收集基线违规做差集，只报新增破坏），精准分离“真正崩溃章”与“仅关联但仍合法章”；
       Step 4 (01→02 Outline Patch)：仅为 Broken Asserts 章节自动编译最小改动 Beat Spec 修补单。
     """
     orig_events = wk.load_events(cfg)
@@ -907,14 +964,26 @@ def simulate_retcon_branch(
     dag_info = analyze_retcon_impact(cfg, anchor_event_id)
 
     # Step 3: Replay parallel branch through Narrative LSP (SQLite + World Invariants) to capture exact Broken Asserts
+    # 先重放原时间线收集基线违规集合：存量违规（原时间线本来就有）不算本次改纲的破坏，
+    # 分支违规与基线做差集后才是 broken_asserts——否则 inspect 模式（零改动）也会把存量违规误报为 broken_chapters。
     import sqlite3
+    rules = wk.load_world_rules(cfg)
+    base_conn = sqlite3.connect(":memory:")
+    base_conn.executescript(wk.SCHEMA_SQL)
+    baseline_violations = set()
+    for ev in orig_events:
+        for vmsg in wk.apply_event_to_db(base_conn, ev, rules):
+            baseline_violations.add(vmsg)
+    base_conn.close()
+
     conn = sqlite3.connect(":memory:")
     conn.executescript(wk.SCHEMA_SQL)
-    rules = wk.load_world_rules(cfg)
     broken_asserts = []
     for ev in branch_events:
         vs = wk.apply_event_to_db(conn, ev, rules)
         for vmsg in vs:
+            if vmsg in baseline_violations:
+                continue  # 与原时间线逐字相同的存量违规，非本次改纲新增
             broken_asserts.append({
                 "event_id": ev.get("event_id"),
                 "volume": int(ev.get("volume", 1)),
@@ -946,10 +1015,14 @@ def simulate_retcon_branch(
     dag_aff_set = {(c["volume"], c["chapter"]) for c in dag_info.get("affected_chapters") or []}
     soft_review_chs = sorted(dag_aff_set - broken_ch_set)
 
+    # 差集为空（如 inspect 模式零改动）时明确输出「无新增断言破坏」，不再让上层把存量违规当修补依据
+    retcon_note = "本次改纲无新增断言破坏" if not broken_asserts else f"检测到 {len(broken_asserts)} 条新增断言破坏"
+
     return {
         "schema": "novel-forge.retcon_branch.v1",
         "ok": True,
         "mode": "retcon_4step",
+        "retcon_note": retcon_note,
         "anchor_event": anchor_ev,
         "operation": "delete" if delete_anchor else ("replace" if replacement_event is not None else "inspect"),
         "mvcc_branch": {"event_count": len(branch_events), "exported_to": exported_to},

@@ -37,10 +37,15 @@ def nums(text):
     return [int(x) for x in re.findall(r"\d+", text)]
 
 
-def ledger_scoped(line, k, full=False):
-    """线索账本行按本章进度裁剪：未到加强/回收章则遮蔽真实含义。"""
+def ledger_scoped(line, k, full=False, prefixes="SCRU"):
+    """线索账本行按本章进度裁剪：未到加强/回收章则遮蔽真实含义。
+
+    prefixes 与 ctx_lib.clue_row_re 同源（novel.config.json style.clue_prefixes，默认 SCRU），
+    只遮蔽白名单前缀的行；未列入前缀（如旧配置仅 SC）的行原样放行。
+    """
+    px = re.escape(prefixes or "SCRU")
     c = [x.strip() for x in line.strip().strip("|").split("|")]
-    if len(c) < 4 or not re.match(r"^[SC]\d+$", c[0]):
+    if len(c) < 4 or not re.match(r"^[%s]\d+$" % px, c[0]):
         return line
     if len(c) >= 6:
         plant, boost, pay = c[2], nums(c[3]), nums(c[4])
@@ -199,13 +204,18 @@ class Ctx:
                     lab += "〔「知／不知」为卷末状态，本章知情边界以细纲为准〕"
                 L.append("- **声纹、所知与欲望**%s：%s" % (lab, t))
         if p["is_protagonist"]:
-            for r in self.manual.protagonist_stage_rows(self.V, k):
-                L.append("- **主角声纹·%s**：" % r[0])
-                L.append("  - 专属词与口癖：%s" % r[2])
-                L.append("  - 句法：%s" % r[3])
-                L.append("  - 情绪三档：%s" % r[4])
-                if not compact and len(r) > 5 and r[5].strip("—"):
-                    L.append("  - 定稿正例：%s" % r[5])
+            stage_rows = self.manual.protagonist_stage_rows(self.V, k)
+            if stage_rows:
+                for r in stage_rows:
+                    L.append("- **主角声纹·%s**：" % r[0])
+                    L.append("  - 专属词与口癖：%s" % r[2])
+                    L.append("  - 句法：%s" % r[3])
+                    L.append("  - 情绪三档：%s" % r[4])
+                    if not compact and len(r) > 5 and r[5].strip("—"):
+                        L.append("  - 定稿正例：%s" % r[5])
+            elif self.manual.periods and self.manual.protagonist_rows:
+                # 章号早于第一期或落在分期间隙：不回退后期声纹，改为占位提示
+                L.append("- **主角声纹**：〔本章所在期没有分期记录：沿用基础档〕")
         elif p["manual"]:
             r = p["manual"]
             L.append("- **基础档声纹**（手册表二；带章号标记已按本章落实）：")
@@ -303,7 +313,7 @@ class Ctx:
             if line is None:
                 L.append("- **%s**｜账本未收录（细纲附录未见此行；可查卷架构「四 线索账本」）" % cid)
             else:
-                L.append("- **%s**｜账本（卷%s附录）：%s" % (cid, num_to_cn(line[0]), ledger_scoped(line[1], lo, full)))
+                L.append("- **%s**｜账本（卷%s附录）：%s" % (cid, num_to_cn(line[0]), ledger_scoped(line[1], lo, full, self.prefixes)))
             hist, total = [], 0
             for v, n in self.before(lo):
                 ch = self.vols[v].chapters[n]

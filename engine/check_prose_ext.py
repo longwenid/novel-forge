@@ -2,7 +2,7 @@
 """Novel Forge 正文扩展质检（第二层，零模型额度，100% 配置驱动）。
 
 已彻底移除僵硬的 AI 腔禁词黑名单，改由真实文体计量基线（style.metrics）管控文风：
-- 阻塞项（--strict 下非零退出）：书名号/圆括号/直角引号/弯引号不成对、中文旁半角标点、开场即裸日期（若配置开启）。
+- 阻塞项（--strict 下非零退出）：书名号/圆括号/直角引号/弯引号不成对、中文旁半角标点、开场即裸日期/报时（若配置开启，与 ctx.py 同用 detect_time_opening 口径）。
 - 文风与节奏提示项（不机械阻塞，供审稿与校准参考）：均句长/对白占比/「的」「了」/感叹号/省略号偏离校准基线、
   单句超阈值、跨章 8 字级复读疲劳、开头 12 字同型、超长段、感官零命中。
 """
@@ -17,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_loader import load_config  # noqa: E402
+import prose_guards  # noqa: E402
 import style_profiler  # noqa: E402
 
 STOP_SHINGLE = re.compile(r"^[，。！？；：、—…「」『』（）\s]+$")
@@ -36,17 +37,29 @@ def bracket_check(text, short, blocking):
     for opener, closer, name in (("《", "》", "书名号"), ("（", "）", "圆括号"), ("「", "」", "直角引号"), ("‘", "’", "弯单引号")):
         if text.count(opener) != text.count(closer):
             blocking.append("%s：%s不成对（%d／%d）" % (short, name, text.count(opener), text.count(closer)))
-    in_quote = False
+    # 弯双引号跨段配对状态机（carry 计数，所选规则如下，语义歧义处取宽容侧以保证行为可解释）：
+    # - carry 为全文累计未闭合 “ 数，carry > 0 视为延续状态（上一段对白未收口）；
+    # - 延续状态下段首装饰性 “（多段对白每段重开引号的排版习惯）不计新开，仅扣除；
+    # - 段首装饰性 ”：延续状态下随 carry 自然归零闭合；非延续状态视为段界挪动的装饰性收尾，
+    #   扣除后不判多闭——跨段对白（如「“先生，您曾说——／“路要自己走。”／”这句话我记了十年。」）
+    #   不再误报多闭；段中不成对的 ” 仍会计入文末 carry<0 的多闭结论；
+    # - 全文结束 carry > 0 报未闭合；carry < 0 报多闭（并给出首个失衡段位）。
+    carry = 0
+    first_neg = 0
     paras_q = [x for x in text.split("\n") if x.strip()]
-    for i, para in enumerate(paras_q):
+    for i, para in enumerate(paras_q, 1):
         o, c = para.count("“"), para.count("”")
-        if in_quote and para.startswith("“"):
+        if carry > 0 and para.startswith("“"):
             o -= 1
-        if c > o + (1 if in_quote else 0):
-            blocking.append("%s 第 %d 段：弯引号多闭" % (short, i + 1))
-        in_quote = (o + (1 if in_quote else 0)) > c
-    if in_quote:
-        blocking.append("%s：全文结束仍有未闭合弯引号" % short)
+        elif carry <= 0 and para.startswith("”"):
+            c -= 1
+        carry += o - c
+        if carry < 0 and not first_neg:
+            first_neg = i
+    if carry > 0:
+        blocking.append("%s：全文结束仍有未闭合弯引号（%d 个未配对）" % (short, carry))
+    elif carry < 0:
+        blocking.append("%s：弯引号多闭（第 %d 段起净多 %d 个收口）" % (short, first_neg, -carry))
 
 
 def halfwidth_check(text, short, blocking):
@@ -88,9 +101,12 @@ def analyze(paths, cfg):
             tic_hits.sort(key=lambda x: -x[1])
             warnings.append("%s：单章高频口头禅/水词 %s" % (short, "、".join("「%s」×%d" % kv for kv in tic_hits[:6])))
 
-        first_line = body.split("\n", 1)[0].strip() if body else ""
-        if forbid_date and re.match(r"^[〇零一二三四五六七八九十0-9]{1,6}月|^[〇零一二三四五六七八九十0-9]{1,8}年|^\d{4}-", first_line):
-            blocking.append("%s：开场即日期「%s…」——时间应融进叙事" % (short, first_line[:16]))
+        # 开场即裸日期/报时：复用 prose_guards.detect_time_opening 判定（只拦真报时/裸日期，
+        # 与 ctx.py 同一开关同一口径），不再用自造宽正则误伤「十年之后」「十二月的风」类自然叙事开场。
+        if forbid_date:
+            t_hit = prose_guards.detect_time_opening(t.split("\n"))
+            if t_hit:
+                blocking.append("%s：开场即日期/报时「%s…」——时间应融进叙事" % (short, t_hit["snippet"]))
 
         # 真实文体计量与基线漂移体检
         m = style_profiler.measure_text(t, cfg)
@@ -100,7 +116,7 @@ def analyze(paths, cfg):
 
         paras = [x.strip() for x in body.split("\n") if x.strip()]
         longs = [len(x) for x in paras if len(x) > max_para]
-        dia = sum(len(mm.group(1)) for x in paras for mm in re.finditer(r"“([^“”]*)”", x))
+        dia = sum(len(mm.group(1)) for x in paras for mm in prose_guards.DIALOG_RE.finditer(x))
         total = len(body)
         senses = {k: sum(body.count(w) for w in ws) for k, ws in senses_cfg.items()}
         missing = [k for k, v in senses.items() if v == 0]

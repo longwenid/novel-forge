@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apply_fixes import is_readonly_authority  # noqa: E402
 from config_loader import load_config, num_to_cn  # noqa: E402
 from ctx_lib import CHAPTER, Arch  # noqa: E402
 
@@ -99,8 +100,10 @@ def main():
             errors.append("第%d幕章号应为 %d—%d 连续，实际 %s" % (m, lo, hi, found))
     lines = text.split("\n")
     starts = [(i, int(CHAPTER.match(l).group(1)), CHAPTER.match(l).group(2)) for i, l in enumerate(lines) if CHAPTER.match(l)]
-    if [c for _, c, _ in starts] != list(range(1, total_ch + 1)):
-        errors.append("合并稿章号应为 1—%d 连续，实际共 %d 章" % (total_ch, len(starts)))
+    # 期望章号以本卷首章号（幕表起点）起算，兼容跨卷连续编号书籍（如卷二为 821—1000）
+    want = list(range(act_defs[0][1], total_ch + 1)) if act_defs else list(range(1, total_ch + 1))
+    if [c for _, c, _ in starts] != want:
+        errors.append("合并稿章号应为 %d—%d 连续，实际共 %d 章" % (want[0] if want else 1, total_ch, len(starts)))
 
     warns, lengths = [], []
     for i, num, title in starts:
@@ -130,6 +133,8 @@ def main():
         out_path = Path(a.out) if a.out else cfg.volume_outline_path(n)
         if not out_path.is_absolute():
             out_path = cfg.root / out_path
+        if is_readonly_authority(cfg, out_path):  # --out 不得直写权威只读文件
+            sys.exit("拒绝写出：%s 命中权威只读红线（总纲/串联总表/口径裁定/参照包），请改用其他 --out 路径" % cfg.rel_posix(out_path))
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(text, encoding="utf-8", newline="\n")
         notes_path = base / "整合素材_撰写备注.md"

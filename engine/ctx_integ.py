@@ -106,6 +106,18 @@ def compress(ns):
     return "、".join(res)
 
 
+def compress_ch(ns):
+    """compress 的 ch 前缀版：[5,6,7,12] → ch5—ch7、ch12（带 ch 记法，upto_k 才能防剧透截断）。"""
+    ns, res, i = sorted(set(int(x) for x in ns)), [], 0
+    while i < len(ns):
+        j = i
+        while j + 1 < len(ns) and ns[j + 1] == ns[j] + 1:
+            j += 1
+        res.append("ch%d—ch%d" % (ns[i], ns[j]) if j - i >= 2 else "、".join("ch%d" % x for x in ns[i:j + 1]))
+        i = j + 1
+    return "、".join(res)
+
+
 def cell(row, i):
     return row[i].strip() if i < len(row) else ""
 
@@ -210,16 +222,16 @@ def appendix_a(cfg, arch, chapters):
             m0 = re.search(r"\d+", arch_ch)
             first = "ch%d" % pres[0] if pres else ("ch" + m0.group(0) if m0 else "—")
             if key == "3.3":
-                trace = "；".join(x for x in (pick(r, cm, "trace"), "在场章 %s" % (compress(pres) or "—")) if x)
+                trace = "；".join(x for x in (pick(r, cm, "trace"), "在场章 %s" % (compress_ch(pres) or "—")) if x)
                 v1, v2 = pick(r, cm, "voice"), pick(r, cm, "want")
                 voice = v1 if v1 == v2 else "；".join(x for x in (v1, v2) if x)
                 vals = [r[0], pick(r, cm, "id"), first, trace, voice, src]
             elif key == "3.1":
-                trace = "；".join(x for x in ("在场章 %s" % (compress(pres) or "—"), "架构出场章：%s" % (arch_ch or "—")) if x)
+                trace = "；".join(x for x in ("在场章 %s" % (compress_ch(pres) or "—"), "架构出场章：%s" % (arch_ch or "—")) if x)
                 know = pick(r, cm, "know")
                 vals = [r[0], pick(r, cm, "where", "id"), first, "；".join(x for x in (trace, "所知边界：%s" % know if know else "") if x), pick(r, cm, "voice"), src]
             else:
-                trace = "；".join(x for x in ("在场章 %s" % (compress(pres) or "—"), "架构出场章：%s" % (arch_ch or "—")) if x)
+                trace = "；".join(x for x in ("在场章 %s" % (compress_ch(pres) or "—"), "架构出场章：%s" % (arch_ch or "—")) if x)
                 use, _, desire = pick(r, cm, "trace", "id").partition("欲望：")
                 ban = pick(r, cm, "ban")
                 vals = [

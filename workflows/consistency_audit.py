@@ -148,20 +148,23 @@ tracker.set_phase(3, "3. 独立核实高风险项", role="Audit-Verifier", model
 to_verify = [f for f in candidates if f["repairable"] or f["severity"] == "high"]
 VERIFY_SCHEMA = {
     "type": "object",
-    "properties": {"ref": {"type": "string"}, "holds": {"type": "boolean"}, "note": {"type": "string"}},
-    "required": ["ref", "holds", "note"],
+    "properties": {"ref": {"type": "string"}, "holds": {"type": "boolean"}, "repairable": {"type": "boolean"}, "note": {"type": "string"}},
+    "required": ["ref", "holds", "repairable", "note"],
 }
 verdicts = []
 if to_verify:
     verifier = agent(
-        "你是独立核实员（不改文件）。到 where 与 evidence 两处切片核对原文，判断问题是否真实成立、repairable 标注是否准确。",
+        "你是独立核实员（不改文件）。到 where 与 evidence 两处切片核对原文，判断问题是否真实成立、repairable 标注是否准确；"
+        "返回 JSON 必须回填 repairable 字段（你复核后的可修复判断，权威只读材料问题为 false）。",
         role="Audit-Verifier",
         model=verify_model,
     )
     for idx_v, f in enumerate(to_verify):
-        vp_txt = f"核实条目 {f['ref']}：\n" + json.dumps(f, ensure_ascii=False) + "\n返回 {ref, holds, note}。至多 4 次工具调用。"
+        vp_txt = f"核实条目 {f['ref']}：\n" + json.dumps(f, ensure_ascii=False) + "\n返回 {ref, holds, repairable, note}（repairable=你复核后的可修复判断）。至多 4 次工具调用。"
         v = await verifier(vp_txt, schema=VERIFY_SCHEMA)
         verdicts.append(v)
+        if v.get("repairable") is not None:
+            f["repairable"] = bool(v["repairable"])  # 回填核实员对 repairable 的复核结论，供报告与后续落修单采用
         tracker.record_llm_call(
             verify_model,
             wt.estimate_tokens(vp_txt) + 1200 + idx_v * 400,
@@ -171,9 +174,10 @@ if to_verify:
 
 held_refs = {v["ref"] for v in verdicts if v.get("holds")}
 held = [f for f in to_verify if f["ref"] in held_refs]
+rejected = [f for f in to_verify if f["ref"] not in held_refs]  # 核实后未成立条目，留档可回溯
 tracker.state["active_run"]["run_completed"] = 3
-tracker.log_event(f"独立核实：{len(held)}/{len(to_verify)} 条成立", level="ok", phase="独立核实")
-log(f"独立核实：{len(held)}/{len(to_verify)} 条成立（其余 {len(candidates) - len(to_verify)} 条低程度保留标注）")
+tracker.log_event(f"独立核实：{len(held)}/{len(to_verify)} 条成立（未成立 {len(rejected)} 条已留档）", level="ok", phase="独立核实")
+log(f"独立核实：{len(held)}/{len(to_verify)} 条成立（未成立 {len(rejected)} 条留档；其余 {len(candidates) - len(to_verify)} 条低程度保留标注）")
 
 poison_kept, poison_dropped, poison_summary = [], [], "未运行（include_poison=False）"
 if include_poison:
@@ -236,7 +240,7 @@ rep_lines = [
     f"# 《{cfg.book.get('title', '未命名')}》跨卷一致性与雷区体检报告（卷 {vol_spec}）",
     "",
     f"- 机械基线：`{cfg.rel_posix(baseline_path)}`",
-    f"- 一致性候选：{len(candidates)} 条｜核实抽检：{len(to_verify)} 条｜核实成立：{len(held)} 条",
+    f"- 一致性候选：{len(candidates)} 条｜核实抽检：{len(to_verify)} 条｜核实成立：{len(held)} 条｜核实未成立（留档）：{len(rejected)} 条",
     f"- 读者雷区建议稿：{poison_summary}",
     "",
     "## 一、核实成立的一致性问题（待落修单或复签）",
@@ -248,13 +252,21 @@ for f in held:
         f"- **[{f['ref']}]**（{f['volumes']}｜{f['severity']}｜可修={f['repairable']}）{f['where']}：{f['what']}\n"
         f"  - 依据：{f['evidence']}\n  - 核实备注：{note}\n  - 改法：{f['fix_hint']}"
     )
+if rejected:
+    rep_lines += ["", "## 二、经核实未成立（留档，审计可回溯）", ""]
+    for f in rejected:
+        note = verdict_map.get(f["ref"], {}).get("note", "")
+        rep_lines.append(
+            f"- **[{f['ref']}]**（{f['volumes']}｜{f['severity']}）{f['where']}：{f['what']}\n"
+            f"  - 核实结论：未成立｜备注：{note}"
+        )
 low_only = [f for f in candidates if f not in to_verify]
 if low_only:
-    rep_lines += ["", "## 二、低程度观察条目（未逐条核实，按原则⑥留档）", ""]
+    rep_lines += ["", "## 三、低程度观察条目（未逐条核实，按原则⑥留档）", ""]
     for f in low_only:
         rep_lines.append(f"- **[{f['ref']}]**（{f['volumes']}）{f['where']}：{f['what']}")
 if include_poison:
-    rep_lines += ["", "## 三、读者雷区/毒点建议稿（仅供作者拍板，绝不自动改）", ""]
+    rep_lines += ["", "## 四、读者雷区/毒点建议稿（仅供作者拍板，绝不自动改）", ""]
     for f in poison_kept:
         rep_lines.append(f"- **[{f['ref']}]**（{f['volumes']}｜{f['severity']}）{f['where']}：{f['what']}\n  - 依据：{f['evidence']}\n  - 建议：{f['fix_hint']}")
     if poison_dropped:
@@ -265,7 +277,7 @@ audit_path.write_text("\n".join(rep_lines) + "\n", encoding="utf-8", newline="\n
 
 tracker.finish_run(
     "completed",
-    f"卷 {vol_spec} 一致性审计完成：核实成立 {len(held)} 条｜雷区建议 {len(poison_kept)} 条",
+    f"卷 {vol_spec} 一致性审计完成：核实成立 {len(held)} 条｜未成立留档 {len(rejected)} 条｜雷区建议 {len(poison_kept)} 条",
 )
 print(json.dumps({
     "volumes": vol_spec,

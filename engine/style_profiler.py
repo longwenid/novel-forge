@@ -11,20 +11,24 @@ import glob as _glob
 import io
 import json
 import re
+import shutil
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_loader import CONFIG_FILENAME, load_config  # noqa: E402
+import prose_guards  # noqa: E402
 
 SENT_RE = re.compile(r"[^。！？…；\n]+[。！？…；]?")
-DIALOG_RE = re.compile(r"“([^“”]{1,500})”")
+DIALOG_RE = prose_guards.DIALOG_RE  # 对白统计统一口径（弯+直引号都计，与 check_prose 等共用同一正则）
 CLEAN_RE = re.compile(r"[，。！？；：、—…「」『』（）“”\"'\s\u3000]")
 
 
 def _body_paras(text):
-    return [l.strip() for l in text.replace("\r\n", "\n").split("\n") if l.strip() and not l.startswith(("#", ">", "<!--"))]
+    # 先剥离章末 END_STATE 终态块，避免作者回执行混入文体计量样本
+    return [l.strip() for l in prose_guards.strip_end_state_lines(text.replace("\r\n", "\n").split("\n")) if l.strip() and not l.startswith(("#", ">", "<!--"))]
 
 
 def measure_text(text, cfg):
@@ -66,8 +70,10 @@ def measure_text(text, cfg):
     le_per_1k = round(non_ws.count("了") * scale, 1)
     exclam_per_1k = round(non_ws.count("！") * scale, 1)
     quest_per_1k = round(non_ws.count("？") * scale, 1)
-    ellipsis_per_1k = round((non_ws.count("……") + non_ws.count("…") / 2.0) * scale, 1)
-    dash_per_1k = round((non_ws.count("——") + non_ws.count("—") / 2.0) * scale, 1)
+    # 省略号/破折号按单字符计数再折半：……/—— 各由两个相同字符构成，
+    # 旧式 count("……")+count("…")/2 会把成组省略号翻倍双计（count("…") 已全数过一遍）
+    ellipsis_per_1k = round(non_ws.count("…") / 2.0 * scale, 1)
+    dash_per_1k = round(non_ws.count("—") / 2.0 * scale, 1)
 
     senses_cfg = cfg.style.get("senses") or {}
     senses = {k: round(sum(non_ws.count(w) for w in ws) * scale, 1) for k, ws in senses_cfg.items()}
@@ -248,6 +254,16 @@ def main():
         cal = derive_calibrated_metrics(agg, per_file)
         applied, card_path = False, ""
         if a.apply and cfg.config_path.exists():
+            # 写盘前先备份现有 novel.config.json 到 backups_dir（文件名带时间戳后缀，重名序号递增，不覆盖）
+            backup_dir = cfg.path("backups_dir")
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            backup_path = backup_dir / ("%s.%s" % (cfg.config_path.name, stamp))
+            seq = 1
+            while backup_path.exists():
+                backup_path = backup_dir / ("%s.%s.%02d" % (cfg.config_path.name, stamp, seq))
+                seq += 1
+            shutil.copyfile(cfg.config_path, backup_path)
             raw = json.loads(cfg.config_path.read_text(encoding="utf-8"))
             raw.setdefault("style", {})["metrics"] = cal
             cfg.config_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

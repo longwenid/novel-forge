@@ -189,12 +189,20 @@ if do_outline_qc:
             s1_sections.append((f"check_arch_series v{v}", rc_as, out_as))
             if rc_a != 0:
                 s1_errors.append(f"卷{v} 架构体例未过")
+            if rc_as != 0:
+                s1_errors.append(f"卷{v} 架构全书对表（check_arch_series）未过")
 
     rc_oqc, out_oqc = run_py(engine / "check_outline_qc.py", ["--project", str(project_root), "--volume"] + [str(v) for v in vol_list], project_root)
     rc_tri, out_tri = run_py(engine / "check_outline_triage.py", ["--project", str(project_root), "--volume"] + [str(v) for v in vol_list], project_root)
     rc_ser, out_ser = run_py(engine / "check_series.py", ["--project", str(project_root)], project_root)
     tracker.record_zero_op(3)
     s1_sections += [("check_outline_qc", rc_oqc, out_oqc), ("check_outline_triage", rc_tri, out_tri), ("check_series", rc_ser, out_ser)]
+    if rc_oqc != 0:
+        s1_errors.append("卷纲结构层质检（check_outline_qc）未过")
+    if rc_tri != 0:
+        s1_errors.append("结构层分诊（check_outline_triage）未过")
+    if rc_ser != 0:
+        s1_errors.append("全书连贯性核对（check_series）未过")
 
     s1_rep = reports_dir / "stage1-outline-qc.md"
     s1_rep.write_text(
@@ -249,6 +257,8 @@ if do_detail_qc:
             s2_sections.append((f"ctx audit v{v}", rc_aud, out_aud))
             if rc_fid != 0:
                 s2_errors.append(f"卷{v} 细纲体例核对未过")
+            if rc_aud != 0:
+                s2_errors.append(f"卷{v} 细纲审计（ctx audit）未过")
         else:
             s2_errors.append(f"卷{v} 缺失细纲文件：{cfg.rel_posix(ol_p)}")
 
@@ -319,6 +329,8 @@ if do_write_prose:
             if rc != 0:
                 log(f"卷{vcn} ch{ch} 章包失败：{out_p}")
                 tracker.update_chapter(v, ch, status="warning", gate="章包失败")
+                # 计入失败账：否则 failed 列表看不到该章，发布预门会误判全绿
+                v_rows.append(dict(ch=ch, chars=0, gate="章包失败", verdict="跳过", findings=0, path=""))
                 continue
             if writer is None or in_batch >= cur_batch_limit or is_climax:
                 if writer is not None:
@@ -486,13 +498,14 @@ snap_out = ""
 if do_final_qc:
     phase("4. 完本后全书机械质检（连贯性 + 规模病 + 全卷连续性与守卫 + 单章微创自愈，0 Token）")
     tracker.set_phase(4, "4. 完本机械质检", role="Python 终检引擎", model="0-token")
-    _, ser_end = run_py(engine / "check_series.py", ["--project", str(project_root)], project_root)
-    _, scale_end = run_py(engine / "check_book_scale.py", ["--project", str(project_root), "--volumes", vol_spec], project_root)
+    rc_ser_end, ser_end = run_py(engine / "check_series.py", ["--project", str(project_root)], project_root)
+    rc_scale_end, scale_end = run_py(engine / "check_book_scale.py", ["--project", str(project_root), "--volumes", vol_spec], project_root)
     tracker.record_zero_op(2)
     cont_reports = []
     for v in vol_list:
         o = Outline(v, cfg)
-        hi_v = max(o.chapters) if (o.ok and o.chapters) else cfg.chapters_for_volume(v)
+        # 末章号语义与 Stage3 的 to_ch 一致取绝对章号：跨卷连续编号时 volume_chapter_range 返回的 hi 即本卷绝对末章号
+        hi_v = max(o.chapters) if (o.ok and o.chapters) else cfg.volume_chapter_range(v)[1]
         _, c_out = run_py(
             engine / "check_prose_continuity.py",
             ["--project", str(project_root), "--volume", str(v), "--from", "1", "--to", str(hi_v), "--json"],
@@ -519,11 +532,34 @@ if do_final_qc:
     # Stage 4 自愈闭环：若存在可微创修复的单章机械阻塞项，自动派写手做 edit_file 定向修复（最多 2 轮）
     if auto_repair_final and not final_qc_res.get("qc_passed"):
         import re as _re
+
+        def gate_ch(vv_k, cc_k, pf_k):
+            # 与 Stage 3 逐章门禁同参（ctx check --ext --strict --json），顺带统计正文字数供状态机落账
+            tracker.record_zero_op(1)
+            rc_g, raw_g = run_py(
+                engine / "ctx.py",
+                ["--project", str(project_root), "check", "--volume", str(vv_k), "--chapter", str(cc_k),
+                 "--file", str(pf_k), "--ext", "--strict", "--json"],
+                project_root,
+            )
+            try:
+                d_ = json.loads(raw_g)
+            except Exception:
+                d_ = {"ok": rc_g == 0, "prose_summary": raw_g, "supp_issues": [], "issue_lines": [], "ext_summary": ""}
+            chars_g = len("".join(l.strip() for l in pf_k.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#"))) if pf_k.exists() else 0
+            return rc_g == 0 and bool(d_.get("ok")), chars_g
+
         for rep_round in range(1, 3):
             by_ch = {}
             for blk in final_qc_res.get("blockers") or []:
                 m = _re.match(r"^\[卷([〇零一二三四五六七八九十百千\d]+)\s+ch(\d+)", str(blk))
-                if not m or "MISSING" in blk or "DUPS" in blk:
+                if not m:
+                    continue
+                if "MISSING" in blk:
+                    log(f"自愈无法处理（缺失正文文件，须先补稿，edit_file 无法修复）：{blk}")
+                    continue
+                if "DUPS" in blk:
+                    log(f"自愈无法处理（重复章号文件，须人工清理重名）：{blk}")
                     continue
                 by_ch.setdefault((m.group(1), int(m.group(2))), []).append(blk)
             if not by_ch:
@@ -532,9 +568,19 @@ if do_final_qc:
             for (vcn_k, ch_k), errs_k in list(by_ch.items())[:10]:
                 v_num = next((vv for vv in vol_list if num_to_cn(vv) == vcn_k or str(vv) == vcn_k), None)
                 if v_num is None:
+                    log(f"自愈跳过：卷「{vcn_k}」ch{ch_k} 无法映射到本次处理卷范围（{vol_spec}），请核对卷号")
                     continue
                 pf_k = ctx_prose_review.find_prose_file(cfg, v_num, ch_k)
                 if not pf_k or not pf_k.exists():
+                    log(f"自愈跳过：卷{v_num} ch{ch_k} 找不到正文文件，无法微创修复")
+                    continue
+                g_ok, g_chars = gate_ch(v_num, ch_k, pf_k)
+                if g_ok:
+                    # 正文本身已过门（如「质检未完结」类状态机残档）：0 Token 直接翻正状态，不再派写手烧 Token
+                    heal_stage = "reviewed" if do_review else "gate_passed"
+                    prose_guards.save_chapter_status(cfg, v_num, ch_k, heal_stage, True, g_chars, pf_k)
+                    log(f"卷{v_num} ch{ch_k} 门禁复检已清零，状态机更新为 {heal_stage}（免写手修复）")
+                    repaired_any = True
                     continue
                 err_txt = "\n".join(errs_k)
                 num_ctx = prose_guards.build_numbered_repair_context(pf_k, err_txt, context_radius=3, max_lines=48)
@@ -547,6 +593,14 @@ if do_final_qc:
                 )
                 prose_guards.strip_end_state_from_file(pf_k)
                 tracker.record_llm_call(act_review_model, wt.estimate_tokens(err_txt + ctx_blk) + 1200, 450, volume=v_num, chapter=ch_k)
+                # 修复后重跑该章门禁并同步状态机：否则 publish_release 对 drafted/warning 终态永远再次阻塞，自愈形同虚设
+                g_ok, g_chars = gate_ch(v_num, ch_k, pf_k)
+                heal_stage = ("reviewed" if do_review else "gate_passed") if g_ok else "warning"
+                prose_guards.save_chapter_status(cfg, v_num, ch_k, heal_stage, g_ok, g_chars, pf_k)
+                if g_ok:
+                    log(f"卷{v_num} ch{ch_k} 第 {rep_round} 轮自愈后门禁清零，状态机更新为 {heal_stage}")
+                else:
+                    log(f"卷{v_num} ch{ch_k} 第 {rep_round} 轮自愈后门禁仍残留，状态机记为 warning（该章需人工介入，不再盲目重修）")
                 repaired_any = True
             if not repaired_any:
                 break
@@ -562,6 +616,15 @@ if do_final_qc:
                 final_qc_res = {"qc_passed": rc_fqc == 0, "blocker_count": 0 if rc_fqc == 0 else 1}
             if final_qc_res.get("qc_passed"):
                 break
+    # check_series/check_book_scale 为全书级缺陷，自愈只修单章无法覆盖：退出码非 0 计入 Stage4 阻塞保持硬拦截
+    if rc_ser_end != 0:
+        final_qc_res["qc_passed"] = False
+        final_qc_res["blockers"] = list(final_qc_res.get("blockers") or []) + [f"[check_series] 全书连贯性核对未过（exit={rc_ser_end}），详见 {ser_end[:200]}"]
+    if rc_scale_end != 0:
+        final_qc_res["qc_passed"] = False
+        final_qc_res["blockers"] = list(final_qc_res.get("blockers") or []) + [f"[check_book_scale] 全书规模质检未过（exit={rc_scale_end}），详见 {scale_end[:200]}"]
+    if rc_ser_end != 0 or rc_scale_end != 0:
+        final_qc_res["blocker_count"] = len(final_qc_res.get("blockers") or [])
     if do_snapshot:
         _, snap_out = run_py(engine / "check_series.py", ["--project", str(project_root), "--snapshot"], project_root)
         tracker.record_zero_op(1)
@@ -577,6 +640,9 @@ if do_final_qc:
 # Stage 5: 完本深度质检放行门（必须先于 Stage 6 发布完成并签章，严禁质检未完就发布）
 # ==============================================================================
 deep_qc_signoff = {"ok": skip_deep_qc, "skipped": skip_deep_qc, "status": "skipped" if skip_deep_qc else "not_run", "blockers": []}
+if not skip_deep_qc and not do_deep_qc:
+    # deep_qc=False 且未显式授权跳过：区别于合法跳过，签章保持不通过并给出可诊断条目，避免 blocker_count=0 的『质检未通过』
+    deep_qc_signoff["blockers"].append("深度质检未运行：需设 deep_qc=true 重跑，或显式 skip_deep_qc=true 承担跳过责任")
 if do_deep_qc:
     if (stage3_has_failed or not final_qc_res.get("qc_passed")) and not force_publish:
         deep_qc_signoff = {

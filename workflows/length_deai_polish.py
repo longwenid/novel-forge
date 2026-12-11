@@ -57,12 +57,7 @@ title = str((cfg.book or {}).get("title") or "未命名长篇")
 genre = str((cfg.qc or {}).get("genre") or "通用长篇")
 tone = str((cfg.qc or {}).get("reader_risk_tone") or "克制写实、逻辑自洽")
 
-tracker = wt.WorkshopTracker(
-    cfg,
-    "length_deai_polish",
-    total_stages=3,
-    meta={"volumes": volumes_spec or "all", "min_chars": min_chars, "model": edit_model},
-)
+tracker = wt.WorkshopTracker(cfg, "length_deai_polish")
 
 plan_out = cfg.path("reports_dir") / "qc" / "length-deai-plan.json"
 plan = mqc.build_length_deai_plan(
@@ -72,7 +67,6 @@ plan = mqc.build_length_deai_plan(
     target_buffer=target_buffer,
     out_json=str(plan_out),
 )
-tracker.zero_token_op(f"0-Token 扫描：{plan['short_count']} 短章 / {plan['ai_only_count']} 纯去AI章 / {plan['ai_hit_count']} 处AI句式")
 
 schema = {
     "type": "object",
@@ -110,6 +104,31 @@ for v_key, bucket in sorted(plan["volumes"].items(), key=lambda kv: kv[1]["volum
             "vol_label": v_label,
             "items": a_items[idx:idx + chunk_ai],
         })
+
+# 工坊遥测：按真实 API 注册本次运行（4 阶段进度，run_total=精修子代理分组数）
+plan_vols = sorted(b["volume"] for b in plan["volumes"].values())
+dash_path = tracker.start_run(
+    volume=plan_vols[0] if plan_vols else 1,
+    chapter=0,
+    chapter_title=f"《{title}》短章补齐与去AI精修",
+    ch_range=[plan_vols[0] if plan_vols else 1, plan_vols[-1] if plan_vols else 1],
+    run_total=max(1, len(short_jobs) + len(ai_jobs)),
+    phases=[
+        ("0-Token 扫描与分组", "0-token"),
+        ("短章有机扩写", edit_model),
+        ("长章去AI句式", edit_model),
+        ("0-Token 终检复验", "0-token"),
+    ],
+    active_role="精修编排器",
+    active_model="0-token",
+)
+log(f"工坊看板已就绪：{cfg.rel_posix(dash_path)}")
+tracker.record_zero_op(1)
+tracker.log_event(
+    f"0-Token 扫描：{plan['short_count']} 短章 / {plan['ai_only_count']} 纯去AI章 / {plan['ai_hit_count']} 处AI句式",
+    level="ok",
+    phase="0-Token 扫描",
+)
 
 
 def make_short_worker(j):
@@ -169,39 +188,46 @@ def make_ai_worker(j):
 
 short_results = []
 if short_jobs:
-    tracker.set_stage(1, f"短章有机扩写（{plan['short_count']} 章 / {len(short_jobs)} 组）")
+    tracker.set_phase(2, f"2. 短章有机扩写（{plan['short_count']} 章 / {len(short_jobs)} 组）", role="短章扩写组", model=edit_model)
     phase(f"阶段一：并行扩写 {plan['short_count']} 个短章（共 {len(short_jobs)} 组，并发 {concurrency}）")
     for i in range(0, len(short_jobs), concurrency):
         res = await parallel(short_jobs[i:i + concurrency], make_short_worker)
         short_results.extend(res)
+        tracker.state["active_run"]["run_completed"] = int(tracker.state["active_run"].get("run_completed", 0)) + len(res)
         for r in res:
             log(f"[{r['role']}] 完成 {r['edited_count']} 章：{r['summary']}")
+        tracker.flush(render_html=False)
 else:
-    tracker.set_stage(1, "无低于门槛短章，跳过阶段一")
+    tracker.set_phase(2, "2. 短章有机扩写（无低于门槛短章，跳过）", role="精修编排器", model="0-token")
 
 ai_results = []
 if ai_jobs:
-    tracker.set_stage(2, f"长章精准去AI句式（{plan['ai_only_count']} 章 / {len(ai_jobs)} 组）")
+    tracker.set_phase(3, f"3. 长章精准去AI句式（{plan['ai_only_count']} 章 / {len(ai_jobs)} 组）", role="去AI句式组", model=edit_model)
     phase(f"阶段二：并行清洗 {plan['ai_only_count']} 个长章的 AI 句式（共 {len(ai_jobs)} 组，并发 {concurrency}）")
     for i in range(0, len(ai_jobs), concurrency):
         res = await parallel(ai_jobs[i:i + concurrency], make_ai_worker)
         ai_results.extend(res)
+        tracker.state["active_run"]["run_completed"] = int(tracker.state["active_run"].get("run_completed", 0)) + len(res)
         for r in res:
             log(f"[{r['role']}] 完成 {r['edited_count']} 章：{r['summary']}")
+        tracker.flush(render_html=False)
 else:
-    tracker.set_stage(2, "无长章 AI 句式命中，跳过阶段二")
+    tracker.set_phase(3, "3. 长章精准去AI句式（无长章 AI 句式命中，跳过）", role="精修编排器", model="0-token")
 
-tracker.set_stage(3, "0-Token 终检复验")
+tracker.set_phase(4, "4. 0-Token 终检复验", role="Python 复检引擎", model="0-token")
 after_plan = mqc.build_length_deai_plan(
     cfg,
     volumes=volumes_spec,
     min_chars=min_chars,
     target_buffer=target_buffer,
 )
-tracker.zero_token_op(
-    f"0-Token 复检：剩余短章 {after_plan['short_count']}｜剩余AI句式 {after_plan['ai_hit_count']} 处"
+tracker.record_zero_op(1)
+tracker.log_event(
+    f"0-Token 复检：剩余短章 {after_plan['short_count']}｜剩余AI句式 {after_plan['ai_hit_count']} 处",
+    level="ok" if (after_plan["short_count"] == 0 and after_plan["ai_hit_count"] == 0) else "warn",
+    phase="终检复验",
 )
-tracker.complete(
+tracker.finish_run(
     status="completed" if (after_plan["short_count"] == 0 and after_plan["ai_hit_count"] == 0) else "warning",
     summary=(
         f"短章 {plan['short_count']}→{after_plan['short_count']}｜"

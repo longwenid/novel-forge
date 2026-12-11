@@ -31,6 +31,9 @@ def main():
         print("单分片（h1=%d），无需重排" % len(h1))
         sys.exit(0)
 
+    lead = lines[:h1[0]]  # 首个 h1 之前的前导内容（前言/说明等），保留为产物前言段
+    while lead and not lead[-1].strip():
+        lead.pop()
     segments = [lines[start:(h1[k + 1] if k + 1 < len(h1) else len(lines))] for k, start in enumerate(h1)]
     chapters, notes = [], []
     for k, seg in enumerate(segments):
@@ -42,8 +45,10 @@ def main():
         notes.extend(body[note_i + 1:])
 
     first = re.sub(r"·分片[〇零一二三四五六七八九十\d]+（第[^）]*章）", "", segments[0][0]).strip()
+    # 分片 h1 若为完整标题而自带「（第 X—Y 章）」后缀，先剥掉，防追加后出现双重矛盾区间括号
+    first = re.sub(r"（第\s*\d+(?:\s*[—–-]\s*\d+)?\s*章）\s*$", "", first).strip()
     ns = sorted({int(x) for x in re.findall(r"^### 第\s*(\d+)\s*章", "\n".join(chapters), re.M)})
-    out = [first + ("（第 %d—%d 章）" % (ns[0], ns[-1]) if ns else ""), ""] + chapters + ["", "## 撰写备注"] + notes
+    out = (lead + [""] if lead else []) + [first + ("（第 %d—%d 章）" % (ns[0], ns[-1]) if ns else ""), ""] + chapters + ["", "## 撰写备注"] + notes
 
     tag = a.backup or ("normalize-" + p.stem)
     bak = cfg.path("backups_dir") / tag

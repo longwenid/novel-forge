@@ -18,7 +18,7 @@ class StyleEngine:
         self.G = Doc(cfg.path("style_guide"))
         self.P = Doc(cfg.path("style_profile"))
         self.E = Doc(cfg.path("style_exemplars"))
-        self.F = Doc(cfg.path("style_fingerprint"))
+        # 文风指纹卡（style_fingerprint）仅由 style_profiler.py 产出供人工比对，章包零消费，不再装载
         self.Y = y_blocks(self.G.section_optional(2, "语域与用词")) if self.G.exists else {}
         self.missing = []
 

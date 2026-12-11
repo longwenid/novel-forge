@@ -203,67 +203,122 @@ def _is_project_workflow_transcript(first_content: str, path_needles: list, proj
     return False
 
 
+_TR_SCAN_CACHE = {}  # (path, needles, proj_name) -> {"mtime","size","offset","ours","usage"}：transcript 增量解析缓存
+_DIR_LISTING_CACHE = {}  # brain 目录路径 -> {"dir_mtime","dirs"}：目录级 mtime 无变化直接短路复用上次列表
+
+
 def _read_transcript_usage(tr_path: Path, path_needles: list, proj_name: str):
-    """读取单个 transcript.jsonl 的真实 Token 账单；非本项目子 Agent 返回 None。"""
+    """读取单个 transcript.jsonl 的真实 Token 账单（增量缓存版）；非本项目子 Agent 返回 None。"""
     try:
-        with tr_path.open("r", encoding="utf-8", errors="replace") as f:
-            first_line = f.readline()
-            if not first_line:
-                return None
-            o0 = json.loads(first_line)
-            c0 = str(o0.get("content", ""))
-            if not _is_project_workflow_transcript(c0, path_needles, proj_name):
-                return None
-            in_tok = 0
-            cache_tok = 0
-            out_tok = 0
-            calls = 0
-            tier_usage = {}
-            first_ts = o0.get("created_at") or ""
-            for line in f:
-                if '"input_tokens"' not in line and '"output_tokens"' not in line:
-                    continue
-                try:
-                    o = json.loads(line)
-                except Exception:
-                    continue
-                if "input_tokens" not in o and "output_tokens" not in o:
-                    continue
-                i_t = int(o.get("input_tokens") or 0)
-                c_t = int(o.get("cache_read_tokens") or 0)
-                o_t = int(o.get("output_tokens") or 0)
-                t_name = normalize_tier(o.get("model") or "inherit")
-                if t_name == "zero_token":
-                    t_name = "inherit"
-                in_tok += i_t
-                cache_tok += c_t
-                out_tok += o_t
-                calls += 1
-                tu = tier_usage.setdefault(t_name, {"calls": 0, "input": 0, "cache_read": 0, "output": 0, "tokens": 0})
-                tu["calls"] += 1
-                tu["input"] += i_t
-                tu["cache_read"] += c_t
-                tu["output"] += o_t
-                tu["tokens"] += i_t + o_t
-            if calls == 0:
-                return None
-            return {
-                "cid": tr_path.parent.parent.parent.name,
-                "mtime": tr_path.stat().st_mtime,
-                "created_at": first_ts,
-                "calls": calls,
-                "input": in_tok,
-                "cache_read": cache_tok,
-                "output": out_tok,
-                "tokens": in_tok + out_tok,
-                "tiers": tier_usage,
-            }
-    except Exception:
+        st_stat = tr_path.stat()
+    except OSError:
         return None
+    return _read_transcript_usage_cached(tr_path, st_stat, path_needles, proj_name)
+
+
+def _accumulate_transcript_usage(acc: dict, lines: list):
+    """把一批 transcript 记录行的 Token 账单累加进 acc（与原全量解析同口径）。"""
+    for raw in lines:
+        if b'"input_tokens"' not in raw and b'"output_tokens"' not in raw:
+            continue
+        try:
+            o = json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+        if "input_tokens" not in o and "output_tokens" not in o:
+            continue
+        i_t = int(o.get("input_tokens") or 0)
+        c_t = int(o.get("cache_read_tokens") or 0)
+        o_t = int(o.get("output_tokens") or 0)
+        t_name = normalize_tier(o.get("model") or "inherit")
+        if t_name == "zero_token":
+            t_name = "inherit"
+        acc["input"] += i_t
+        acc["cache_read"] += c_t
+        acc["output"] += o_t
+        acc["calls"] += 1
+        acc["tokens"] = acc["input"] + acc["output"]
+        tu = acc["tiers"].setdefault(t_name, {"calls": 0, "input": 0, "cache_read": 0, "output": 0, "tokens": 0})
+        tu["calls"] += 1
+        tu["input"] += i_t
+        tu["cache_read"] += c_t
+        tu["output"] += o_t
+        tu["tokens"] += i_t + o_t
+
+
+def _copy_usage_snapshot(acc: dict, mtime: float):
+    """返回缓存账单的浅拷贝（tiers 逐层拷贝），避免调用方意外改写缓存。"""
+    return {**acc, "mtime": mtime, "tiers": {k: dict(v) for k, v in acc["tiers"].items()}}
+
+
+def _read_transcript_usage_cached(tr_path: Path, st_stat, path_needles: list, proj_name: str):
+    """增量解析 transcript.jsonl：记录 (mtime, size, 已读 offset)，未变直接复用缓存，新增字节只追加解析。"""
+    key = (str(tr_path), tuple(path_needles), proj_name)
+    size = int(st_stat.st_size)
+    mtime = float(st_stat.st_mtime)
+    cached = _TR_SCAN_CACHE.get(key)
+    if cached is not None and cached["mtime"] == mtime and cached["size"] == size:
+        # (mtime, size) 均未变化：跳过全文重读，直接复用上次解析结果
+        u = cached.get("usage")
+        if u is None or not u.get("calls"):
+            return None
+        return _copy_usage_snapshot(u, mtime)
+    if cached is not None and cached.get("ours") is False:
+        # 首行已判定非本项目 transcript（首行内容固定）：文件增长也无需重读
+        cached.update({"mtime": mtime, "size": size, "offset": size})
+        return None
+
+    acc = None
+    offset = 0
+    ours = False
+    if cached is not None and cached.get("ours") and size >= cached.get("offset", 0) > 0:
+        # 只追加解析新增字节（文件被截断/轮转导致 size < offset 时回退全量重建）
+        acc = cached.get("usage")
+        offset = int(cached.get("offset", 0))
+        ours = True
+    try:
+        with tr_path.open("rb") as f:
+            if acc is None:
+                first_line = f.readline()
+                if not first_line:
+                    _TR_SCAN_CACHE[key] = {"mtime": mtime, "size": size, "offset": size, "ours": False, "usage": None}
+                    return None
+                try:
+                    o0 = json.loads(first_line.decode("utf-8", errors="replace"))
+                except Exception:
+                    o0 = {}
+                if not _is_project_workflow_transcript(str(o0.get("content", "")), path_needles, proj_name):
+                    _TR_SCAN_CACHE[key] = {"mtime": mtime, "size": size, "offset": size, "ours": False, "usage": None}
+                    return None
+                acc = {
+                    "cid": tr_path.parent.parent.parent.name,
+                    "mtime": mtime,
+                    "created_at": o0.get("created_at") or "",
+                    "calls": 0, "input": 0, "cache_read": 0, "output": 0, "tokens": 0,
+                    "tiers": {},
+                }
+                ours = True
+            else:
+                f.seek(offset)
+            pos0 = f.tell()
+            data = f.read()
+    except OSError:
+        if acc is not None:
+            return _copy_usage_snapshot(acc, mtime)
+        return None
+    if not data.endswith(b"\n"):
+        nl = data.rfind(b"\n")
+        data = data[:nl + 1] if nl >= 0 else b""  # 尾行不完整：本次不消费，留待下次追加解析
+    if data:
+        _accumulate_transcript_usage(acc, data.split(b"\n")[:-1])
+    _TR_SCAN_CACHE[key] = {"mtime": mtime, "size": size, "offset": pos0 + len(data), "ours": ours, "usage": acc if ours else None}
+    if not ours or acc["calls"] == 0:
+        return None
+    return _copy_usage_snapshot(acc, mtime)
 
 
 def scan_project_transcripts(cfg: BookConfig, min_mtime: float = 0.0, brain_dir: Path = None) -> list:
-    """扫描 Antigravity brain 目录中属于本项目的子 Agent 真实 Token 消耗。"""
+    """扫描 Antigravity brain 目录中属于本项目的子 Agent 真实 Token 消耗（目录 mtime 短路 + 单文件增量解析）。"""
     bdir = brain_dir or _find_antigravity_brain_dir()
     if not bdir or not bdir.is_dir():
         return []
@@ -272,12 +327,17 @@ def scan_project_transcripts(cfg: BookConfig, min_mtime: float = 0.0, brain_dir:
         return []
     out = []
     try:
-        entries = list(bdir.iterdir())
+        dkey = str(bdir)
+        dir_mtime = bdir.stat().st_mtime
+        snap = _DIR_LISTING_CACHE.get(dkey)
+        if snap is not None and snap.get("dir_mtime") == dir_mtime:
+            entries = snap["dirs"]  # 目录 mtime 无变化：复用上次会话目录列表，省去 iterdir + 逐项 is_dir
+        else:
+            entries = [d for d in bdir.iterdir() if d.is_dir()]
+            _DIR_LISTING_CACHE[dkey] = {"dir_mtime": dir_mtime, "dirs": entries}
     except OSError:
         return []
     for d in entries:
-        if not d.is_dir():
-            continue
         tr = d / ".system_generated" / "logs" / "transcript.jsonl"
         try:
             st_stat = tr.stat()
@@ -285,7 +345,7 @@ def scan_project_transcripts(cfg: BookConfig, min_mtime: float = 0.0, brain_dir:
             continue
         if min_mtime > 0.0 and st_stat.st_mtime < min_mtime:
             continue
-        u = _read_transcript_usage(tr, path_needles, proj_name)
+        u = _read_transcript_usage_cached(tr, st_stat, path_needles, proj_name)
         if u is not None:
             out.append(u)
     return out
@@ -367,35 +427,37 @@ def _default_state(project_root=""):
 
 
 def atomic_replace_text(path: Path, text: str, retries: int = 8):
-    """Windows/POSIX 并发安全的原子写盘（MCP 实时轮询并发读句柄时自动短暂退避重试，绝不击穿主工作流）。"""
+    """Windows/POSIX 并发安全的原子写盘（MCP 实时轮询并发读句柄时自动短暂退避重试，绝不击穿主工作流）。
+
+    替换彻底失败时绝不退化为原地 "w" 截断覆写（非原子窗口会让并发读者看到空/半截 JSON）：
+    保留 .tmp 中的完整副本供 _read_existing_state 恢复，stderr 告警后返回 False。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{time.monotonic_ns() % 1000000}.tmp")
     try:
         with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
-        for attempt in range(max(1, retries)):
-            try:
-                os.replace(tmp, path)
-                return True
-            except PermissionError:
-                if attempt + 1 < retries:
-                    time.sleep(0.015 * (attempt + 1))
-                else:
-                    # 最终退回原地覆写（共享读句柄下 Windows 允许覆盖打开或容忍本次瞬时丢帧，绝不炸停工作流）
-                    try:
-                        with io.open(path, "w", encoding="utf-8", newline="\n") as f:
-                            f.write(text)
-                        return True
-                    except OSError:
-                        return False
-            except OSError:
-                return False
-    finally:
+    except OSError:
+        # tmp 本身写失败：清理残缺临时文件后原样抛出，主文件不受任何影响
         try:
-            if tmp.exists():
-                tmp.unlink()
+            tmp.unlink()
         except OSError:
             pass
+        raise
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(tmp, path)
+            return True
+        except PermissionError:
+            if attempt + 1 < retries:
+                time.sleep(0.015 * (attempt + 1))
+        except OSError:
+            break
+    # 最终失败：绝不删 tmp（内含唯一完整副本），绝不原地截断覆写旧文件
+    try:
+        print(f"[workshop_telemetry] 原子替换失败（目标长期被占用），完整副本已保留于：{tmp}", file=sys.stderr)
+    except Exception:
+        pass
     return False
 
 
@@ -404,11 +466,141 @@ def _atomic_write_json(path: Path, data: dict):
     atomic_replace_text(path, text)
 
 
+try:
+    import msvcrt  # Windows 文件范围锁
+except ImportError:
+    msvcrt = None
+try:
+    import fcntl  # POSIX 文件锁
+except ImportError:
+    fcntl = None
+
+
+class _StateWriteLock:
+    """workshop-state.json 跨进程写锁：保护「重读-合并-写」窗口（msvcrt.locking / fcntl.flock，超时降级为无锁继续，绝不阻断工作流）。"""
+
+    def __init__(self, state_file: Path, timeout: float = 5.0):
+        self.lock_path = state_file.with_name(state_file.name + ".lock")
+        self.timeout = max(0.0, float(timeout))
+        self._fh = None
+
+    def __enter__(self):
+        try:
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            self._fh = io.open(self.lock_path, "a+b")
+            self._fh.seek(0)
+            deadline = time.time() + self.timeout
+            while True:
+                try:
+                    if msvcrt is not None:
+                        msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    elif fcntl is not None:
+                        fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break  # 成功拿到锁
+                except OSError:
+                    if time.time() >= deadline:
+                        break  # 超时降级：放弃锁继续（写盘本身仍是原子的，最坏退化为后写覆盖语义）
+                    time.sleep(0.02)
+        except Exception:
+            self._fh = None  # 锁文件不可用：降级为无锁
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if self._fh is not None:
+                try:
+                    self._fh.seek(0)
+                    if msvcrt is not None:
+                        msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    elif fcntl is not None:
+                        fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                self._fh.close()
+        except Exception:
+            pass
+        self._fh = None
+        return False
+
+
+# 累加型 token 计数键：flush 键级合并时按「磁盘值 + 本会话增量」加法合并，保证并发会话双方增量都不丢
+_ADDITIVE_TOKEN_KEYS = {
+    "cumulative_input", "cumulative_cache_read", "cumulative_output", "cumulative_total",
+    "cache_hits", "cache_misses", "zero_token_ops", "explicit_baseline_total",
+    "tracked_chapters_total",
+}
+
+
+def _replace_chapter_obj(st: dict, volume: int, chapter: int, cobj: dict) -> None:
+    """把合并后的单章对象写回 state 卷章结构（找不到对应卷/章时静默跳过）。"""
+    for vobj in st.get("volumes") or []:
+        if int(vobj.get("volume", 0)) == int(volume):
+            for i, c in enumerate(vobj.get("chapters") or []):
+                if int(c.get("ch", 0)) == int(chapter):
+                    vobj["chapters"][i] = cobj
+                    return
+
+
+def _recompute_volume_aggregates(st: dict) -> None:
+    """按合并后的章状态重算卷/书聚合（统计口径与 update_chapter 一致）。"""
+    b_plan = b_comp = b_chars = 0
+    for vobj in st.get("volumes") or []:
+        chs = vobj.get("chapters") or []
+        v_comp = sum(1 for x in chs if x.get("status") in ("done", "warning"))
+        v_chars = sum(int(x.get("chars", 0)) for x in chs if x.get("status") in ("done", "warning"))
+        vobj["completed"] = v_comp
+        vobj["chars"] = v_chars
+        planned = int(vobj.get("planned", 0)) or max(1, len(chs))
+        vobj["progress_pct"] = round((v_comp / planned * 100.0) if planned else 0.0, 1)
+        b_plan += planned
+        b_comp += v_comp
+        b_chars += v_chars
+    book = st.get("book")
+    if isinstance(book, dict):
+        book["planned_chapters"] = b_plan
+        book["completed_chapters"] = b_comp
+        book["total_chars"] = b_chars
+        book["overall_progress_pct"] = round((b_comp / b_plan * 100.0) if b_plan else 0.0, 1)
+
+
+def _merge_tiers_additive(mem_tiers: dict, disk_tiers: dict, base_tiers: dict) -> dict:
+    """tiers 加法合并：每层每数值字段 = 磁盘值 + (内存 − 构造基线)；内存倒退的字段以磁盘为准。"""
+    out = copy.deepcopy(disk_tiers) if isinstance(disk_tiers, dict) else {}
+    for tk, tv in (mem_tiers or {}).items():
+        td = out.setdefault(tk, {"label": (tv or {}).get("label", tk), "ops": 0, "calls": 0, "input": 0, "cache_read": 0, "output": 0, "tokens": 0})
+        bv = (base_tiers or {}).get(tk) or {}
+        for f in ("ops", "calls", "input", "cache_read", "output", "tokens"):
+            delta = int(tv.get(f, 0) or 0) - int(bv.get(f, 0) or 0)
+            if delta > 0:
+                td[f] = int(td.get(f, 0) or 0) + delta
+        td.setdefault("label", (tv or {}).get("label", tk))
+    return out
+
+
+def _merge_chapter_history(mem_hist: list, disk_hist: list) -> list:
+    """chapter_history 按 key（v-c）合并：同 key 内存为准，双方各自追踪的章目都保留（最多保留最新 60 条）。"""
+    merged = [copy.deepcopy(h) for h in (disk_hist or [])]
+    idx = {h.get("key"): i for i, h in enumerate(merged)}
+    for h in (mem_hist or []):
+        i = idx.get(h.get("key"))
+        if i is None:
+            merged.append(copy.deepcopy(h))
+            idx[h.get("key")] = len(merged) - 1
+        else:
+            merged[i] = copy.deepcopy(h)
+    return merged[-MAX_CHAPTER_HISTORY:]
+
+
 def _count_prose_chars(fp: Path):
     try:
-        lines = fp.read_text(encoding="utf-8").splitlines()
+        return _count_prose_chars_text(fp.read_text(encoding="utf-8"))
     except Exception:
         return 0
+
+
+def _count_prose_chars_text(text: str):
+    """从已读取的正文文本统计净字数（与 _count_prose_chars 同口径，供单次读文复用派生，避免每章重复读盘）。"""
+    lines = text.splitlines()
     return len("".join(ln.strip() for ln in lines if ln.strip() and not ln.startswith("#")))
 
 
@@ -447,14 +639,29 @@ def server_meta_path_for(cfg: BookConfig) -> Path:
 
 
 def _read_existing_state(path: Path):
-    if not path.exists():
-        return None
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("schema_version") == SCHEMA_VERSION:
+                return data
+        except Exception:
+            pass
+    # 主文件缺失或半截损坏时：尝试从原子写残留的同名 .tmp 完整副本恢复（schema 合法才采用），避免整个 token 账本静默清零
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data.get("schema_version") == SCHEMA_VERSION:
-            return data
-    except Exception:
-        pass
+        cands = sorted(path.parent.glob(path.name + ".*.tmp"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        cands = []
+    for cand in cands[:3]:
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("schema_version") == SCHEMA_VERSION:
+                try:
+                    print(f"[workshop_telemetry] 主状态文件缺失/损坏，已从临时副本恢复：{cand.name}", file=sys.stderr)
+                except Exception:
+                    pass
+                return data
+        except Exception:
+            continue
     return None
 
 
@@ -483,6 +690,7 @@ def scan_project_state(cfg: BookConfig, existing: dict = None) -> dict:
     rpack_sizes = []
 
     prose_dir_cache = {}
+    prose_signals = {}  # {(v, ch): 计量信号}——每章正文只读一次，chars 与节奏信号从同一份文本派生
     for v in range(1, vol_count + 1):
         o = Outline(v, cfg)
         act_tuples = cfg.volume_acts(v)
@@ -516,8 +724,22 @@ def scan_project_state(cfg: BookConfig, existing: dict = None) -> dict:
 
             pf = prose_map.get(ch)
             file_exists = bool(pf and pf.exists())
-            # 复用已有字数缓存（若未变）或读取最新字数
-            chars = _count_prose_chars(pf) if file_exists else int(prev.get("chars", 0))
+            # 每章正文只读一次：净字数与 6 维节奏信号从同一份文本派生（避免逐章 2~3 次全量重读）
+            sig = None
+            if file_exists:
+                try:
+                    raw_prose = pf.read_text(encoding="utf-8")
+                except Exception:
+                    raw_prose = ""
+                chars = _count_prose_chars_text(raw_prose)
+                try:
+                    sig = nt.measure_chapter_signals(raw_prose, is_text=True)
+                    prose_signals[(v, ch)] = sig
+                except Exception:
+                    sig = None
+            else:
+                # 复用已有字数缓存（若未变）
+                chars = int(prev.get("chars", 0))
             led = ledger.get(ch, {})
             gate = led.get("gate") or prev.get("gate") or ("清零" if file_exists else "")
             verdict = led.get("verdict") or prev.get("verdict") or ""
@@ -538,20 +760,23 @@ def scan_project_state(cfg: BookConfig, existing: dict = None) -> dict:
 
             pk = ctx_dir / f"ch{ch:03d}.md"
             rpk = ctx_dir / f"review-prose-ch{ch:03d}.md"
-            pack_chars = int(pk.stat().st_size // 3) if pk.exists() else int(prev.get("pack_chars", 0))
-            rpack_chars = int(rpk.stat().st_size // 3) if rpk.exists() else int(prev.get("review_pack_chars", 0))
+            # pack 长度直接取 stat().st_size（原 stat//3 为死代码、read_text 全文只为取长度，均删除）
             if pk.exists():
                 try:
-                    pack_chars = len(pk.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
+                    pack_chars = pk.stat().st_size
+                except OSError:
+                    pack_chars = int(prev.get("pack_chars", 0))
                 pack_sizes.append(pack_chars)
+            else:
+                pack_chars = int(prev.get("pack_chars", 0))
             if rpk.exists():
                 try:
-                    rpack_chars = len(rpk.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
+                    rpack_chars = rpk.stat().st_size
+                except OSError:
+                    rpack_chars = int(prev.get("review_pack_chars", 0))
                 rpack_sizes.append(rpack_chars)
+            else:
+                rpack_chars = int(prev.get("review_pack_chars", 0))
 
             ch_list.append({
                 "ch": ch,
@@ -610,7 +835,7 @@ def scan_project_state(cfg: BookConfig, existing: dict = None) -> dict:
             st["server_url"] = sm.get("url", "")
         except Exception:
             pass
-    st["v2"] = _collect_v2_telemetry(cfg, st)
+    st["v2"] = _collect_v2_telemetry(cfg, st, prose_signals)
     return st
 
 
@@ -888,8 +1113,26 @@ def _build_event_dag(evs: list) -> dict:
     }
 
 
-def _collect_v2_telemetry(cfg: BookConfig, st: dict) -> dict:
-    """0-Token 收集 v2 四块实时雷达快照（张力心电图、伏笔衰减雷达、认知迷雾矩阵、Event DAG 因果图）。"""
+_WORLD_TELEMETRY_CACHE = {"key": None, "world": None, "radar": None, "foreshadow": None, "dag": None}
+
+
+def _world_ledger_signature(cfg) -> tuple:
+    """ledger/events/*.jsonl 与 world_rules 的 (mtime, size) 签名（世界事件物化缓存键）。"""
+    sig = []
+    for fp in sorted(wk.events_dir(cfg).glob("*.jsonl")) + [wk.world_rules_path(cfg)]:
+        try:
+            fst = fp.stat()
+            sig.append((fp.name, round(fst.st_mtime, 3), fst.st_size))
+        except OSError:
+            continue
+    return tuple(sig)
+
+
+def _collect_v2_telemetry(cfg: BookConfig, st: dict, prose_signals: dict = None) -> dict:
+    """0-Token 收集 v2 四块实时雷达快照（张力心电图、伏笔衰减雷达、认知迷雾矩阵、Event DAG 因果图）。
+
+    prose_signals：scan_project_state 单次读文派生的 {(volume, chapter): 信号}，传入则张力心电图不再逐章重读正文。
+    """
     has_ledger = wk.has_world_ledger(cfg)
     world_info = {
         "enabled": has_ledger,
@@ -906,25 +1149,34 @@ def _collect_v2_telemetry(cfg: BookConfig, st: dict) -> dict:
 
     if has_ledger:
         try:
-            evs = wk.load_events(cfg)
-            conn, viols, _ = wk.materialize(cfg)
-            snap = wk.snapshot_dict(conn)
-            cur_tick = max([int(e.get("tick", 0)) for e in evs] + [wk.chapter_to_tick(cfg, latest_vol, latest_ch)])
-            epistemic_matrix = _build_epistemic_matrix(conn, snap, protagonist=protagonist)
-            conn.close()
-            world_info.update({
-                "events": len(evs),
-                "entities": len(snap.get("entities") or {}),
-                "items": len(snap.get("items") or {}),
-                "facts": len(snap.get("facts") or {}),
-                "foreshadow_open": sum(1 for f in (snap.get("foreshadowing") or []) if f.get("status") == "OPEN"),
-                "factions": len(snap.get("factions") or []),
-                "violations": len(viols),
-                "violations_sample": viols[:5],
-            })
-            foreshadow_radar = _build_foreshadow_radar(snap, cur_tick)
-            radar_alerts = nt.scan_foreshadowing_radar(cfg, cur_tick).get("alerts") or []
-            event_dag = _build_event_dag(evs)
+            wkey = (_world_ledger_signature(cfg), latest_vol, latest_ch)
+            if _WORLD_TELEMETRY_CACHE["key"] == wkey:
+                # 世界事件流 (mtime,size) 签名未变且活跃卷/章未推进：直接复用上次物化结果，省去全量重物化
+                world_info = _WORLD_TELEMETRY_CACHE["world"]
+                foreshadow_radar = _WORLD_TELEMETRY_CACHE["foreshadow"]
+                radar_alerts = _WORLD_TELEMETRY_CACHE["radar"]
+                event_dag = _WORLD_TELEMETRY_CACHE["dag"]
+            else:
+                evs = wk.load_events(cfg)
+                conn, viols, _ = wk.materialize(cfg)
+                snap = wk.snapshot_dict(conn)
+                cur_tick = max([int(e.get("tick", 0)) for e in evs] + [wk.chapter_to_tick(cfg, latest_vol, latest_ch)])
+                epistemic_matrix = _build_epistemic_matrix(conn, snap, protagonist=protagonist)
+                conn.close()
+                world_info.update({
+                    "events": len(evs),
+                    "entities": len(snap.get("entities") or {}),
+                    "items": len(snap.get("items") or {}),
+                    "facts": len(snap.get("facts") or {}),
+                    "foreshadow_open": sum(1 for f in (snap.get("foreshadowing") or []) if f.get("status") == "OPEN"),
+                    "factions": len(snap.get("factions") or []),
+                    "violations": len(viols),
+                    "violations_sample": viols[:5],
+                })
+                foreshadow_radar = _build_foreshadow_radar(snap, cur_tick)
+                radar_alerts = nt.scan_foreshadowing_radar(cfg, cur_tick).get("alerts") or []
+                event_dag = _build_event_dag(evs)
+                _WORLD_TELEMETRY_CACHE.update({"key": wkey, "world": world_info, "foreshadow": foreshadow_radar, "radar": radar_alerts, "dag": event_dag})
         except Exception:
             pass
 
@@ -936,18 +1188,37 @@ def _collect_v2_telemetry(cfg: BookConfig, st: dict) -> dict:
         all_sigs = []
         v_sigs_map = {}
         vol_cnt = max(latest_vol, cfg.volume_count())
-        for v in range(1, vol_cnt + 1):
-            scanned = ctx_prose_review.scan_prose_dir(cfg.prose_dir(v))
-            if not scanned:
-                continue
-            v_tot = cfg.volume_total_chapters(v)
-            v_sigs = []
-            for c in sorted(scanned.keys()):
-                s = dict(nt.measure_chapter_signals(scanned[c]), volume=v, chapter=c)
-                s["target"] = nt._target_fractal_tension(c, v_tot)
-                v_sigs.append(s)
-                all_sigs.append(s)
-            v_sigs_map[v] = v_sigs
+        if prose_signals is not None:
+            # 复用单次读文派生的章节信号（键集合等价于各卷 scan_prose_dir 的已落稿章），避免二次全量读盘
+            by_vol = {}
+            for (sv, sc) in sorted(prose_signals.keys()):
+                if 1 <= sv <= vol_cnt:
+                    by_vol.setdefault(sv, []).append(sc)
+            for v in range(1, vol_cnt + 1):
+                v_chs = by_vol.get(v) or []
+                if not v_chs:
+                    continue
+                v_tot = cfg.volume_total_chapters(v)
+                v_sigs = []
+                for c in v_chs:
+                    s = dict(prose_signals[(v, c)], volume=v, chapter=c)
+                    s["target"] = nt._target_fractal_tension(c, v_tot)
+                    v_sigs.append(s)
+                    all_sigs.append(s)
+                v_sigs_map[v] = v_sigs
+        else:
+            for v in range(1, vol_cnt + 1):
+                scanned = ctx_prose_review.scan_prose_dir(cfg.prose_dir(v))
+                if not scanned:
+                    continue
+                v_tot = cfg.volume_total_chapters(v)
+                v_sigs = []
+                for c in sorted(scanned.keys()):
+                    s = dict(nt.measure_chapter_signals(scanned[c]), volume=v, chapter=c)
+                    s["target"] = nt._target_fractal_tension(c, v_tot)
+                    v_sigs.append(s)
+                    all_sigs.append(s)
+                v_sigs_map[v] = v_sigs
 
         recent_sigs = all_sigs[-18:]
         tension_curve = [
@@ -1360,6 +1631,14 @@ class WorkshopTracker:
         self._last_transcript_sync_ts = 0.0
         existing = _read_existing_state(self.state_file)
         self.state = scan_project_state(cfg, existing)
+        # 多会话并发保护：记录构造时刻基线与本会话 dirty 键集合（flush 时「写过的键以内存为准，其余以磁盘为准」）
+        self._dirty_keys = set()
+        self._tok_base = copy.deepcopy(self.state.get("tokens") or {})
+        self._base_events = [copy.deepcopy(e) for e in (self.state.get("events") or [])]
+
+    def _touch(self, *keys: str):
+        """登记本会话实际写过的状态键（flush 键级合并时这些键以内存为准，防止后写者整体回退他人账本）。"""
+        self._dirty_keys.update(keys)
 
     def _snapshot_pre_run_tokens(self):
         tok = self.state["tokens"]
@@ -1419,6 +1698,9 @@ class WorkshopTracker:
         tok["cumulative_output"] = snap["cumulative_output"] + run_out
         tok["cumulative_total"] = snap["cumulative_total"] + run_tot
         tok["reconciled_transcripts"] = len(items)
+        self._touch("tok:accounting_mode", "tok:run_input", "tok:run_cache_read", "tok:run_output",
+                    "tok:run_total", "tok:cumulative_input", "tok:cumulative_cache_read",
+                    "tok:cumulative_output", "tok:cumulative_total", "tok:reconciled_transcripts", "tok:tiers")
 
         tiers = copy.deepcopy(snap["tiers"])
         for k, dv in _empty_tiers().items():
@@ -1445,10 +1727,73 @@ class WorkshopTracker:
                         return vobj, cobj
         return None, None
 
+    def _merged_atomic_write(self):
+        """多会话安全落盘：写锁保护下重读磁盘 state 做键级合并后再原子写（后写者不再把 state 整体回退到自己快照）。"""
+        merged = self.state
+        with _StateWriteLock(self.state_file):
+            disk = _read_existing_state(self.state_file)
+            if isinstance(disk, dict):
+                merged = self._merge_state(disk)
+            _atomic_write_json(self.state_file, merged)
+
+    def _merge_state(self, disk: dict) -> dict:
+        """键级合并：本会话 dirty 键以内存为准，其余以磁盘为准；卷/书聚合与派生指标按合并结果重算。
+
+        - active_run 按 run_id：同一 run 以内存为准；磁盘持有他人仍在运行的 run 且本会话已结束时保留磁盘；
+        - chapters 按「卷:章」：dirty 章以内存为准，其余保留磁盘；
+        - tokens 按 section 键：累加型计数做「磁盘值 + 本会话增量」加法合并，tiers 逐层逐字段加法合并；
+        - events：本会话事件优先，并保留磁盘上基线之后他人新增的事件。
+        """
+        merged = copy.deepcopy(disk)
+        if "run" in self._dirty_keys:
+            mem_run = self.state.get("active_run") or {}
+            dsk_run = merged.get("active_run") or {}
+            same_run = mem_run.get("run_id") and mem_run.get("run_id") == dsk_run.get("run_id")
+            # 心跳超时以磁盘自身 updated_at 判定（他人会话的最后心跳），不能用本会话新刷的时间戳
+            other_live = (dsk_run.get("status") == "running" and not _is_stale_running(disk) and not same_run)
+            if not (other_live and mem_run.get("status") != "running"):
+                merged["active_run"] = copy.deepcopy(mem_run)
+        merged["updated_at"] = self.state.get("updated_at") or now_iso()
+        for vobj in self.state.get("volumes") or []:
+            v = int(vobj.get("volume", 0))
+            for cobj in vobj.get("chapters") or []:
+                ch = int(cobj.get("ch", 0))
+                if f"ch:{v}:{ch}" in self._dirty_keys:
+                    _replace_chapter_obj(merged, v, ch, copy.deepcopy(cobj))
+        tok_m = self.state.get("tokens") or {}
+        tok_d = merged.setdefault("tokens", {})
+        tok_b = self._tok_base or {}
+        for k, mv in tok_m.items():
+            if f"tok:{k}" not in self._dirty_keys:
+                continue  # 本会话未写过的 token section 以磁盘为准
+            if k in _ADDITIVE_TOKEN_KEYS and isinstance(mv, (int, float)) and not isinstance(mv, bool):
+                delta = int(mv) - int(tok_b.get(k, 0) or 0)
+                if delta > 0:
+                    tok_d[k] = int(tok_d.get(k, 0) or 0) + delta
+                # delta<=0（内存倒退/未增）时保持磁盘值，避免回退他人增量
+            elif k == "tiers":
+                tok_d[k] = _merge_tiers_additive(mv, tok_d.get(k) or {}, tok_b.get(k) or {})
+            elif k == "chapter_history":
+                tok_d[k] = _merge_chapter_history(mv, tok_d.get("chapter_history") or [])
+            else:
+                tok_d[k] = copy.deepcopy(mv)
+        if "events" in self._dirty_keys:
+            def _ev_id(e):
+                return (e.get("ts"), e.get("phase"), e.get("message"))
+            mem_evs = [copy.deepcopy(e) for e in (self.state.get("events") or [])]
+            mem_ids = {_ev_id(e) for e in mem_evs}
+            base_ids = {_ev_id(e) for e in self._base_events}
+            disk_new = [e for e in (merged.get("events") or []) if _ev_id(e) not in base_ids and _ev_id(e) not in mem_ids]
+            merged["events"] = (mem_evs + disk_new)[:MAX_EVENTS]
+        _recompute_volume_aggregates(merged)
+        _recompute_token_derived(merged)
+        return merged
+
     def flush(self, render_html: bool = False):
         self.state["updated_at"] = now_iso()
         run = self.state["active_run"]
         if run.get("status") == "running":
+            self._touch("run")
             self.sync_live_transcripts(force=render_html)
             elapsed = max(0, int(time.time() - self._start_ts))
             run["elapsed_sec"] = elapsed
@@ -1461,7 +1806,7 @@ class WorkshopTracker:
                 elif rc >= rt:
                     run["eta_sec"] = 0
         _recompute_token_derived(self.state)
-        _atomic_write_json(self.state_file, self.state)
+        self._merged_atomic_write()
         if render_html and self.auto_render:
             try:
                 import workshop_dashboard  # noqa: E402
@@ -1486,11 +1831,14 @@ class WorkshopTracker:
         tok["run_gross_total"] = 0
         tok["reconciled_transcripts"] = 0
         self.state["events"] = []
+        self._touch("run", "events", "tok:run_total", "tok:run_input", "tok:run_cache_read",
+                    "tok:run_output", "tok:run_gross_total", "tok:reconciled_transcripts")
         # 清理上次遗留的半途活跃章节状态
         for vobj in self.state.get("volumes") or []:
             for cobj in vobj.get("chapters") or []:
                 if cobj.get("status") in ("packing", "drafting", "gate", "reviewing", "revising"):
                     cobj["status"] = "done" if cobj.get("chars", 0) > 0 else "pending"
+                    self._touch(f"ch:{vobj.get('volume')}:{cobj.get('ch')}")
 
         phase_objs = []
         for idx, ph in enumerate(phases or []):
@@ -1566,6 +1914,7 @@ class WorkshopTracker:
             run["chapter"] = int(chapter)
         if chapter_title is not None:
             run["chapter_title"] = str(chapter_title)
+        self._touch("run")
         self.flush(render_html=False)
 
     def update_chapter(self, volume: int, chapter: int, status: str = None, title: str = None,
@@ -1575,6 +1924,7 @@ class WorkshopTracker:
                        increment_run_completed: bool = False, render_html: bool = False):
         vobj, cobj = self._find_ch(volume, chapter)
         if cobj is not None:
+            self._touch(f"ch:{int(volume)}:{int(chapter)}")
             if status is not None:
                 cobj["status"] = status
             if title is not None:
@@ -1612,10 +1962,13 @@ class WorkshopTracker:
         tok = self.state["tokens"]
         if cache_hit is True:
             tok["cache_hits"] = int(tok.get("cache_hits", 0)) + 1
+            self._touch("tok:cache_hits")
         elif cache_hit is False:
             tok["cache_misses"] = int(tok.get("cache_misses", 0)) + 1
+            self._touch("tok:cache_misses")
 
         if increment_run_completed:
+            self._touch("run", "tok:chapter_history", "tok:tracked_chapters_total")
             self.state["active_run"]["run_completed"] = int(self.state["active_run"].get("run_completed", 0)) + 1
             ch_tok = self._ch_tokens.get((int(volume), int(chapter)), 0)
             if cobj is not None and ch_tok > 0:
@@ -1643,16 +1996,20 @@ class WorkshopTracker:
         tok = self.state["tokens"]
         if hits > 0:
             tok["cache_hits"] = int(tok.get("cache_hits", 0)) + int(hits)
+            self._touch("tok:cache_hits")
         if misses > 0:
             tok["cache_misses"] = int(tok.get("cache_misses", 0)) + int(misses)
+            self._touch("tok:cache_misses")
 
     def record_zero_op(self, ops: int = 1, baseline_saved: int = 0):
         tok = self.state["tokens"]
         tok["zero_token_ops"] = int(tok.get("zero_token_ops", 0)) + int(ops)
         tiers = tok.setdefault("tiers", _empty_tiers())
         tiers["zero_token"]["ops"] = int(tiers["zero_token"].get("ops", 0)) + int(ops)
+        self._touch("tok:zero_token_ops", "tok:tiers")
         if baseline_saved > 0:
             tok["explicit_baseline_total"] = int(tok.get("explicit_baseline_total", 0)) + int(baseline_saved)
+            self._touch("tok:explicit_baseline_total")
 
     def record_llm_call(self, model: str, input_tokens: int, output_tokens: int,
                         volume: int = None, chapter: int = None, calls: int = 1,
@@ -1666,6 +2023,7 @@ class WorkshopTracker:
         tok = self.state["tokens"]
         if baseline_tokens > 0:
             tok["explicit_baseline_total"] = int(tok.get("explicit_baseline_total", 0)) + int(baseline_tokens)
+            self._touch("tok:explicit_baseline_total")
 
         if volume is not None and chapter is not None:
             k = (int(volume), int(chapter))
@@ -1673,11 +2031,15 @@ class WorkshopTracker:
             _, cobj = self._find_ch(volume, chapter)
             if cobj is not None:
                 cobj["tokens"] = self._ch_tokens[k]
+                self._touch(f"ch:{int(volume)}:{int(chapter)}")
 
         # 若当前 run 已接入 Antigravity 真实 transcript 账单，跳过估算累加防止双重计数
         if self._run_actual_mode:
             return
 
+        self._touch("tok:run_input", "tok:run_cache_read", "tok:run_output", "tok:run_total",
+                    "tok:cumulative_input", "tok:cumulative_cache_read", "tok:cumulative_output",
+                    "tok:cumulative_total", "tok:tiers")
         tok["run_input"] = int(tok.get("run_input", 0)) + inp
         tok["run_cache_read"] = int(tok.get("run_cache_read", 0)) + cache_r
         tok["run_output"] = int(tok.get("run_output", 0)) + outp
@@ -1706,6 +2068,7 @@ class WorkshopTracker:
         evs = self.state.setdefault("events", [])
         evs.insert(0, ev)
         self.state["events"] = evs[:MAX_EVENTS]
+        self._touch("events")
         if flush:
             self.flush(render_html=False)
 
@@ -1713,6 +2076,7 @@ class WorkshopTracker:
         self.sync_live_transcripts(force=True)
         run = self.state["active_run"]
         run["status"] = status
+        self._touch("run")
         run["summary"] = summary
         run["elapsed_sec"] = max(0, int(time.time() - self._start_ts))
         run["eta_sec"] = 0
@@ -1966,7 +2330,9 @@ def main():
     if a.reconcile and cfg is not None:
         rec_info = reconcile_project_transcripts(cfg, st)
         if rec_info.get("ok"):
-            _atomic_write_json(state_path_for(cfg), st)
+            # 与 MCP 端同款契约：工作流运行中严禁写回 state，避免读取时刻的旧快照覆盖 tracker 最新 flush
+            if (st.get("active_run") or {}).get("status") != "running":
+                _atomic_write_json(state_path_for(cfg), st)
             try:
                 import workshop_dashboard  # noqa: E402
                 workshop_dashboard.render_dashboard_html(cfg, st)

@@ -7,6 +7,7 @@
   chapter (int, 必填): 章号
   review (bool, 默认 True): 是否启用独立换人审稿
   force_pack (bool, 默认 False): 是否强制重建章包
+  overwrite (bool, 默认 False): 是否覆盖已有成品重写（False=已完成章自动跳过断点续跑；force 为同义别名）
   engine_dir (str, 可选): novel-forge/engine 路径（自动探测）
 
 极低 Token 设计：
@@ -18,6 +19,7 @@
 import glob
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -55,6 +57,7 @@ engine = locate_engine(project_root, args.get("engine_dir"))
 sys.path.insert(0, str(engine))
 from config_loader import load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline  # noqa: E402
+import ctx_prose_review  # noqa: E402
 import prose_guards  # noqa: E402
 import workshop_telemetry as wt  # noqa: E402
 
@@ -63,6 +66,7 @@ volume = int(args["volume"])
 chapter = int(args["chapter"])
 do_review = args.get("review", True) is not False
 force_pack = bool(args.get("force_pack", False))
+overwrite = bool(args.get("overwrite", args.get("force", False)))
 writer_model = args.get("writer_model") or cfg.budget.get("writer_model", "inherit")
 reviewer_model = args.get("reviewer_model") or cfg.budget.get("reviewer_model", "inherit")
 
@@ -73,6 +77,18 @@ ch_meta = o.chapters[chapter]
 target_path = cfg.prose_file_path(volume, chapter, ch_meta["name"])
 target_rel = cfg.rel_posix(target_path)
 pack_path = cfg.volume_work_dir(volume) / "ctx" / f"ch{chapter:03d}.md"
+
+# 重入保护：已通过状态机验收的成品章拒绝覆盖重写（除非显式 overwrite/force），防止定稿被降级 drafted 并重复记账
+existing = ctx_prose_review.find_prose_file(cfg, volume, chapter)
+if not overwrite and prose_guards.is_chapter_completed(cfg, volume, chapter, existing, require_review=do_review):
+    log(f"第 {chapter} 章已通过状态机验收（{existing.name}），跳过重写（断点续跑）；如需覆盖请传 overwrite=true 或 force=true")
+    print(json.dumps({
+        "volume": volume,
+        "chapter": chapter,
+        "path": cfg.rel_posix(existing),
+        "skipped": "已完成（断点续跑，未重写）",
+    }, ensure_ascii=False, indent=1))
+    raise SystemExit(0)
 
 tracker = wt.WorkshopTracker(cfg, "write_chapter")
 dash_path = tracker.start_run(
@@ -295,12 +311,16 @@ if not ledger_path.exists():
         "| --- | --- | --- | --- | --- | --- |\n",
         encoding="utf-8", newline="\n",
     )
-with open(ledger_path, "a", encoding="utf-8", newline="\n") as f:
-    f.write(
-        f"| 第{chapter}章 | {actual_chars} | {'清零' if gate_ok else '残留'} | "
-        f"{verdict.replace('|', '／')[:28]} | {len(findings)} | {target_rel} |\n"
-    )
-log(f"台账已追加：{cfg.rel_posix(ledger_path)}")
+ledger_prev = ledger_path.read_text(encoding="utf-8") if ledger_path.exists() else ""
+if re.search(rf"^\|\s*第{chapter}章\s*\|", ledger_prev, flags=re.M):
+    log(f"台账已有 第{chapter}章 记录，跳过追加（防重复记账）")
+else:
+    with open(ledger_path, "a", encoding="utf-8", newline="\n") as f:
+        f.write(
+            f"| 第{chapter}章 | {actual_chars} | {'清零' if gate_ok else '残留'} | "
+            f"{verdict.replace('|', '／')[:28]} | {len(findings)} | {target_rel} |\n"
+        )
+    log(f"台账已追加：{cfg.rel_posix(ledger_path)}")
 tracker.update_chapter(
     volume, chapter,
     status="done" if gate_ok else "warning",

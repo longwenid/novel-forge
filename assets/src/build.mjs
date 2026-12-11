@@ -2,7 +2,7 @@
 // into a single self-contained offline HTML asset at novel-forge/assets/workshop-dashboard.html
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const assetsDir = path.resolve(__dirname, '..');
@@ -12,7 +12,19 @@ const outHtml = path.join(assetsDir, 'workshop-dashboard.html');
 
 const nodeModulesDir = process.env.BUILD_NODE_MODULES || path.resolve(__dirname, 'node_modules');
 const esbuildPkg = path.join(nodeModulesDir, 'esbuild', 'lib', 'main.js');
-const { build } = await import('file:///' + esbuildPkg.replace(/\\/g, '/'));
+let esbuildMod;
+try {
+  // pathToFileURL 同时修正 Windows 反斜杠与 POSIX 分支的 file://// 双斜杠问题
+  esbuildMod = await import(pathToFileURL(esbuildPkg).href);
+} catch (err) {
+  throw new Error(
+    `无法加载 esbuild（尝试路径：${esbuildPkg}）。本插件目录不带 node_modules，两种解决方式任选其一：\n` +
+    `  1. 在 assets/src 下安装依赖：npm i esbuild；\n` +
+    `  2. 设置环境变量 BUILD_NODE_MODULES 指向一个已安装 esbuild 的 node_modules 目录。\n` +
+    `原始错误：${err && err.message ? err.message : err}`
+  );
+}
+const { build } = esbuildMod;
 
 const res = await build({
   entryPoints: [entry],

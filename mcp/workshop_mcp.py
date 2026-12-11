@@ -3,7 +3,7 @@
 
 特性与极低 Token 设计：
 1. 对模型仅暴露 1 个极简工具 `open_workshop_dashboard`（支持 aux_pane 侧栏 + global 左侧栏入口，启动工作流后调用即可在 Antigravity 内直接弹出像素编辑部 3D 工坊与 v2 拓扑看板）；
-2. 看板内部通过 `visibility: ["app"]` 隐藏工具 `get_workshop_state` 实时拉取 `workshop-state.json`（对模型完全不可见，0 Token 实时刷新！）；
+2. 看板内部通过 `visibility: ["app"]` 隐藏工具 `get_workshop_state` 实时拉取 `workshop-state.json`（仅在实现 MCP Apps 的宿主中对模型不可见，0 Token 实时刷新；普通 MCP 宿主上模型可见但只含进度遥测、不含正文）；
 3. UI 资源 `ui://novel-forge/workshop.html`（MIME: `text/html;profile=mcp-app`）为单文件离线自包含产物，无外网 CDN 依赖，不进入对话轨迹（0 Token）。
 """
 import json
@@ -132,7 +132,10 @@ TOOLS = [
     {
         "name": "get_workshop_state",
         "title": "拉取工坊实时遥测",
-        "description": "仅由工坊看板前端轮询调用，读取最新 workshop-state.json（不暴露给模型）。",
+        "description": (
+            "由工坊看板前端每 1.2s 轮询调用，读取最新 workshop-state.json 全量进度遥测（卷章元数据/阶段/Token 统计/事件，不含章节正文）。"
+            "在实现 MCP Apps 的宿主中不暴露给模型（0 Token）；普通 MCP 宿主上模型可见，请勿高频调用。"
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -146,13 +149,22 @@ TOOLS = [
     {
         "name": "get_chapter_prose",
         "title": "读取单章正文",
-        "description": "仅由工坊看板书本阅读器按需调用，读取指定卷章的正文内容（不暴露给模型，0 Token）。",
+        "description": (
+            "读取指定卷章的正文，主要由工坊看板书本阅读器按需调用。"
+            "在实现 MCP Apps（ui.visibility=[\"app\"]）的宿主中该工具仅由看板前端调用，不进入模型对话（0 Token）；"
+            "在普通 MCP 宿主上它是模型可见工具，此时默认 full=false 仅返回章节元信息（卷/章/标题/段落数/字数）与前 10 段预览及截断提示，"
+            "避免整章正文被拉进对话；仅看板阅读器 UI 应传 full=true 获取全文。"
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project": {"type": "string"},
                 "volume": {"type": "integer"},
                 "chapter": {"type": "integer"},
+                "full": {
+                    "type": "boolean",
+                    "description": "是否返回整章全文；默认 false 仅返回元信息与前 10 段预览（防跨宿主正文泄露与 Token 消耗）。",
+                },
             },
             "required": ["volume", "chapter"],
         },
@@ -173,6 +185,25 @@ RESOURCES = [
 ]
 
 
+PROSE_PREVIEW_PARAS = 10
+
+
+def _truncate_prose(data: dict) -> dict:
+    """跨宿主防泄露：默认仅返回章节元信息与前 10 段预览（普通 MCP 宿主上该工具对模型可见，避免整章正文被拉进对话）。"""
+    paras = data.get("paragraphs") or []
+    if data.get("missing") or len(paras) <= PROSE_PREVIEW_PARAS:
+        return data
+    preview = dict(data)
+    preview["paragraphs"] = paras[:PROSE_PREVIEW_PARAS]
+    preview["truncated"] = True
+    preview["total_paragraphs"] = len(paras)
+    preview["message"] = (
+        f"正文已截断：本章共 {len(paras)} 段（{data.get('chars', 0):,} 字），此处仅返回前 {PROSE_PREVIEW_PARAS} 段预览；"
+        "工坊阅读器 UI 会以 full=true 获取全文。"
+    )
+    return preview
+
+
 def _handle_request(req: dict):
     method = req.get("method", "")
     rid = req.get("id")
@@ -186,7 +217,7 @@ def _handle_request(req: dict):
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "novel-forge-workshop", "version": "2.2.2"},
+                "serverInfo": {"name": "novel-forge-workshop", "version": "2.2.3"},
             },
         }
     if method == "notifications/initialized" or method.startswith("notifications/"):
@@ -248,6 +279,8 @@ def _handle_request(req: dict):
         if name == "get_chapter_prose":
             proj = _detect_project(targs.get("project"))
             data = wt.read_chapter_prose(proj, targs.get("volume", 1), targs.get("chapter", 1))
+            if not targs.get("full", False):
+                data = _truncate_prose(data)
             return {
                 "jsonrpc": "2.0",
                 "id": rid,

@@ -13,8 +13,12 @@
 5. 幕后世界时钟（Off-Screen World Clock）：
    主角不在场时，已登记势力/反派按节拍（cadence）自主推进议程并写入 OFFSCREEN_TICK 事件。
 """
+import hashlib
 import json
+import os
+import re
 import sqlite3
+import sys
 from pathlib import Path
 
 VALID_BELIEF_STATES = ("UNKNOWN", "SUSPECTED", "BELIEVES_TRUE", "BELIEVES_FALSE")
@@ -39,6 +43,7 @@ CREATE TABLE entities (
     injuries_json TEXT NOT NULL DEFAULT '[]',
     status_json TEXT NOT NULL DEFAULT '{}',
     last_tick INTEGER NOT NULL DEFAULT 0,
+    last_move_tick INTEGER NOT NULL DEFAULT 0, -- 最近一次位置变更 tick：行程物理守卫专用（资源/伤势/状态等事件只刷 last_tick，不算移动）
     died_tick INTEGER,
     meta_json TEXT NOT NULL DEFAULT '{}'
 );
@@ -203,6 +208,59 @@ def world_ledger_coverage(cfg, expected_chapters: int = 0, min_ratio: float = 0.
     }
 
 
+def world_meta_path(cfg) -> Path:
+    return ledger_dir(cfg) / "world_meta.json"
+
+
+def _volume_totals_snapshot(cfg) -> dict:
+    """抓取当前配置下各卷总章数（chapter_to_tick 的唯一决定因素），用于 world-init 时固化快照。"""
+    return {str(v): int(cfg.volume_total_chapters(v)) for v in range(1, max(1, cfg.volume_count()) + 1)}
+
+
+def tick_drift_report(cfg) -> dict:
+    """对比 world-init 时固化的卷章区间快照（ledger/world_meta.json）与当前配置，检测 chapter_to_tick 整体漂移。
+
+    中途调整前卷章数会使后续章 tick 整体平移，而已固化落盘的 tick 不会随之更新，
+    此时必须醒目提示（快照缺失视为未漂移，兼容旧项目）。
+    """
+    report = {"tick_drift": False, "snapshot": None, "current": None, "drifted_volumes": []}
+    meta_p = world_meta_path(cfg)
+    if not meta_p.exists():
+        return report
+    try:
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    except Exception:
+        return report
+    snap_totals = {int(k): int(v) for k, v in ((meta or {}).get("volume_total_chapters") or {}).items()}
+    if not snap_totals:
+        return report
+    cur_totals = {v: int(cfg.volume_total_chapters(v)) for v in snap_totals}
+    drifted = [v for v in sorted(snap_totals) if cur_totals.get(v) != snap_totals[v]]
+    report.update({
+        "snapshot": {str(k): snap_totals[k] for k in sorted(snap_totals)},
+        "current": {str(k): cur_totals.get(k) for k in sorted(snap_totals)},
+        "drifted_volumes": drifted,
+        "tick_drift": bool(drifted),
+    })
+    return report
+
+
+_TICK_DRIFT_WARNED = {"done": False}
+
+
+def warn_tick_drift_once(cfg) -> dict:
+    """进程内只警告一次的 tick 漂移检查（stderr 醒目提示），返回漂移报告供 materialize 打标记。"""
+    report = tick_drift_report(cfg)
+    if report["tick_drift"] and not _TICK_DRIFT_WARNED["done"]:
+        _TICK_DRIFT_WARNED["done"] = True
+        sys.stderr.write(
+            "[TICK_DRIFT][WARNING] 卷章配置与 world-init 快照不一致（漂移卷：%s）｜快照=%s｜当前=%s。\n"
+            "  chapter_to_tick 已整体平移，ledger 内已固化 tick 与新配置错位；请恢复原卷章配置，或修剪/重建事件流后重新 world-init。\n"
+            % (report["drifted_volumes"] or "[]", report["snapshot"], report["current"])
+        )
+    return report
+
+
 def init_world_ledger(cfg, force: bool = False):
     """初始化 ledger/ 目录、world_rules.json 与主角创世事件（0-Token）。"""
     ldir = ledger_dir(cfg)
@@ -232,6 +290,16 @@ def init_world_ledger(cfg, force: bool = False):
         }
         ev_file.write_text(json.dumps(genesis, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
         created.append(cfg.rel_posix(ev_file))
+
+    # 固化当时的卷章区间快照：chapter_to_tick 依赖各卷总章数累加，中途调整前卷章数会使
+    # 已固化落盘的 tick 整体平移（tick drift），load_events/materialize 依据此快照检测并警告
+    meta_p = world_meta_path(cfg)
+    if force or not meta_p.exists():
+        meta_p.write_text(
+            json.dumps({"schema": "novel-forge.world_meta.v1", "volume_total_chapters": _volume_totals_snapshot(cfg)}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8", newline="\n",
+        )
+        created.append(cfg.rel_posix(meta_p))
 
     return created
 
@@ -264,8 +332,20 @@ def chapter_to_tick(cfg, volume: int, chapter: int) -> int:
     return offset + ch
 
 
+def _event_id_sort_key(eid: str) -> tuple:
+    """事件号排序键：E+纯数字按数值比较（修复 E100000 排到 E99999 之前的 5 位定宽字典序错乱），其余回退字符串。"""
+    m = re.fullmatch(r"E(\d+)", eid)
+    if m:
+        return (0, int(m.group(1)), "")
+    return (1, 0, eid)
+
+
 def load_events(cfg, up_to_tick=None) -> list:
-    """按顺序加载所有 JSONL 事件流（可选截断到 up_to_tick）。"""
+    """按顺序加载所有 JSONL 事件流（可选截断到 up_to_tick）。
+
+    容错语义：进程中断留下的半行 JSON（torn write）只跳过并告警，绝不让单行损坏瘫痪
+    整个内核（否则章包生成全停且无修复入口）。
+    """
     edir = events_dir(cfg)
     if not edir.exists():
         return []
@@ -275,7 +355,14 @@ def load_events(cfg, up_to_tick=None) -> list:
             s = raw.strip()
             if not s or s.startswith("#"):
                 continue
-            ev = json.loads(s)
+            try:
+                ev = json.loads(s)
+            except Exception:
+                sys.stderr.write(
+                    "[LEDGER][WARNING] %s 第 %d 行损坏已跳过（原文截断：%s）。可手工修剪该行；卷1创世可用 `world-init --force` 重建。\n"
+                    % (fp.name, lineno, s[:80])
+                )
+                continue
             ev.setdefault("event_id", f"{fp.stem}_L{lineno}")
             ev.setdefault("volume", 1)
             ev.setdefault("chapter", int(ev.get("tick", 0)))
@@ -287,29 +374,45 @@ def load_events(cfg, up_to_tick=None) -> list:
             ev.setdefault("source", "planned")
             if up_to_tick is None or int(ev["tick"]) <= int(up_to_tick):
                 out.append(ev)
-    out.sort(key=lambda e: (int(e["tick"]), str(e["event_id"])))
+    out.sort(key=lambda e: (int(e["tick"]), _event_id_sort_key(str(e.get("event_id") or ""))))
+    warn_tick_drift_once(cfg)
     return out
 
 
-def next_event_id(cfg) -> str:
-    existing = load_events(cfg)
+_EVENT_ID_NUM_RE = re.compile(r'"event_id"\s*:\s*"E(\d+)"')
+
+
+def scan_max_event_no(cfg) -> int:
+    """对原始 JSONL 文本做正则扫描取最大事件号（免去全量 JSON 解析的开销）。
+
+    口径与逐行 json 解析一致：同样只认 E+纯数字的 event_id；若 payload 内伪造同名键
+    会多算出空洞号——仅造成跳号，不影响事件号唯一性。
+    """
     max_n = 0
-    for ev in existing:
-        eid = str(ev.get("event_id") or "")
-        if eid.startswith("E") and eid[1:].isdigit():
-            max_n = max(max_n, int(eid[1:]))
-    return f"E{max_n + 1:05d}"
+    edir = events_dir(cfg)
+    if not edir.exists():
+        return max_n
+    for fp in sorted(edir.glob("*.jsonl")):
+        try:
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        for m in _EVENT_ID_NUM_RE.finditer(text):
+            n = int(m.group(1))
+            if n > max_n:
+                max_n = n
+    return max_n
+
+
+def next_event_id(cfg) -> str:
+    return f"E{scan_max_event_no(cfg) + 1:05d}"
 
 
 def append_events(cfg, new_events: list, volume: int = None) -> list:
     """将新事件原子追加到对应卷的 ledger/events/volNN.jsonl。"""
     edir = events_dir(cfg)
     edir.mkdir(parents=True, exist_ok=True)
-    cur_n = 0
-    for ev in load_events(cfg):
-        eid = str(ev.get("event_id") or "")
-        if eid.startswith("E") and eid[1:].isdigit():
-            cur_n = max(cur_n, int(eid[1:]))
+    cur_n = scan_max_event_no(cfg)
 
     written = []
     by_vol = {}
@@ -337,6 +440,9 @@ def append_events(cfg, new_events: list, volume: int = None) -> list:
         with open(fp, "a", encoding="utf-8", newline="\n") as f:
             for ev in evs:
                 f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+            # flush + fsync 落盘到位，缩小进程中断留下半行 JSON（torn write）的窗口
+            f.flush()
+            os.fsync(f.fileno())
     return written
 
 
@@ -388,7 +494,7 @@ def apply_event_to_db(conn: sqlite3.Connection, ev: dict, rules: dict) -> list:
     if etype == "ENTITY_UPSERT":
         ent_id = str(p.get("id") or actor or target).strip()
         if ent_id:
-            row = conn.execute("SELECT name, kind, alive, location, power_tier, resources_json, injuries_json, status_json, died_tick, meta_json FROM entities WHERE id=?", (ent_id,)).fetchone()
+            row = conn.execute("SELECT name, kind, alive, location, power_tier, resources_json, injuries_json, status_json, died_tick, meta_json, last_move_tick FROM entities WHERE id=?", (ent_id,)).fetchone()
             if row:
                 name = str(p.get("name") or row[0])
                 kind = str(p.get("kind") or row[1])
@@ -408,14 +514,16 @@ def apply_event_to_db(conn: sqlite3.Connection, ev: dict, rules: dict) -> list:
                 if isinstance(p.get("meta"), dict):
                     meta_d.update(p["meta"])
                 died_tick = row[8] if alive else (row[8] if row[8] is not None else tick)
+                # 仅真实位置变更才刷新 last_move_tick（行程守卫依据）；普通面板补写不重置行程计时
+                last_move = tick if ("location" in p and loc != row[3]) else int(row[10] or 0)
                 conn.execute(
-                    "UPDATE entities SET name=?, kind=?, alive=?, location=?, power_tier=?, resources_json=?, injuries_json=?, status_json=?, last_tick=?, died_tick=?, meta_json=? WHERE id=?",
-                    (name, kind, alive, loc, tier, json.dumps(res_d, ensure_ascii=False), json.dumps(inj_l, ensure_ascii=False), json.dumps(st_d, ensure_ascii=False), tick, died_tick, json.dumps(meta_d, ensure_ascii=False), ent_id),
+                    "UPDATE entities SET name=?, kind=?, alive=?, location=?, power_tier=?, resources_json=?, injuries_json=?, status_json=?, last_tick=?, last_move_tick=?, died_tick=?, meta_json=? WHERE id=?",
+                    (name, kind, alive, loc, tier, json.dumps(res_d, ensure_ascii=False), json.dumps(inj_l, ensure_ascii=False), json.dumps(st_d, ensure_ascii=False), tick, last_move, died_tick, json.dumps(meta_d, ensure_ascii=False), ent_id),
                 )
             else:
                 alive = int(bool(p.get("alive", True)))
                 conn.execute(
-                    "INSERT INTO entities(id, name, kind, alive, location, power_tier, resources_json, injuries_json, status_json, last_tick, died_tick, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO entities(id, name, kind, alive, location, power_tier, resources_json, injuries_json, status_json, last_tick, last_move_tick, died_tick, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         ent_id,
                         str(p.get("name") or ent_id),
@@ -427,6 +535,7 @@ def apply_event_to_db(conn: sqlite3.Connection, ev: dict, rules: dict) -> list:
                         json.dumps(p.get("injuries") or [], ensure_ascii=False),
                         json.dumps(p.get("status") or {}, ensure_ascii=False),
                         tick,
+                        tick if p.get("location") else 0,
                         None if alive else tick,
                         json.dumps(p.get("meta") or {}, ensure_ascii=False),
                     ),
@@ -437,14 +546,16 @@ def apply_event_to_db(conn: sqlite3.Connection, ev: dict, rules: dict) -> list:
         new_loc = str(p.get("to") or p.get("location") or target).strip()
         if ent_id and new_loc:
             _ensure_entity(conn, ent_id, tick)
-            old_loc, last_t = conn.execute("SELECT location, last_tick FROM entities WHERE id=?", (ent_id,)).fetchone()
+            old_loc, last_move_t = conn.execute("SELECT location, last_move_tick FROM entities WHERE id=?", (ent_id,)).fetchone()
             min_t = _travel_min_ticks(rules, old_loc, new_loc)
-            elapsed = max(0, tick - int(last_t))
+            # 行程耗时按最近一次「位置变更」起算（last_move_tick），而非 last_tick——
+            # 受伤/资源/状态等事件会刷新 last_tick，若用其计时会把途中养伤误判为时空瞬移
+            elapsed = max(0, tick - int(last_move_t or 0))
             if min_t is not None and elapsed < min_t:
                 violations.append(
                     f"[TRAVEL_TIME_PHYSICS] {eid}(tick={tick}): 「{ent_id}」从「{old_loc}」到「{new_loc}」仅历 {elapsed} 章 < 物理最短 {min_t} 章"
                 )
-            conn.execute("UPDATE entities SET location=?, last_tick=? WHERE id=?", (new_loc, tick, ent_id))
+            conn.execute("UPDATE entities SET location=?, last_tick=?, last_move_tick=? WHERE id=?", (new_loc, tick, tick, ent_id))
 
     elif etype == "ENTITY_DIE":
         ent_id = target or actor
@@ -714,18 +825,73 @@ def apply_event_to_db(conn: sqlite3.Connection, ev: dict, rules: dict) -> list:
     return violations
 
 
+# 进程内物化缓存：cache_key -> (sqlite serialize 字节, violations)。顺序生成模式下
+# 同一 tick 往往会被 dry_run / reconcile / wargame 反复物化，命中时免全量重放。
+_MATER_CACHE = {}
+_MATER_CACHE_LIMIT = 4  # 只保留最近几个快照键，超出按插入序淘汰
+_CAN_CLONE_SQLITE = hasattr(sqlite3.Connection, "serialize") and hasattr(sqlite3.Connection, "deserialize")
+
+
+def _ledger_fingerprint(cfg, up_to_tick) -> str:
+    """物化缓存键：ledger 目录全部文件的 (mtime_ns, size) 聚合 + 截断 tick + 影响 tick 映射的卷章配置。
+
+    正确性优先：events/*.jsonl、world_rules.json、world_meta.json 任一文件变化都会换键；
+    卷章配置（chapter_to_tick 依据）与世界规则覆盖项一并纳入，避免配置变更后命中陈旧快照。
+    """
+    ldir = ledger_dir(cfg)
+    files = []
+    if ldir.exists():
+        for fp in sorted(ldir.rglob("*")):
+            if fp.is_file():
+                st = fp.stat()
+                files.append([fp.relative_to(ldir).as_posix(), st.st_mtime_ns, st.st_size])
+    vol_totals = {str(v): int(cfg.volume_total_chapters(v)) for v in range(1, max(1, cfg.volume_count()) + 1)}
+    wr_override = (getattr(cfg, "data", None) or {}).get("world_rules")
+    blob = json.dumps([files, up_to_tick, vol_totals, wr_override], ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()
+
+
 def materialize(cfg, up_to_tick=None, extra_events=None):
-    """从 JSONL 事件流在内存中物化 SQLite MVCC 快照，返回 (conn, violations, rules)。"""
-    conn = sqlite3.connect(":memory:")
-    conn.executescript(SCHEMA_SQL)
+    """从 JSONL 事件流在内存中物化 SQLite MVCC 快照，返回 (conn, violations, rules)。
+
+    进程内缓存：以 ledger 全部文件 (mtime, size) 聚合为键，命中时用 sqlite
+    serialize/deserialize 克隆出独立连接（不共享可变状态）；不可用或未命中时全量重放并回填。
+    """
     rules = load_world_rules(cfg)
-    events = load_events(cfg, up_to_tick=up_to_tick)
-    if extra_events:
-        events = list(events) + list(extra_events)
     violations = []
-    for ev in events:
-        violations.extend(apply_event_to_db(conn, ev, rules))
-    conn.commit()
+    if extra_events:
+        # 携带即兴增量事件时直接全量重放（增量不入缓存键，避免污染缓存）
+        events = list(load_events(cfg, up_to_tick=up_to_tick)) + list(extra_events)
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(SCHEMA_SQL)
+        for ev in events:
+            violations.extend(apply_event_to_db(conn, ev, rules))
+        conn.commit()
+    else:
+        key = _ledger_fingerprint(cfg, up_to_tick)
+        conn = None
+        cached = _MATER_CACHE.get(key)
+        if cached and _CAN_CLONE_SQLITE:
+            try:
+                conn = sqlite3.connect(":memory:")
+                conn.deserialize(cached[0])
+                violations = list(cached[1])
+            except Exception:
+                conn = None
+                violations = []
+        if conn is None:
+            events = load_events(cfg, up_to_tick=up_to_tick)
+            conn = sqlite3.connect(":memory:")
+            conn.executescript(SCHEMA_SQL)
+            for ev in events:
+                violations.extend(apply_event_to_db(conn, ev, rules))
+            conn.commit()
+            if _CAN_CLONE_SQLITE:
+                _MATER_CACHE[key] = (conn.serialize(), list(violations))
+                while len(_MATER_CACHE) > _MATER_CACHE_LIMIT:
+                    _MATER_CACHE.pop(next(iter(_MATER_CACHE)))
+    drift = warn_tick_drift_once(cfg)
+    rules["tick_drift"] = bool(drift.get("tick_drift"))  # 供上层展示的漂移标记
     return conn, violations, rules
 
 

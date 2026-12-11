@@ -8,7 +8,9 @@
 """
 import argparse
 import copy
+import datetime
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -357,22 +359,95 @@ def init_project(
 ):
     root = Path(project_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    cfg = copy.deepcopy(DEFAULT_CONFIG)
-    cfg["book"]["title"] = title
-    cfg["book"]["protagonist"] = protagonist
-    cfg["book"]["volume_count"] = int(volumes)
-    cfg["book"]["default_acts_per_volume"] = int(acts)
-    cfg["book"]["default_chapters_per_act"] = int(chapters_per_act)
-    cfg["book"]["start_year"] = int(start_year)
+
+    # CLI 显式覆盖项：与默认值不同的参数才视为「显式给定」。重初始化已有项目时仅合并这些项，
+    # 避免全量重置把用户的字数门/禁词/别名表/qc 阈值等定制静默归零。
+    overrides = {}
+    if title != "未命名长篇":
+        overrides.setdefault("book", {})["title"] = title
+    if protagonist != "主角":
+        overrides.setdefault("book", {})["protagonist"] = protagonist
+    if int(volumes) != 3:
+        overrides.setdefault("book", {})["volume_count"] = int(volumes)
+    if int(acts) != 5:
+        overrides.setdefault("book", {})["default_acts_per_volume"] = int(acts)
+    if int(chapters_per_act) != 18:
+        overrides.setdefault("book", {})["default_chapters_per_act"] = int(chapters_per_act)
+    if int(start_year) != 2025:
+        overrides.setdefault("book", {})["start_year"] = int(start_year)
     if currencies:
-        cfg["style"]["currency_units"] = currencies
-        cfg["style"]["primary_currency"] = currencies[0]
-    cfg["features"]["canon_reference"] = bool(enable_canon)
+        overrides.setdefault("style", {})["currency_units"] = list(currencies)
+        overrides["style"]["primary_currency"] = currencies[0]
+    if enable_canon:
+        overrides.setdefault("features", {})["canon_reference"] = True
     if special_ledger_name:
-        cfg["features"]["special_ledger"]["enabled"] = True
-        cfg["features"]["special_ledger"]["name"] = special_ledger_name
+        overrides.setdefault("features", {})["special_ledger"] = {"enabled": True, "name": special_ledger_name}
+
+    def _deep_merge(dst, src):
+        """把覆盖项深合并进配置（dict 逐层下钻，其余值直接覆盖）。"""
+        for k, v in src.items():
+            if isinstance(v, dict) and isinstance(dst.get(k), dict):
+                _deep_merge(dst[k], v)
+            else:
+                dst[k] = v
+
+    def _fill_missing_defaults(c):
+        """旧配置缺段/缺键时以默认配置补齐（仅补缺失，绝不覆盖已有定制）。"""
+        for sect, dv in DEFAULT_CONFIG.items():
+            if sect not in c:
+                c[sect] = copy.deepcopy(dv)
+        for key in ("paths", "style", "features", "names"):
+            if isinstance(c.get(key), dict):
+                for k, dvk in DEFAULT_CONFIG.get(key, {}).items():
+                    c[key].setdefault(k, copy.deepcopy(dvk))
 
     created, skipped = [], []
+    cfg_path = root / CONFIG_FILENAME
+    old_cfg = None
+    if cfg_path.exists():
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                old_cfg = parsed
+        except Exception:
+            old_cfg = None  # 旧配置损坏按缺失处理：--force 时回退全新默认（原文件仍会留备份）
+
+    if cfg_path.exists() and not force:
+        # 已有配置且未 --force：跳过不落盘（沿用旧配置作为后续模板/目录基准）
+        skipped.append(CONFIG_FILENAME)
+        cfg = old_cfg if old_cfg is not None else copy.deepcopy(DEFAULT_CONFIG)
+        _fill_missing_defaults(cfg)
+    elif cfg_path.exists():
+        # --force 且已有配置：旧配置先备份到 backups_dir（带时间戳，不覆盖旧备份），
+        # 然后仅合并本次显式覆盖项写回——不再全量重置，保住用户的字数门/禁词/别名/qc 定制
+        bak_dir = root / (old_cfg or {}).get("paths", {}).get(
+            "backups_dir", DEFAULT_CONFIG["paths"]["backups_dir"]
+        )
+        bak_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        bak = bak_dir / f"{CONFIG_FILENAME}.{ts}.bak"
+        n = 1
+        while bak.exists():
+            bak = bak_dir / f"{CONFIG_FILENAME}.{ts}-{n}.bak"
+            n += 1
+        shutil.copy2(cfg_path, bak)
+        cfg = old_cfg if old_cfg is not None else copy.deepcopy(DEFAULT_CONFIG)
+        _fill_missing_defaults(cfg)
+        _deep_merge(cfg, overrides)
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        created.append(CONFIG_FILENAME)
+    else:
+        # 全新初始化：默认配置 + 显式覆盖（行为不变）
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        _deep_merge(cfg, overrides)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        created.append(CONFIG_FILENAME)
+
+    vol_rows = "\n".join(
+        f"| **第{num_to_cn(v)}卷** | 待定 | {start_year + v - 1}—{start_year + v - 1} 年 | 待填写 |"
+        for v in range(1, int(volumes) + 1)
+    )
 
     def write_if(rel, content):
         p = root / rel
@@ -382,13 +457,6 @@ def init_project(
             return
         p.write_text(content, encoding="utf-8", newline="\n")
         created.append(rel)
-
-    write_if(CONFIG_FILENAME, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
-
-    vol_rows = "\n".join(
-        f"| **第{num_to_cn(v)}卷** | 待定 | {start_year + v - 1}—{start_year + v - 1} 年 | 待填写 |"
-        for v in range(1, int(volumes) + 1)
-    )
     fmt_args = dict(
         title=title,
         protagonist=protagonist,
@@ -435,7 +503,7 @@ def main():
     ap.add_argument("--currency", default="", help="逗号分隔币制单位，如 '两,贯,文' 或 '灵石,仙晶'")
     ap.add_argument("--enable-canon", action="store_true", help="启用原著/设定参照模块（同人或厚重世界观用）")
     ap.add_argument("--enable-special-ledger", default="", help="启用可选特殊机制台账（如系统/法宝/契约，填名称）")
-    ap.add_argument("--force", action="store_true", help="覆盖已存在的模板文件")
+    ap.add_argument("--force", action="store_true", help="覆盖已存在的模板文件；已有 novel.config.json 时仅合并本次显式覆盖项（旧配置先备份到 work/backups，不重置其余定制）")
     a = ap.parse_args()
 
     currencies = [x.strip() for x in a.currency.replace("，", ",").split(",") if x.strip()] if a.currency else None

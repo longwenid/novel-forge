@@ -9,10 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_loader import load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline  # noqa: E402
-
-
-def chn(text):
-    return sorted({int(x) for x in re.findall(r"ch\s*(\d+)", text or "")})
+from outline_clue_util import clue_chapters  # noqa: E402
 
 
 def gaps(ns, lo, hi):
@@ -82,7 +79,7 @@ def run(v, cfg, out):
 
     rows = []
     for code, rowtext in (o.clues or {}).items():
-        ns = chn(rowtext)
+        ns = clue_chapters(rowtext)  # 兼容 chN 记法与多卷裸数字列（共用 outline_clue_util）
         if len(ns) >= 2 and ns[-1] - ns[0] >= clue_alert:
             rows.append((ns[-1] - ns[0], code, ns, len(set(ns))))
     rows.sort(reverse=True)

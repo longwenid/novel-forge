@@ -18,11 +18,29 @@ DEFAULT_ACT_VERBS = re.compile(
     r"转身|点头|摇头|叹道|皱眉|站起|坐下|伸手|举起|递过|拔出|冲上前)"
 )
 
-DEFAULT_EXCLUDE_DEAD_CTX = re.compile(
-    r"(?:当年|昔年|曾|牌位|墓|灵位|碑|死|坐化|已故|生前|遗|想起|亡|斩|诛|杀|"
-    r"尸|首级|头颅|祭|悼|殉|报丧|化灰|前辈|魂灯|旧事|战殁|陨落|阵亡|殉职|"
-    r"收敛|残甲|骨灰|回忆|追忆|忌日|坟|灵堂|遗愿|遗物|故去|离世|逝去)"
+# 追忆/提及/祭奠类引导词：仅当出现在角色名之前的行前缀时豁免（如「想起林惊鸿生前的笑」「灵堂内，林惊鸿…」）。
+# 旧版单字 死|斩|杀|曾|遗|亡|尸 在行内任意位置即豁免整行，导致「死死盯着」「杀气腾腾」「竟不曾」被误放行（漏报），
+# 现改为复合词表并限定位置；曾 用 (?<![不未竟从何似好])曾 排除「不曾/未曾/竟不曾」等否定语境。
+DEFAULT_EXCLUDE_DEAD_PREFIX = re.compile(
+    r"(?:当年|昔年|曾经|(?<![不未竟从何似好])曾|往昔|昔日|旧事|想起|忆起|回想|回忆|追忆|念及|提起|谈起|说起|"
+    r"生前|牌位|灵位|祠|灵堂|灵柩|棺|墓|碑|坟|陵|祭|悼|殉|忌日|报丧|讣告|挽联|骨灰|魂灯|葬|"
+    r"遗物|遗愿|遗像|遗言|遗训|遗诏|遗书|遗体|遗骸|遗容|尸体|尸首|尸骨|尸身|首级|头颅|残甲|收敛|化灰|"
+    r"已死|死了|死亡|身亡|已故|故去|离世|逝去|逝世|陨落|坐化|阵亡|战殁|殉职|殉难|殒命|毙命|归天|仙逝|"
+    r"病逝|战死|溺亡|横死|暴毙|惨死|遇害|遇刺|被杀|该死|死死|杀气|斩杀|击杀|杀死|诛杀|格杀|剿杀|虐杀)"
 )
+
+# 死亡断言/祭奠指称：仅当紧随角色名后 4 字窗口内出现时豁免（如「林惊鸿已死」「林惊鸿的牌位」「林惊鸿生前旧部」）。
+# 刻意不收 死死|杀气|该死|斩杀|击杀|杀死 等活人动作/情绪词——紧随名字出现时不豁免，避免复活锁漏报。
+DEFAULT_EXCLUDE_DEAD_WINDOW = re.compile(
+    r"(?:已死|死了|死亡|身亡|已故|故去|离世|逝去|逝世|陨落|坐化|阵亡|战殁|殉职|殉难|殒命|毙命|归天|仙逝|"
+    r"病逝|战死|溺亡|横死|暴毙|惨死|遇害|遇刺|被杀|葬身|生前|"
+    r"遗言|遗物|遗愿|遗像|遗体|遗骸|牌位|灵位|灵柩|灵前|尸骨|尸体|尸身|骨灰|之墓|墓前|坟前)"
+)
+
+# 对白统一统计口径（弯+直引号都计）：check_prose / style_profiler / check_prose_ext /
+# check_prose_continuity 一律 import 本正则，杜绝各文件口径漂移；
+# 直引号风格由 ctx.py 的 require_curly_quotes 门单独拦截，此处只做占比计量。
+DIALOG_RE = re.compile(r'[“"]([^”"]{1,500})[”"]')
 
 END_STATE_BLOCK_RE = re.compile(r"(?ms)\n*===\s*END_STATE\s*===\s*\r?\n.*\Z")
 
@@ -58,12 +76,30 @@ def load_guard_config(cfg, volume: int) -> dict:
     return merged
 
 
+def _dead_ctx_exempt(ln: str, name: str) -> bool:
+    """位置感知追忆/死亡陈述豁免（默认排除词表专用；自定义 exclude_ctx 保持行内任意位置命中的旧行为）：
+    1) 排除词出现在角色名之前的行前缀（记忆/提及类引导，如「想起林惊鸿生前的笑」）→ 豁免；
+    2) 死亡断言/祭奠词紧随名字后 4 字窗口内（如「林惊鸿已死」「林惊鸿的牌位」）→ 豁免；
+    3) 其余位置不豁免：「林惊鸿死死盯着他」「杀气腾腾地走上前来」等活人动作不再因单字 死/杀/曾 误放行。
+    """
+    start = 0
+    while True:
+        pos = ln.find(name, start)
+        if pos < 0:
+            return False
+        name_end = pos + len(name)
+        if DEFAULT_EXCLUDE_DEAD_PREFIX.search(ln[:pos]) or DEFAULT_EXCLUDE_DEAD_WINDOW.search(ln[name_end:name_end + 4]):
+            return True
+        start = name_end
+
+
 def run_guards(lines: list, chapter: int, guard_cfg: dict):
-    """对正文行列表执行配置化 0-Token 扩展检查。
+    """对正文行列表执行配置化 0-Token 扩展检查（先剥离章末 END_STATE 块，不计入守卫统计）。
 
     Returns:
         (issues: list[str], issue_lines: list[int])
     """
+    lines = strip_end_state_lines(lines)
     issues = []
     issue_lines = set()
     if not guard_cfg or not lines:
@@ -84,15 +120,23 @@ def run_guards(lines: list, chapter: int, guard_cfg: dict):
         if not name or dead_after is None or chapter <= int(dead_after):
             continue
         act_re = re.compile(dg["act_verbs"]) if dg.get("act_verbs") else DEFAULT_ACT_VERBS
-        exc_re = re.compile(dg["exclude_ctx"]) if dg.get("exclude_ctx") else DEFAULT_EXCLUDE_DEAD_CTX
+        exc_custom = str(dg.get("exclude_ctx") or "").strip()
+        exc_re = re.compile(exc_custom) if exc_custom else None
         for idx, raw_ln in enumerate(lines, 1):
             if idx == 1 and raw_ln.strip().startswith("#"):
                 continue
-            if name in raw_ln and act_re.search(raw_ln) and not exc_re.search(raw_ln):
-                issue_lines.add(idx)
-                issues.append(
-                    f"L{idx:03d}: 死亡锁告警——「{name}」已于第 {dead_after} 章后退场，疑被写活：「{raw_ln.strip()[:48]}」"
-                )
+            if name not in raw_ln or not act_re.search(raw_ln):
+                continue
+            if exc_re is not None:
+                # 自定义排除词保持旧行为：行内任意位置命中即豁免
+                if exc_re.search(raw_ln):
+                    continue
+            elif _dead_ctx_exempt(raw_ln, name):
+                continue
+            issue_lines.add(idx)
+            issues.append(
+                f"L{idx:03d}: 死亡锁告警——「{name}」已于第 {dead_after} 章后退场，疑被写活：「{raw_ln.strip()[:48]}」"
+            )
 
     # 2. 角色声纹机械锁
     for vr in voice_rules:
@@ -288,6 +332,23 @@ def strip_end_state_from_file(file_path) -> str:
     cleaned = raw[:m.start()].rstrip() + "\n"
     p.write_text(cleaned, encoding="utf-8", newline="\n")
     return extracted
+
+
+def strip_end_state_lines(lines: list[str]) -> list[str]:
+    """剥离行列表中的 === END_STATE === 终态块（识别逻辑与 detect_markdown_leakage 一致：
+    自该标记行起至文末全部视为终态回执）。供各门禁统计字数/禁词/守卫/文体计量前统一调用，
+    避免作者附在章末的终态核对行被计入正文口径；终态块只在文末出现，剥离不影响既有行号。"""
+    out = []
+    in_end_state = False
+    for raw_ln in lines:
+        s = raw_ln.rstrip("\r\n")
+        if re.match(r"^\s*===\s*END_STATE\s*===\s*$", s):
+            in_end_state = True
+            continue
+        if in_end_state:
+            continue
+        out.append(raw_ln)
+    return out
 
 
 def _status_path(cfg, volume: int) -> Path:

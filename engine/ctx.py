@@ -57,13 +57,36 @@ def out(*xs):
 
 def write(path, text):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with io.open(path, "w", encoding="utf-8", newline="\n") as f:
+    # 原子写：先写临时文件再 os.replace，避免并发/中断留下半截章包
+    tmp = Path(str(path) + ".tmp")
+    with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
+    os.replace(tmp, path)
     return len(text), text.count("\n")
 
 
+_OUTLINE_CACHE = {}
+
+
+def _file_stamp(p):
+    """文件指纹 (路径, mtime_ns, size)；读取失败以 None 标记（等价于视为未变）。"""
+    try:
+        st = Path(p).stat()
+        return (str(p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (str(p), None, None)
+
+
 def load_ctx(cfg, volume):
-    vols = {v: o for v in range(1, volume + 1) for o in [Outline(v, cfg)] if o.ok}
+    # 细纲解析缓存：键含 novel.config.json 与第 1..V 卷细纲的 (mtime, size)，任一变化即失效重析。
+    # Outline 构造后全库只读（调用方仅查询 chapters/people/clues），故直接缓存实例，不做防御性拷贝。
+    key = (_file_stamp(cfg.config_path),) + tuple(
+        _file_stamp(cfg.volume_outline_path(v)) for v in range(1, volume + 1)
+    )
+    vols = _OUTLINE_CACHE.get(key)
+    if vols is None:
+        vols = {v: o for v in range(1, volume + 1) for o in [Outline(v, cfg)] if o.ok}
+        _OUTLINE_CACHE[key] = vols
     if volume not in vols:
         sys.exit("找不到第%s卷细纲：%s" % (num_to_cn(volume), cfg.volume_outline_path(volume)))
     arch = Arch(volume, cfg)
@@ -138,7 +161,7 @@ def build_chapters(ctx, lo, hi, include_prev_tail=True):
             "\n\n### 上一章终态核对（第 %d 章 END_STATE；硬状态唯一承接源）\n\n- %s" % (prev_es_ch, prev_es_txt)
         ) + prev_tail_block
 
-    # v2 事件溯源世界内核：若项目启用 ledger/events，自动注入 KV-Cache 冻结前缀哈希 + 最小因果光锥 + 认知迷雾锁 + 伏笔雷达
+    # v2 事件溯源世界内核：若项目启用 ledger/events，自动注入规范指纹哈希（冻结前缀，审计用途）+ 最小因果光锥 + 认知迷雾锁 + 伏笔雷达
     if wk.has_world_ledger(cfg):
         lc = nc.compile_light_cone(
             cfg, V, lo,
@@ -244,7 +267,12 @@ def build_chapters(ctx, lo, hi, include_prev_tail=True):
 def cmd_chapter(a, cfg):
     if a.chapter is None and not a.chapters:
         sys.exit("需要 --chapter K 或 --chapters A B")
-    lo, hi = (a.chapter, a.chapter) if a.chapter is not None else tuple(a.chapters)
+    if a.chapter is not None:
+        lo, hi = a.chapter, a.chapter
+    else:
+        if a.chapters[0] > a.chapters[1]:
+            sys.exit("chapter 参数错误：--chapters 需升序区间（前小后大），当前 %d %d；示例：--chapters 3 5" % tuple(a.chapters))
+        lo, hi = a.chapters
     name = "ch%03d.md" % lo if lo == hi else "ch%03d-%03d.md" % (lo, hi)
     path = cfg.volume_work_dir(a.volume) / "ctx" / name
 
@@ -255,11 +283,15 @@ def cmd_chapter(a, cfg):
         cfg.path("style_guide"),
         cfg.path("style_profile"),
         cfg.path("style_exemplars"),
-        cfg.path("style_fingerprint"),
         cfg.path("voice_manual"),
         cfg.path("voice_stages"),
         cfg.volume_work_dir(a.volume) / "ctx_cards_extra.md",
     ]
+    # 前卷细纲也进缓存键：章包经 load_ctx 装载第 1..V 全部卷并遍历前卷人物/线索，前卷改纲必须重出章包
+    for pv in range(1, a.volume):
+        prev_outline = cfg.volume_outline_path(pv)
+        if prev_outline.exists():
+            deps.append(prev_outline)
     if lo > 1:
         pf = ctx_prose_review.find_prose_file(cfg, a.volume, lo - 1)
         if pf:
@@ -311,6 +343,8 @@ def cmd_prose_review(a, cfg):
 
 
 def cmd_batch_review(a, cfg):
+    if a.from_ch > a.to_ch:
+        sys.exit("batch-review 参数错误：--from %d 大于 --to %d，请写升序区间；示例：--from 3 --to 5" % (a.from_ch, a.to_ch))
     ctx = load_ctx(cfg, a.volume)
     p, nc, nl = ctx_prose_review.build_batch_review_pack(ctx, a.from_ch, a.to_ch)
     out("%s：%d 行，%d 字符（连续性批量复核包 ch%d—%d）" % (cfg.rel_posix(p), nl, nc, a.from_ch, a.to_ch))
@@ -323,13 +357,23 @@ def cmd_get(a, cfg):
     else:
         ctx = None
     if kind == "chapter":
-        v, sep, k = key.partition(":")
-        v, k = (int(v), k) if sep else (a.volume, v)
-        lo, _, hi = k.partition("-")
+        head, sep, tail = key.partition(":")
+        k_part = tail if sep else key  # 无卷前缀时整键即章键
+        try:
+            v = int(head) if sep else a.volume
+            lo_s, _, hi_s = k_part.partition("-")
+            lo, hi = int(lo_s), int(hi_s or lo_s)
+        except ValueError:
+            sys.exit(
+                "get chapter 键「%s」无法解析为章号：应为「章」或「卷:章」，章支持单章或升序区间；"
+                "合法示例：12、2:12、2:10-14（反向区间如 5-3 请改写为 3-5）" % key
+            )
+        if hi < lo:
+            sys.exit("get chapter 键「%s」是反向区间（%d > %d），请写升序区间，如：%d-%d" % (key, lo, hi, hi, lo))
         o = ctx.vols.get(v) or Outline(v, cfg)
         if not o.ok:
             sys.exit("没有第%s卷细纲" % num_to_cn(v))
-        for n in range(int(lo), int(hi or lo) + 1):
+        for n in range(lo, hi + 1):
             out(o.chapters[n]["raw"] if n in o.chapters else "〔第 %d 章不存在〕" % n, "\n")
     elif kind == "voice":
         out(ctx.card_text(ctx.find_person(key), a.chapter, []))
@@ -344,7 +388,14 @@ def cmd_get(a, cfg):
     elif kind == "clue":
         head, sep, tail = key.partition(":")
         if sep:
-            ctx, key = load_ctx(cfg, int(head)), tail
+            try:
+                v_head = int(head)
+            except ValueError:
+                sys.exit(
+                    "get clue 键「%s」的卷前缀「%s」不是数字：应为「卷:线索编号」或单「线索编号」；"
+                    "合法示例：S3、C12、2:S5（第2卷的 S3）" % (key, head)
+                )
+            ctx, key = load_ctx(cfg, v_head), tail
         out(ctx.clue_text(codes(key, cfg.style.get("clue_prefixes", "SCRU")), a.chapter, a.chapter))
     elif kind == "dossier":
         ev = events(ctx, ctx.find_person(key), a.chapter, 40, 3)
@@ -428,7 +479,8 @@ def cmd_check(a, cfg):
     ch = o.chapters[a.chapter]
     dup_files = []
     if a.file:
-        files = [a.file]
+        # 入口即解析为绝对路径：子进程 cwd=项目根、父进程按进程 cwd，两处解析必须一致
+        files = [str(Path(a.file).expanduser().resolve())]
     else:
         found = ctx_prose_review.find_prose_files(cfg, a.volume, a.chapter)
         if len(found) > 1:
@@ -452,6 +504,9 @@ def cmd_check(a, cfg):
 
     bans = vol_bans(cfg, a.volume, a.chapter)
     guard_cfg = prose_guards.load_guard_config(cfg, a.volume)
+    # 禁词扫描前剥离 END_STATE 终态块：终态核对行属机器对账不是正文，混入会误报禁词
+    # （依赖 prose_guards.strip_end_state_lines(lines: list[str]) -> list[str]，并行开发未落地时按原行扫描）
+    strip_es = getattr(prose_guards, "strip_end_state_lines", None)
     supp_issues = []
     issue_lines = set()
     if dup_files:
@@ -463,13 +518,15 @@ def cmd_check(a, cfg):
             supp_issues.append("L001: 首行应为「%s」，实际「%s」" % (want, lines[0].strip()[:40] if lines else ""))
             issue_lines.add(1)
         body = "\n".join(lines[1:])
+        scan_lines = strip_es(lines) if strip_es else lines
+        scan_body = "\n".join(scan_lines[1:])
         for w in bans:
-            if w and w in body:
-                hit_lns = [i for i, ln in enumerate(lines[1:], 2) if w in ln]
+            if w and w in scan_body:
+                hit_lns = [i for i, ln in enumerate(scan_lines[1:], 2) if w in ln]
                 for ln_no in hit_lns[:5]:
                     issue_lines.add(ln_no)
                 ln_tag = ("（" + ",".join("L%03d" % x for x in hit_lns[:5]) + "）") if hit_lns else ""
-                supp_issues.append("本卷禁词「%s」命中 %d 处%s" % (w, body.count(w), ln_tag))
+                supp_issues.append("本卷禁词「%s」命中 %d 处%s" % (w, scan_body.count(w), ln_tag))
         # BUG FIXED: real fullwidth space \u3000 instead of literal "\\u3000"
         for w, label in (("\u3000", "全角空格"), ("下称", "细纲括注「下称」")):
             if w in body:

@@ -40,8 +40,8 @@ def render_dashboard_html(cfg, state: dict = None) -> Path:
     if not TEMPLATE_PATH.exists():
         raise FileNotFoundError(f"找不到看板前端模板：{TEMPLATE_PATH}")
     tpl = TEMPLATE_PATH.read_text(encoding="utf-8")
-    # 防止 </script> 闭合注入
-    payload = json.dumps(state, ensure_ascii=False).replace("</", "<\\/")
+    # 防注入：所有 "<" 一律转义为 \u003c（覆盖 </script> 闭合、<!-- 注释及 script 双重转义吞页变体）
+    payload = json.dumps(state, ensure_ascii=False).replace("<", "\\u003c")
     if STATE_PLACEHOLDER in tpl:
         html = tpl.replace(STATE_PLACEHOLDER, payload, 1)
     else:
@@ -55,8 +55,11 @@ def _check_existing_server(meta_path: Path, expected_project: str = ""):
         return None
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if expected_project and meta.get("project") and Path(meta["project"]).resolve() != Path(expected_project).resolve():
-            return None
+        if expected_project:
+            # meta 缺 project 字段同样视为不可信（不可复用可能绑定旧项目的服务）
+            mp = str(meta.get("project") or "").strip()
+            if not mp or Path(mp).resolve() != Path(expected_project).resolve():
+                return None
         url = meta.get("url", "").rstrip("/")
         if not url:
             return None
@@ -145,7 +148,8 @@ def serve_forever(cfg, port: int = 0):
                     _, st = wt.read_live_state(str(cfg.root))
                     st["server_url"] = url
                     tpl = TEMPLATE_PATH.read_text(encoding="utf-8")
-                    payload = json.dumps(st, ensure_ascii=False).replace("</", "<\\/")
+                    # 防注入：所有 "<" 一律转义为 \u003c（覆盖 </script> 闭合、<!-- 注释及 script 双重转义吞页变体）
+                    payload = json.dumps(st, ensure_ascii=False).replace("<", "\\u003c")
                     html = tpl.replace(STATE_PLACEHOLDER, payload, 1) if STATE_PLACEHOLDER in tpl else tpl
                     self._send(200, "text/html; charset=utf-8", html.encode("utf-8"))
                 except Exception as e:
@@ -213,25 +217,29 @@ def main():
     if a.serve and a.bg:
         server_info = start_background_server(cfg, a.port)
         st["server_url"] = server_info.get("url", "")
-        wt._atomic_write_json(wt.state_path_for(cfg), st)
+        # 与 MCP 端同款契约：工作流运行中严禁写回 state，避免读取时刻的旧快照覆盖 tracker 最新 flush
+        if (st.get("active_run") or {}).get("status") != "running":
+            wt._atomic_write_json(wt.state_path_for(cfg), st)
 
     html_path = render_dashboard_html(cfg, st)
     if a.open:
         target = server_info["url"] if server_info else html_path.as_uri()
         webbrowser.open(target)
 
+    book = st.get("book") or {}
+    tok = st.get("tokens") or {}
     out_obj = {
         "dashboard_html": html_path.as_posix(),
         "dashboard_rel": cfg.rel_posix(html_path),
         "state_json": wt.state_path_for(cfg).as_posix(),
         "server_url": server_info.get("url", "") if server_info else "",
-        "overall_progress_pct": st["book"]["overall_progress_pct"],
-        "completed_chapters": st["book"]["completed_chapters"],
-        "planned_chapters": st["book"]["planned_chapters"],
-        "accounting_mode": st["tokens"].get("accounting_mode", "deterministic_estimate"),
-        "cumulative_tokens": st["tokens"]["cumulative_total"],
-        "cumulative_cache_read": st["tokens"].get("cumulative_cache_read", 0),
-        "savings_pct": st["tokens"]["savings_pct"],
+        "overall_progress_pct": book.get("overall_progress_pct", 0.0),
+        "completed_chapters": book.get("completed_chapters", 0),
+        "planned_chapters": book.get("planned_chapters", 0),
+        "accounting_mode": tok.get("accounting_mode", "deterministic_estimate"),
+        "cumulative_tokens": tok.get("cumulative_total", 0),
+        "cumulative_cache_read": tok.get("cumulative_cache_read", 0),
+        "savings_pct": tok.get("savings_pct", 0.0),
     }
     sys.stdout.reconfigure(encoding="utf-8")
     if a.json:

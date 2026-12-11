@@ -45,6 +45,21 @@ def _safe_filename(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|\r\n]+', "_", str(name or "未命名长篇")).strip(" .") or "未命名长篇"
 
 
+def _compress_vol_ranges(vols) -> str:
+    """把卷号列表压缩为紧凑范围串：[1,2,3]→'1-3'，[1,2,5]→'1-2_5'，[4]→'4'。"""
+    vs = sorted(set(int(x) for x in vols))
+    runs = []
+    start = prev = vs[0]
+    for x in vs[1:]:
+        if x == prev + 1:
+            prev = x
+        else:
+            runs.append((start, prev))
+            start = prev = x
+    runs.append((start, prev))
+    return "_".join(f"{a}-{b}" if b > a else str(a) for a, b in runs)
+
+
 def _clean_chapter_for_release(raw_text: str, ch_num: int, fallback_title: str):
     """清洗单章正文用于正式版发布：剥离 END_STATE、HTML 注释与 Markdown 排版语法，提取标题与干净段落。"""
     text = prose_guards.END_STATE_BLOCK_RE.sub("", raw_text.replace("\r\n", "\n")).strip()
@@ -164,6 +179,7 @@ def run_final_qc(cfg, vol_list, require_deep_qc=None):
     warnings = []
     volumes_report = []
     collected_volumes = []
+    fp_chapters = []  # 复用编译循环已加载的正文原文派生指纹条目，避免指纹计算第三次读盘（TOCTOU）
 
     # 0. Active QC workflow lock guard: block publishing if a QC workflow is currently running
     ws_state_p = cfg.path("reports_dir") / "workshop-state.json"
@@ -206,6 +222,7 @@ def run_final_qc(cfg, vol_list, require_deep_qc=None):
 
     total_chapters = 0
     total_chars = 0
+    outlineless_vols = False  # 存在无细纲的卷（存量导入场景）
 
     for v in vol_list:
         vcn = num_to_cn(v)
@@ -221,6 +238,7 @@ def run_final_qc(cfg, vol_list, require_deep_qc=None):
         if o.ok and o.chapters:
             expected_chs = sorted(o.chapters.keys())
         else:
+            outlineless_vols = True
             scanned = ctx_prose_review.scan_prose_dir(cfg.prose_dir(v))
             expected_chs = sorted(scanned.keys())
             if not expected_chs:
@@ -232,6 +250,16 @@ def run_final_qc(cfg, vol_list, require_deep_qc=None):
         vol_chapters_data = []
         vol_chars = 0
         vol_blockers = 0
+
+        # 双向对称门（ORPHAN）：细纲缺行/改号导致「正文存在但细纲无对应章」的成品章必须阻塞。
+        # 否则下方编译循环只遍历细纲 expected 集合，这些章既不进质检也不进编译，正式版会静默缺章。
+        orphan = []
+        if o.ok and o.chapters:
+            expected_set = set(expected_chs)
+            orphan = [c for c in sorted(ctx_prose_review.scan_prose_dir(cfg.prose_dir(v)).keys()) if c not in expected_set]
+            for c in orphan:
+                blockers.append(f"[卷{vcn} ch{c:03d}] 正文存在但细纲无对应章行（ORPHAN），须补齐细纲或归档成品章后再发布")
+                vol_blockers += 1
 
         for ch in expected_chs:
             found = ctx_prose_review.find_prose_files(cfg, v, ch)
@@ -255,6 +283,17 @@ def run_final_qc(cfg, vol_list, require_deep_qc=None):
                     vol_blockers += 1
 
             raw_text = read_text(pf)
+            # 用本次已读入的原文派生指纹条目：body 与 load_manuscript_chapters 项目模式同走
+            # manuscript_qc._clean_body_lines，保证与 compute_manuscript_fingerprint(cfg, vol_list=…)
+            # 逐字节一致（契约：两处 body 派生保持同步），从而消除发布门控的第三次读盘。
+            _fp_lines, _fp_paras = manuscript_qc._clean_body_lines(raw_text)
+            fp_chapters.append({
+                "volume": v,
+                "chapter": ch,
+                "file": pf.name,
+                "body": "\n".join(_fp_paras),
+                "chars": manuscript_qc._cjk_char_count(_fp_paras),
+            })
             raw_lines = raw_text.split("\n")
             g_issues, _g_lines = prose_guards.run_guards(raw_lines, ch, guard_cfg)
             if g_issues:
@@ -265,10 +304,11 @@ def run_final_qc(cfg, vol_list, require_deep_qc=None):
             st_rec = ch_status_map.get(str(ch))
             if isinstance(st_rec, dict):
                 st_stage = str(st_rec.get("stage") or "")
-                st_gate = bool(st_rec.get("gate_passed", True))
+                # 门控判据：写入方 prose_guards.save_chapter_status 落盘的键是 gate_ok；旧键 gate_passed 仅向后兼容
+                st_gate = bool(st_rec.get("gate_ok", st_rec.get("gate_passed", True)))
                 if st_stage in ("drafted", "warning") or not st_gate:
                     blockers.append(
-                        f"[卷{vcn} ch{ch:03d} 质检未完结] 章节终态为「{st_stage or '未定稿'}」（gate_passed={st_gate}），须完成门控与审稿后再发布"
+                        f"[卷{vcn} ch{ch:03d} 质检未完结] 章节终态为「{st_stage or '未定稿'}」（gate_ok={st_gate}），须完成门控与审稿后再发布"
                     )
                     vol_blockers += 1
 
@@ -284,6 +324,7 @@ def run_final_qc(cfg, vol_list, require_deep_qc=None):
             expected=len(expected_chs),
             present=len(vol_chapters_data),
             missing=missing,
+            orphan=orphan,
             dups=dups,
             chars=vol_chars,
             blockers=vol_blockers,
@@ -328,7 +369,16 @@ def run_final_qc(cfg, vol_list, require_deep_qc=None):
             warnings.append(f"[单章口头禅热力] 共 {sw['tic_heatmap']['hot_chapter_count']} 章命中阈值，详见 {sw.get('report_md', 'manuscript-sweep.md')}")
 
     # 4. 完本深度质检签章与全书正文 SHA-256 指纹强门控（杜绝“质检未结束/过期/仍有 S·A 硬伤就发布正式版”）
-    fp_info = manuscript_qc.compute_manuscript_fingerprint(cfg, vol_list=vol_list) if total_chapters > 0 else {"manuscript_sha256": ""}
+    # 指纹复用编译循环已加载的正文内容计算（chapters= 入参），消除第三次读盘导致的
+    # 「manifest 指纹与编译产物不一致」TOCTOU 窗口；sweep 的中间重读无法避免，予以保留。
+    # 例外：无细纲的存量卷无法从循环侧重建 audit 侧章集合（load_manuscript_chapters 的回退扫描
+    # 只认阿拉伯数字章名），此时回退官方函数重读一次，保证与深度质检报告指纹可比。
+    if total_chapters <= 0:
+        fp_info = {"manuscript_sha256": ""}
+    elif outlineless_vols:
+        fp_info = manuscript_qc.compute_manuscript_fingerprint(cfg, vol_list=vol_list)
+    else:
+        fp_info = manuscript_qc.compute_manuscript_fingerprint(cfg, chapters=fp_chapters)
     cur_sha = fp_info.get("manuscript_sha256", "")
     need_deep = bool((cfg.qc or {}).get("require_deep_audit_before_release", True)) if require_deep_qc is None else bool(require_deep_qc)
     if need_deep and total_chapters > 0:
@@ -384,13 +434,13 @@ def write_qc_reports(cfg, qc):
         "",
         "## 分卷统计",
         "",
-        "| 卷 | 规划章 | 实到章 | 缺章 | 重复章 | 净字数 | 阻塞数 |",
-        "| --- | ---: | ---: | --- | --- | ---: | ---: |",
+        "| 卷 | 规划章 | 实到章 | 缺章 | 细纲缺行(多出章) | 重复章 | 净字数 | 阻塞数 |",
+        "| --- | ---: | ---: | --- | --- | --- | ---: | ---: |",
     ]
     for vs in qc["volume_stats"]:
         lines.append(
             f"| 第{vs['volume_cn']}卷 | {vs['expected']} | {vs['present']} | "
-            f"{vs['missing'] or '无'} | {list(vs['dups'].keys()) or '无'} | {vs['chars']:,} | {vs['blockers']} |"
+            f"{vs['missing'] or '无'} | {vs.get('orphan') or '无'} | {list(vs['dups'].keys()) or '无'} | {vs['chars']:,} | {vs['blockers']} |"
         )
     if qc["blockers"]:
         lines += ["", "## 阻塞项清单（须清零后再发布）", ""]
@@ -606,11 +656,15 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0",
     safe_title = _safe_filename(book_title)
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    md_path = rel_dir / f"{safe_title}_正式版.md"
-    txt_path = rel_dir / f"{safe_title}_正式版.txt"
-    epub_path = rel_dir / f"{safe_title}_正式版.epub"
-    split_dir = rel_dir / "分章正文"
-    manifest_path = rel_dir / "release-manifest.json"
+    # 子集发布（vol_list 非全卷）时产物名追加卷范围后缀，避免子集发布静默覆盖全本产物；全集发布保持原文件名
+    full_vols = list(range(1, int(cfg.volume_count()) + 1))
+    vol_tag = f"_v{_compress_vol_ranges(vol_list)}" if vol_list and sorted(set(int(x) for x in vol_list)) != full_vols else ""
+
+    md_path = rel_dir / f"{safe_title}_正式版{vol_tag}.md"
+    txt_path = rel_dir / f"{safe_title}_正式版{vol_tag}.txt"
+    epub_path = rel_dir / f"{safe_title}_正式版{vol_tag}.epub"
+    split_dir = rel_dir / ("分章正文" if not vol_tag else f"分章正文{vol_tag}")
+    manifest_path = rel_dir / ("release-manifest.json" if not vol_tag else f"release-manifest{vol_tag}.json")
 
     # Build Markdown release
     md_lines = [

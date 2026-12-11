@@ -41,7 +41,8 @@ import ctx_prose_review  # noqa: E402
 import workshop_telemetry as wt  # noqa: E402
 
 cfg = load_config(str(project_root))
-vol_list = expand_volume_spec(args.get("volumes"), cfg)
+# 卷参数契约：expand_volume_spec(spec, max_vol) 第二参为卷数上界；不传卷时默认按配置卷数展开全部卷
+vol_list = expand_volume_spec(str(args.get("volumes") or f"1-{cfg.volume_count()}"), max_vol=cfg.volume_count())
 eval_model = args.get("model") or cfg.budget.get("act_review_model", "flash")
 k_samples = max(3, int(args.get("samples_per_vol", 6)))
 
@@ -136,9 +137,12 @@ def make_reviewer(item):
 3. **retention_score & retention_verdict（追读意愿）**：黄金开篇转化率、章末钩子牵引力与最大弃书高危区。
 4. **other_issues（隐蔽问题排查，2–4 条）**：重点关注后台台账/家当报菜名入侵正文、标志物动作宏复读、主角冷感过重、专业术语门槛与平台合规风险。
 
-完成后调用 finish 返回结构化 JSON。
+完成后调用 finish 返回结构化 JSON（返回 JSON 中的 volume 字段仅作占位，实际卷号以编排器按任务分配的为准并自动回填覆盖）。
 """
-    return agent(prompt=prompt, schema=schema, role=f"读者体验评审-V{item['vol']}", model=eval_model)
+    res = agent(prompt=prompt, schema=schema, role=f"读者体验评审-V{item['vol']}", model=eval_model)
+    # 编排器按任务回填卷号，不信任模型自填，防止全书评分矩阵静默串卷（与顺序无关，直接取本任务分配的卷号）
+    res["volume"] = item["vol"]
+    return res
 
 results = await parallel(vol_tasks, make_reviewer) if vol_tasks else []
 results.sort(key=lambda r: r["volume"])

@@ -44,6 +44,10 @@ BLANK_RUN_RE = re.compile(r"\n{4,}")
 INTERNAL_THOUGHT_RE = re.compile(
     r"(?:心想|暗道|心中暗忖|心里盘算|暗自思忖|内心一震|心头一沉|心中大骇|暗自冷笑|暗想|心底涌起|心里暗骂|心中暗惊|心下盘算|暗自琢磨)"
 )
+# 转述/回溯引导词：紧邻 POV 触发词前出现时，多为转述/回想他人旧话而非视角偏移（初筛降噪）
+RETELL_LEAD_RE = re.compile(
+    r"(?:转述|复述|转达|援引|引述|提到|说起|谈起|讲起|记得|想起|忆起|回想|回忆|追忆|道过|说过|讲过|提过|念过)"
+)
 TELL_EMOTION_RE = re.compile(
     r"(?:非常愤怒|十分紧张|感到很害怕|气氛很紧张|心中十分高兴|无比绝望|顿时大怒|不由大喜|"
     r"极其愤怒|很是得意|十分震惊|心里很慌|情绪非常激动|非常伤心|十分害怕|非常开心|感到十分愤怒|"
@@ -118,6 +122,30 @@ def _clean_body_lines(raw_text: str):
     return raw_lines, body
 
 
+class _LazyBodyChapter(dict):
+    """章节字典：`body` 不再常驻（每章省去第三份全文副本），按需由 body_paras join 惰性派生。
+
+    兼容既有消费方的 `ch["body"]` / `ch.get("body")` / `"body" in ch` 访问；
+    其余键（lines / body_paras / chars 等）行为与普通 dict 完全一致。
+    注意：keys()/items() 不含 "body"，因此惰性键不会进入 JSON 序列化（现有产物从不序列化章节字典）。
+    """
+    __slots__ = ()
+
+    def __getitem__(self, key):
+        if key == "body":
+            return "\n".join(self["body_paras"])
+        return dict.__getitem__(self, key)
+
+    def get(self, key, default=None):
+        if key == "body":
+            paras = dict.get(self, "body_paras")
+            return "\n".join(paras) if paras is not None else default
+        return dict.get(self, key, default)
+
+    def __contains__(self, key):
+        return key == "body" or dict.__contains__(self, key)
+
+
 def _cjk_char_count(paras) -> int:
     return sum(len(re.sub(r"\s+", "", p)) for p in paras)
 
@@ -172,19 +200,18 @@ def _split_single_manuscript(path: Path) -> list:
         if body_paras and CHAPTER_HEAD_RE.match(body_paras[0]):
             body_paras = body_paras[1:]
         ch_num = cur_ch if cur_ch is not None else (len(chapters) + 1)
-        chapters.append({
-            "global_idx": len(chapters) + 1,
-            "volume": cur_vol,
-            "chapter": ch_num,
-            "title": cur_title or f"第 {ch_num} 章",
-            "file": f"{path.name}:L{cur_start_line}",
-            "path": str(path),
-            "start_line": cur_start_line,
-            "lines": raw_lines,
-            "body_paras": body_paras,
-            "body": "\n".join(body_paras),
-            "chars": _cjk_char_count(body_paras),
-        })
+        chapters.append(_LazyBodyChapter(
+            global_idx=len(chapters) + 1,
+            volume=cur_vol,
+            chapter=ch_num,
+            title=cur_title or f"第 {ch_num} 章",
+            file=f"{path.name}:L{cur_start_line}",
+            path=str(path),
+            start_line=cur_start_line,
+            lines=raw_lines,
+            body_paras=body_paras,
+            chars=_cjk_char_count(body_paras),
+        ))
         cur_buf = []
 
     for idx, ln in enumerate(lines, 1):
@@ -213,19 +240,18 @@ def _split_single_manuscript(path: Path) -> list:
 
     if not chapters and text.strip():
         raw_lines, body_paras = _clean_body_lines(text)
-        chapters.append({
-            "global_idx": 1,
-            "volume": 1,
-            "chapter": 1,
-            "title": path.stem,
-            "file": path.name,
-            "path": str(path),
-            "start_line": 1,
-            "lines": raw_lines,
-            "body_paras": body_paras,
-            "body": "\n".join(body_paras),
-            "chars": _cjk_char_count(body_paras),
-        })
+        chapters.append(_LazyBodyChapter(
+            global_idx=1,
+            volume=1,
+            chapter=1,
+            title=path.stem,
+            file=path.name,
+            path=str(path),
+            start_line=1,
+            lines=raw_lines,
+            body_paras=body_paras,
+            chars=_cjk_char_count(body_paras),
+        ))
     return chapters
 
 
@@ -264,19 +290,18 @@ def load_manuscript_chapters(cfg, source=None, volumes=None) -> dict:
                 raw = fp.read_text(encoding="utf-8", errors="replace")
                 raw_lines, body_paras = _clean_body_lines(raw)
                 first_h = next((ln[2:].strip() for ln in raw_lines if ln.startswith("# ")), fp.stem)
-                chapters.append({
-                    "global_idx": len(chapters) + 1,
-                    "volume": 1,
-                    "chapter": cnum,
-                    "title": first_h,
-                    "file": fp.name,
-                    "path": str(fp),
-                    "start_line": 1,
-                    "lines": raw_lines,
-                    "body_paras": body_paras,
-                    "body": "\n".join(body_paras),
-                    "chars": _cjk_char_count(body_paras),
-                })
+                chapters.append(_LazyBodyChapter(
+                    global_idx=len(chapters) + 1,
+                    volume=1,
+                    chapter=cnum,
+                    title=first_h,
+                    file=fp.name,
+                    path=str(fp),
+                    start_line=1,
+                    lines=raw_lines,
+                    body_paras=body_paras,
+                    chars=_cjk_char_count(body_paras),
+                ))
         else:
             raise FileNotFoundError(f"找不到完本输入源：{source}")
     else:
@@ -302,19 +327,18 @@ def load_manuscript_chapters(cfg, source=None, volumes=None) -> dict:
                 raw = fp.read_text(encoding="utf-8", errors="replace")
                 raw_lines, body_paras = _clean_body_lines(raw)
                 first_h = next((ln[2:].strip() for ln in raw_lines if ln.startswith("# ")), fp.stem)
-                chapters.append({
-                    "global_idx": len(chapters) + 1,
-                    "volume": v,
-                    "chapter": ch,
-                    "title": first_h,
-                    "file": cfg.rel_posix(fp),
-                    "path": str(fp),
-                    "start_line": 1,
-                    "lines": raw_lines,
-                    "body_paras": body_paras,
-                    "body": "\n".join(body_paras),
-                    "chars": _cjk_char_count(body_paras),
-                })
+                chapters.append(_LazyBodyChapter(
+                    global_idx=len(chapters) + 1,
+                    volume=v,
+                    chapter=ch,
+                    title=first_h,
+                    file=cfg.rel_posix(fp),
+                    path=str(fp),
+                    start_line=1,
+                    lines=raw_lines,
+                    body_paras=body_paras,
+                    chars=_cjk_char_count(body_paras),
+                ))
 
     # Detect chapter number jumps within each volume
     by_vol = defaultdict(list)
@@ -339,26 +363,42 @@ def load_manuscript_chapters(cfg, source=None, volumes=None) -> dict:
     }
 
 
+def _alias_to_canon_map(cfg) -> dict:
+    """从 cfg.names.aliases 构建「别名 → 规范名」归一映射（键值相同或空值条目跳过）。"""
+    out = {}
+    for al, full in ((cfg.names or {}).get("aliases") or {}).items():
+        al, full = str(al or "").strip(), str(full or "").strip()
+        if al and full and al != full:
+            out[al] = full
+    return out
+
+
 def _collect_registered_entities(cfg, chapters: list):
-    """汇总项目已知人物/实体/道具与死亡名单（零硬编码，100% 配置与语料驱动）。"""
+    """汇总项目已知人物/实体/道具与死亡名单（零硬编码，100% 配置与语料驱动）。
+
+    别名统一归并到规范名：known 只收规范名（full），死亡名单先经「别名→规范名」映射归一，
+    避免同一角色因别名被拆成多个条目、或别名口径的死者漏掉蒸发豁免。
+    """
     known = set()
     dead_names = set()
+    alias_to_full = _alias_to_canon_map(cfg)
 
     prot = str((cfg.book or {}).get("protagonist") or "").strip()
     if 2 <= len(prot) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", prot):
-        known.add(prot)
-    for al, full in ((cfg.names or {}).get("aliases") or {}).items():
-        for nm in (al, full):
-            nm = str(nm or "").strip()
-            if 2 <= len(nm) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", nm):
-                known.add(nm)
+        known.add(alias_to_full.get(prot, prot))
+    # 别名不作独立实体：只登记规范名一侧（别名命中由词典/蒸发雷达折算进规范名）
+    for _al, full in ((cfg.names or {}).get("aliases") or {}).items():
+        full = str(full or "").strip()
+        if 2 <= len(full) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", full):
+            known.add(full)
 
-    # Dead guards from config & vol ctx.json
+    # Dead guards from config & vol ctx.json（死亡名单归一到规范名，别名口径的死者同样能豁免）
     for v in range(1, cfg.volume_count() + 1):
         gcfg = prose_guards.load_guard_config(cfg, v)
         for dg in (gcfg.get("dead_guards") or []):
             nm = str(dg.get("name") or "").strip()
             if nm:
+                nm = alias_to_full.get(nm, nm)
                 dead_names.add(nm)
                 if 2 <= len(nm) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", nm):
                     known.add(nm)
@@ -369,7 +409,7 @@ def _collect_registered_entities(cfg, chapters: list):
                 for part in re.split(r"[／/·]", nm):
                     part = part.strip()
                     if 2 <= len(part) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", part):
-                        known.add(part)
+                        known.add(alias_to_full.get(part, part))
 
     # World kernel entities & items
     if wk.has_world_ledger(cfg):
@@ -378,9 +418,9 @@ def _collect_registered_entities(cfg, chapters: list):
             for nm, alive in conn.execute("SELECT name, alive FROM entities").fetchall():
                 nm = str(nm or "").strip()
                 if 2 <= len(nm) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", nm):
-                    known.add(nm)
+                    known.add(alias_to_full.get(nm, nm))
                 if alive == 0 and nm:
-                    dead_names.add(nm)
+                    dead_names.add(alias_to_full.get(nm, nm))
             for nm, in conn.execute("SELECT name FROM items").fetchall():
                 nm = str(nm or "").strip()
                 if 2 <= len(nm) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", nm):
@@ -633,6 +673,12 @@ def detect_micro_prose_signals(
     )
     pov_re = None
     if pov_mode == "third_limited" and other_cast:
+        if len(other_cast) > 120:
+            # cast 截断不再静默：stderr 提示一次（含被截断数量），被截断名字不参与 POV 初筛
+            print(
+                f"[manuscript_qc] POV 限知初筛角色表超限：仅取最长前 120 个名字（截断 {len(other_cast) - 120} 个）",
+                file=sys.stderr,
+            )
         cast_pat = "|".join(re.escape(n) for n in other_cast[:120])
         pov_re = re.compile(rf"({cast_pat})[^。！？；\n]{{0,12}}({INTERNAL_THOUGHT_RE.pattern})")
 
@@ -700,12 +746,18 @@ def detect_micro_prose_signals(
             # Strip quoted dialogue before POV & Tell-Don't-Show checks
             narr = QUOTE_STRIP_RE.sub("", raw_ln)
             if pov_re:
-                pm = pov_re.search(narr)
-                if pm:
+                for pm in pov_re.finditer(narr):
+                    # 紧邻触发词前是转述/回溯引导（如「复述了阿尔杰暗道过的那句价码」）时，
+                    # 属转述/回想他人旧话而非视角偏移，不告警
+                    if RETELL_LEAD_RE.search(narr[max(0, pm.start() - 12):pm.start()]):
+                        continue
+                    if narr[pm.end():pm.end() + 1] == "过":
+                        continue
                     pov_alerts.append({
                         "volume": ch["volume"], "chapter": ch["chapter"], "file": ch["file"], "line": ln_no,
                         "actor": pm.group(1), "trigger": pm.group(2), "snippet": raw_ln.strip()[:48],
                     })
+                    break  # 保持旧语义：每行至多报一条 POV 偏移嫌疑
             tm = TELL_EMOTION_RE.search(narr)
             if tm:
                 tell_alerts.append({
@@ -775,25 +827,40 @@ def detect_character_evaporation(
     dead_names: set = None,
     min_chapters: int = 5,
     vanish_tail_ratio: float = 0.25,
+    alias_map: dict = None,
 ) -> list:
-    """正文级人物“蒸发”雷达：前期高频登场却在全书末尾 ≥25% 彻底无交代消失的存活角色。"""
+    """正文级人物“蒸发”雷达：前期高频登场却在全书末尾 ≥25% 彻底无交代消失的存活角色。
+
+    出场按「别名→规范名」归一聚合：任一表层名（本名或别名）命中即计规范名出场，
+    避免同一角色因前后改用别名而被误报「末尾彻底消失」；死亡豁免名单同样先归一到规范名再比对。
+    """
     n_total = len(chapters)
     if n_total < 8 or not cast_names:
         return []
-    dead = set(dead_names or set())
+    amap = dict(alias_map or {})
+    dead = {amap.get(n, n) for n in (dead_names or set())}
+    # 规范名 → 参与统计的表层名集合（规范名自身 + 归到它的别名）；仅折叠 cast 中已有规范名的别名
+    canon_surfaces = defaultdict(set)
+    for nm in cast_names:
+        canon_surfaces[amap.get(nm, nm)].add(nm)
+    for al, full in amap.items():
+        if full in canon_surfaces:
+            canon_surfaces[full].add(al)
+
     cutoff_idx = int(n_total * (1.0 - vanish_tail_ratio))
-    appearances = defaultdict(list)
+    appearances = defaultdict(set)
 
     for ch in chapters:
         body = ch["body"]
-        for nm in cast_names:
-            if nm in body:
-                appearances[nm].append(ch["global_idx"])
+        for canon, surfaces in canon_surfaces.items():
+            if any(s in body for s in surfaces):
+                appearances[canon].add(ch["global_idx"])
 
     evaporated = []
-    for nm, idxs in appearances.items():
-        if nm in dead or len(idxs) < min_chapters:
+    for nm, idx_set in appearances.items():
+        if nm in dead or len(idx_set) < min_chapters:
             continue
+        idxs = sorted(idx_set)
         last_idx = idxs[-1]
         if last_idx <= cutoff_idx:
             last_ch = chapters[last_idx - 1]
@@ -948,9 +1015,14 @@ def chunk_manuscript(cfg, chapters: list, out_dir=None, target_chars: int = None
             parts.append(ch["body"])
             parts.append("")
         content = "\n".join(parts).rstrip() + "\n"
-        sha = hashlib.sha256((content + "\n#G:" + glossary_sha).encode("utf-8")).hexdigest()[:24]
-        if not fpath.exists() or fpath.read_text(encoding="utf-8", errors="replace") != content:
-            fpath.write_text(content, encoding="utf-8", newline="\n")
+        # 词典词频随任一章微改而变化 → glossary_sha 变化会连带改变全部批次 sha 与续跑缓存键，
+        # 这是有意保留的正确性语义（防止旧词典口径建出的账本与新批次混用）。
+        # 文件尾部落盘 "#G:<glossary_sha>" 标记行，使 manifest 的 sha256 可直接对切片文件全文复算；
+        # 旧格式（无标记行的历史切片）由 recompute_batch_sha 回退旧行为兼容。
+        full_content = content + "\n#G:" + glossary_sha
+        sha = hashlib.sha256(full_content.encode("utf-8")).hexdigest()[:24]
+        if not fpath.exists() or fpath.read_text(encoding="utf-8", errors="replace") != full_content:
+            fpath.write_text(full_content, encoding="utf-8", newline="\n")
         batches.append({
             "batch_id": idx,
             "file": cfg.rel_posix(fpath),
@@ -989,11 +1061,33 @@ def chunk_manuscript(cfg, chapters: list, out_dir=None, target_chars: int = None
     return manifest
 
 
-def build_canonical_entity_glossary(cfg, chapters: list, max_entities: int = 80) -> dict:
-    """构建全局 Canonical 实体与别名归一化词典（注入每一批 Map 提示词头部，杜绝跨批别名分裂）。"""
+def recompute_batch_sha(batch_path, glossary_sha: str = "") -> str:
+    r"""复算 Map 切片文件 sha256（应与 chunks_manifest.json 中该批次的 sha256 一致）。
+
+    新格式：文件尾部含 `#G:<glossary_sha>` 标记行，直接对文件全文（字节）复算；
+    旧格式（无标记行的历史切片）：回退旧行为 sha256(全文 + "\n#G:" + glossary_sha)。
+    """
+    text = Path(batch_path).read_bytes().decode("utf-8", errors="replace")
+    if re.search(r"(?:^|\n)#G:[0-9a-f]{16}\s*$", text):
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
+    return hashlib.sha256((text + "\n#G:" + glossary_sha).encode("utf-8")).hexdigest()[:24]
+
+
+def build_canonical_entity_glossary(cfg, chapters: list, max_entities: int = None) -> dict:
+    """构建全局 Canonical 实体与别名归一化词典（注入每一批 Map 提示词头部，杜绝跨批别名分裂）。
+
+    别名统一归并到规范名：词典只登记规范名条目，别名作为该条目的「别名：…」附注展示，
+    别名命中频次计入其规范名（不出现独立别名条目）。
+    max_entities 缺省读取 cfg.qc.glossary_max_entities（默认 200），显式传参可覆盖配置；
+    任一章微改都会改变词频 → glossary_sha 变化 → 全部批次缓存失效，属有意保留的正确性语义。
+    """
+    if max_entities is None:
+        max_entities = max(1, int((cfg.qc or {}).get("glossary_max_entities", 200)))
     registered, auto_mined, dead_names, speaker_cnt = _collect_registered_entities(cfg, chapters)
     aliases_cfg = {str(k).strip(): str(v).strip() for k, v in ((cfg.names or {}).get("aliases") or {}).items() if str(k).strip() and str(v).strip()}
-    canon_set = set(registered) | set(auto_mined) | set(aliases_cfg.values())
+    alias_to_full = _alias_to_canon_map(cfg)
+    # canon/ranked 只收规范名：别名键（无论来自配置登记还是正文自动挖掘）一律从实体集合剔除
+    canon_set = (set(registered) | set(auto_mined) | set(aliases_cfg.values())) - set(alias_to_full)
     counts = Counter()
     for ch in chapters:
         body = ch["body"]
@@ -1001,6 +1095,12 @@ def build_canonical_entity_glossary(cfg, chapters: list, max_entities: int = 80)
             c = body.count(nm)
             if c:
                 counts[nm] += c
+        # 别名命中折算进规范名词频（与全书 body.count 口径一致；别名恰为其他实体名子串时允许少量重叠）
+        for al, full in alias_to_full.items():
+            if full in canon_set:
+                c = body.count(al)
+                if c:
+                    counts[full] += c
     ranked = sorted(
         [nm for nm in canon_set if counts[nm] > 0 or nm in registered],
         key=lambda n: (-counts[n], -speaker_cnt.get(n, 0), n),
@@ -1010,6 +1110,7 @@ def build_canonical_entity_glossary(cfg, chapters: list, max_entities: int = 80)
     for al, full in aliases_cfg.items():
         if al != full:
             rev_aliases[full].append(al)
+    dead_canon = {alias_to_full.get(n, n) for n in dead_names}
 
     md_lines = [
         "# 全局规范实体与别名归一化表（Map 建账唯一口径）",
@@ -1021,7 +1122,7 @@ def build_canonical_entity_glossary(cfg, chapters: list, max_entities: int = 80)
         md_lines.append("- **规范实体清单（按全书频次排序）**：")
         for nm in ranked:
             al_str = ("（别名：" + "／".join(sorted(set(rev_aliases[nm]))) + "）") if rev_aliases.get(nm) else ""
-            dead_tag = " [已知退场]" if nm in dead_names else ""
+            dead_tag = " [已知退场]" if nm in dead_canon else ""
             md_lines.append(f"  - `{nm}`{al_str}{dead_tag}（全书约 {counts[nm]} 次）")
     else:
         md_lines.append("- （未发现高频实体，请按正文原名稳定登记并尽量合并同一角色的称谓）")
@@ -1504,12 +1605,13 @@ def sweep_manuscript(cfg, source=None, volumes=None, write_reports: bool = True)
 
     registered_names, auto_mined_names, dead_names, _ = _collect_registered_entities(cfg, chapters)
     all_cast = registered_names | auto_mined_names
+    alias_map = _alias_to_canon_map(cfg)
 
     length_report = detect_length_outliers(chapters, min_chars=min_c, max_chars=max_c)
     name_drift = detect_entity_drift(chapters, registered_names, auto_mined_names)
     tic_heatmap = detect_tic_heatmap(chapters, watch_words=watch_words, threshold=tic_thresh, entity_names=all_cast)
     micro_signals = detect_micro_prose_signals(chapters, pov_mode=pov_mode, default_pov=prot, known_cast=all_cast)
-    evaporation = detect_character_evaporation(chapters, all_cast, dead_names=dead_names)
+    evaporation = detect_character_evaporation(chapters, all_cast, dead_names=dead_names, alias_map=alias_map)
     golden = select_golden_10_and_filler_risks(chapters, cfg)
     platform_risks = detect_platform_risk_words(
         chapters,

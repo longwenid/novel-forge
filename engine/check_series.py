@@ -24,6 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_loader import cn_to_num, load_config, num_to_cn  # noqa: E402
 from ctx_lib import Arch, Doc, Outline, match_key, name_keys, table_rows  # noqa: E402
+from outline_clue_util import strip_paren_notes  # noqa: E402
 
 DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
 VERBS = [
@@ -41,8 +42,12 @@ def ch_date(ch):
 
 
 def nums(text, max_span=200):
+    t = strip_paren_notes(text)  # 先剥全角括号注记（…），防把金额/日期等注记数字当章号
+    if re.search(r"ch\s*\d+", t):
+        # 同格混写时只取 chN 记法（含 chA—B 连写区间），裸数字可能是金额/日期等，防串台
+        t = " ".join(m.group(0) for m in re.finditer(r"ch\s*\d+(?:\s*[—–-]\s*(?:ch\s*)?\d+)?", t))
     out = []
-    for m in re.finditer(r"(\d+)(?:\s*[—–-]\s*(\d+))?", str(text)):
+    for m in re.finditer(r"(\d+)(?:\s*[—–-]\s*(\d+))?", t):
         a, b = int(m.group(1)), int(m.group(2) or m.group(1))
         if m.group(2) and not m.group(1).startswith("0") and not m.group(2).startswith("0") and 0 <= b - a <= max_span:
             out += list(range(a, b + 1))
@@ -238,7 +243,7 @@ def run_checks(cfg, verbose=False):
     # A 时间线
     prev_end = None
     for v in sorted(vols):
-        o, last = vols[v], None
+        o, last, first = vols[v], None, None
         for n in sorted(o.chapters):
             d = ch_date(o.chapters[n])
             if d is None:
@@ -246,9 +251,13 @@ def run_checks(cfg, verbose=False):
                 continue
             if last and d < last[0]:
                 find["A"].append("卷%s ch%d 日期 %s 早于 ch%d 的 %s" % (num_to_cn(v), n, d, last[1], last[0]))
+            if first is None:
+                first = (d, n)
             last = (d, n)
         if last:
-            if prev_end and last[0] < prev_end[0]:
+            if prev_end and first[0] < prev_end[0]:
+                find["A"].append("卷%s 首章日期 %s 早于上卷末章 %s" % (num_to_cn(v), first[0], prev_end[0]))
+            if prev_end and last[0] < prev_end[0] and last[1] != first[1]:
                 find["A"].append("卷%s 末章日期 %s 早于上卷末章 %s" % (num_to_cn(v), last[0], prev_end[0]))
             prev_end = last
 

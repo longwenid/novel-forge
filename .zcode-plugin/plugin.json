@@ -1,9 +1,11 @@
 {
   "name": "novel-forge",
   "displayName": "Novel Forge",
-  "version": "2.2.2",
+  "version": "2.2.3",
   "description": "Ultra-low-token long-form novel engineering engine for Antigravity: event-sourced MVCC world kernel, tri-layer epistemic fog, Narrative Control Theory PID, 0-token manuscript sweep & Map-Reduce QC, atomic patch orders, and an offline Pixel Editorial Office + v2 Topology Workshop Dashboard.",
   "logo": "assets/logo.svg",
+  "skills": "skills",
+  "hooks": "hooks",
   "suggestedPrompts": [
     "使用 novel-forge 初始化一部新长篇小说项目并启用 v2 世界内核",
     "用 novel-forge 的极低 Token 流水线撰写第 1 卷第 1 章正文并打开像素编辑部实时工坊看板",

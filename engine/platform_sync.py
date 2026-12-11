@@ -22,6 +22,18 @@ CH_LINE_RE = re.compile(
 VOL_LINE_RE = re.compile(
     r"^\s*(?:#{1,2}\s*|={2,}\s*)?第\s*([〇零一二三四五六七八九十百\d]+)\s*卷(?:\s*[:：\-—]?\s*(.*?))?(?:\s*={2,})?$"
 )
+# 章头哨兵：真章标题短（≤40 字）且不含句末标点。像「第三节车厢挤满了人，他找不到座位。」这类
+# 叙述句虽能被 CH_LINE_RE 匹配（「节/回」在编号字内），也不得视为章头切分。
+CH_HEAD_MAX_LEN = 40
+SENT_END_CHARS = "。！？…；"
+# 分章 TXT 导出根目录统一默认 export/；cfg.paths 配置了 export_dir 键时两处（sync_export 与
+# platform-diff 替换表）都以配置为准。
+DEFAULT_EXPORT_DIR = "export"
+
+
+def _export_root(cfg) -> str:
+    """分章 TXT 相关导出/链接的统一根目录：优先 cfg.paths.export_dir，默认 export/。"""
+    return str(((getattr(cfg, "paths", None) or {}).get("export_dir")) or DEFAULT_EXPORT_DIR)
 
 
 def _norm_ws(text: str) -> str:
@@ -51,7 +63,11 @@ def _sanitize_filename(name: str) -> str:
 
 
 def import_prose(cfg, source: str, calibrate_length: bool = False) -> dict:
-    """将已有散章目录或单文件全本 .txt/.md 按卷导入 prose/第{vol_cn}卷/。"""
+    """将已有散章目录或单文件全本 .txt/.md 按卷导入 prose/第{vol_cn}卷/。
+
+    防覆盖约定：目标章文件已存在且内容不同时不覆盖，落盘为带 _N 后缀的新文件（如 第001章_标题_1.md）；
+    源内重复章号同样只保留首现原名、后续出现改后缀落盘；每个冲突逐条记入返回报告 warnings。
+    """
     loaded = mqc.load_manuscript_chapters(cfg, source=source)
     chapters = loaded.get("chapters") or []
     if not chapters:
@@ -60,6 +76,9 @@ def import_prose(cfg, source: str, calibrate_length: bool = False) -> dict:
     ranges = _volume_ranges(cfg)
     imported = 0
     char_counts = []
+    warnings = []
+    seen_src = {}    # 源内已出现的全局章号 → 首现保留的文件名
+    claimed = set()  # 本次运行已占用的 (卷, 文件名)，防止源内重名互相覆盖
     for idx, ch in enumerate(chapters, 1):
         gch = int(ch.get("chapter") or idx)
         # 按全局章号落入对应卷；若超出配置则归入最后一卷
@@ -73,10 +92,37 @@ def import_prose(cfg, source: str, calibrate_length: bool = False) -> dict:
         raw_title = str(ch.get("title") or f"第{gch}章").strip()
         # 去掉标题前重复的 "第K章"
         short_title = re.sub(r"^第\s*[〇零一二三四五六七八九十百千万两\d]+\s*[章回节]\s*", "", raw_title).strip()
-        fname = f"第{gch:03d}章_{_sanitize_filename(short_title)}.md" if short_title else f"第{gch:03d}章.md"
+        base = f"第{gch:03d}章_{_sanitize_filename(short_title)}" if short_title else f"第{gch:03d}章"
         header = f"# 第{gch}章 {short_title}".strip()
         body = str(ch.get("body") or "").strip()
         content = header + "\n\n" + body + "\n"
+
+        fname = base + ".md"
+        conflict = ""
+        if gch in seen_src:
+            # 源内重复章号：首现保留原名，本章改后缀落盘，绝不静默互相覆盖
+            conflict = f"源内重复章号 {gch}（保留 {seen_src[gch]}）"
+        elif (vdir / fname).exists():
+            try:
+                same = (vdir / fname).read_text(encoding="utf-8", errors="replace") == content
+            except OSError:
+                same = False
+            if same:
+                # 目标已存在且内容完全一致：视为已导入，复用不重写
+                seen_src.setdefault(gch, fname)
+                claimed.add((target_v, fname))
+                imported += 1
+                char_counts.append(len(_norm_ws(body)))
+                continue
+            conflict = f"目标已存在且内容不同（保留 {fname}）"
+        if conflict:
+            n = 1
+            while (vdir / f"{base}_{n}.md").exists() or (target_v, f"{base}_{n}.md") in claimed:
+                n += 1
+            fname = f"{base}_{n}.md"
+            warnings.append(f"章{gch:03d}：{conflict}，本章改名落盘为 {fname}")
+        claimed.add((target_v, fname))
+        seen_src.setdefault(gch, fname)
         (vdir / fname).write_text(content, encoding="utf-8", newline="\n")
         imported += 1
         char_counts.append(len(_norm_ws(body)))
@@ -105,12 +151,17 @@ def import_prose(cfg, source: str, calibrate_length: bool = False) -> dict:
         "imported_chapters": imported,
         "min_chars": min(char_counts) if char_counts else 0,
         "max_chars": max(char_counts) if char_counts else 0,
+        "conflict_count": len(warnings),
+        "warnings": warnings,
         "calibrated_config": calibrated,
     }
 
 
-def sync_export(cfg, out_dir: str = "export", full_name: str = None) -> dict:
+def sync_export(cfg, out_dir: str = None, full_name: str = None) -> dict:
     """将 prose/ 同步导出为纯净分章 TXT、分卷 TXT 与全本合并 TXT（剥离 Markdown 标题符）。"""
+    # 默认导出根与 platform-diff 替换表保持同一目录（export/分章TXT）；cfg.paths 配置 export_dir 时读配置
+    if not out_dir or str(out_dir).strip() in (".", DEFAULT_EXPORT_DIR):
+        out_dir = _export_root(cfg)
     out_root = Path(out_dir)
     if not out_root.is_absolute():
         out_root = cfg.root / out_root
@@ -191,7 +242,8 @@ def diff_platform_export(cfg, export_file: str = None, git_base: str = None, txt
         cur_no, cur_title, cur_buf, cur_ln = None, "", [], 1
         for idx, ln in enumerate(lines, 1):
             m = CH_LINE_RE.match(ln)
-            if m and len(ln.strip()) <= 64:
+            s_ln = ln.strip()
+            if m and len(s_ln) <= CH_HEAD_MAX_LEN and not any(c in s_ln for c in SENT_END_CHARS):
                 if cur_no is not None:
                     ext_chs.append((cur_no, cur_title, cur_ln, _strip_trailing_vol_heading("\n".join(cur_buf))))
                 num = cn_to_num(m.group(1))
@@ -272,7 +324,7 @@ def diff_platform_export(cfg, export_file: str = None, git_base: str = None, txt
         if r.returncode != 0:
             result["git_table_error"] = r.stderr.decode("utf-8", "replace").strip()
         else:
-            txt_root = Path(txt_dir) if txt_dir else (cfg.root / "正文" / "分章TXT")
+            txt_root = Path(txt_dir) if txt_dir else (cfg.root / _export_root(cfg) / "分章TXT")
             if not txt_root.is_absolute():
                 txt_root = cfg.root / txt_root
             rows = []

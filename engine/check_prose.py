@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_loader import load_config  # noqa: E402
 import prose_guards  # noqa: E402
 
-DIALOG = re.compile(r'[“"]([^”"]{1,400})[”"]')
+DIALOG = prose_guards.DIALOG_RE  # 对白统计统一口径（弯+直引号都计，与 style_profiler 等共用同一正则）
 DIALOG_SEG = re.compile(r'[“"]([^”"]{2,400})[”"]')
 SENT = re.compile(r"[^。！？…；]*[。！？…；]")
 SPEAKER_SWITCH_RE = re.compile(r"(?:道|说|问|答|回|笑|冷哼|喝|喊|接话|插嘴|反问|打断|开口|低声|沉声|冷声)")
@@ -45,7 +45,8 @@ DEFAULT_FLAT_ENDINGS = [
 
 def check_file(path, banned, hook, cfg, min_c, max_c, enforce_chars=True, min_dialog_pct=None, enforce_dialog=None, enforce_webnovel=True):
     text = io.open(path, encoding="utf-8").read().replace("\r\n", "\n")
-    lines = text.split("\n")
+    # 先剥离章末 END_STATE 终态块，避免作者回执行被计入字数/对白/禁词等门禁统计
+    lines = prose_guards.strip_end_state_lines(text.split("\n"))
     title = next((l for l in lines if l.startswith("# ")), "")
     para_items = [
         (idx, l.strip())

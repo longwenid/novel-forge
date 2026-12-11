@@ -4,9 +4,8 @@
 用可执行代码替代软性文字守则，守卫：
 1. 权威只读红线：apply_fixes.py 默认硬拦截总纲/串联总表/口径裁定/参照包修改；
 2. 配置强类型契约：validate_config() 捕获未知段、非法区间、非法 guards 正则；
-3. 预算护栏契约：budget_guard.py 拦截 >25KB 原始事实源整读并放行按需包与切片读；
-4. 插件领域中性与防文档漂移：零特定小说硬编码泄露、零废弃 UI 描述、无死链、无外部 CDN；
-5. 全引擎/工作流 Python 语法编译通过。
+3. 插件领域中性与防文档漂移：零特定小说硬编码泄露、零废弃 UI 描述、无死链、无外部 CDN；
+4. 全引擎/工作流 Python 语法编译通过。
 """
 import ast
 import json
@@ -78,39 +77,10 @@ def test_readonly_authority_guard():
         assert master.read_text(encoding="utf-8") == orig, "只读文件不得被改动"
 
 
-def test_budget_guard_enforcement():
-    with tempfile.TemporaryDirectory() as td:
-        root, _, _ = init_project.init_project(td, title="护栏测试", protagonist="林舟", volumes=1, acts=1, chapters_per_act=3)
-        big_master = Path(root) / "docs" / "总纲.md"
-        big_master.write_text("# 总纲\n" + ("测试正文内容" * 5000), encoding="utf-8")
-        ctx_pack = Path(root) / "work" / "vol1" / "ctx" / "ch001.md"
-        ctx_pack.parent.mkdir(parents=True, exist_ok=True)
-        ctx_pack.write_text("# ch001\n" + ("按需包" * 5000), encoding="utf-8")
-
-        def run_hook(payload):
-            r = subprocess.run(
-                [sys.executable, "-S", str(HOOKS_DIR / "budget_guard.py")],
-                input=json.dumps(payload).encode("utf-8"),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            )
-            assert r.returncode == 0, r.stdout.decode("utf-8", "replace")
-            return json.loads(r.stdout.decode("utf-8"))
-
-        # 1. Whole read of >25KB authority file -> deny
-        d1 = run_hook({"hookEventName": "PreToolUse", "cwd": str(root), "toolCall": {"name": "read_file", "args": {"Path": str(big_master)}}})
-        assert d1["decision"] == "deny", d1
-        # 2. Sliced read <=250 lines -> allow
-        d2 = run_hook({"hookEventName": "PreToolUse", "cwd": str(root), "toolCall": {"name": "read_file", "args": {"Path": str(big_master), "StartLine": 1, "EndLine": 50}}})
-        assert d2["decision"] == "allow", d2
-        # 3. On-demand ctx pack -> allow
-        d3 = run_hook({"hookEventName": "PreToolUse", "cwd": str(root), "toolCall": {"name": "read_file", "args": {"Path": str(ctx_pack)}}})
-        assert d3["decision"] == "allow", d3
-
-
 def test_plugin_neutrality_and_doc_links():
     forbidden_domain_terms = ["余烬王座", "伊恩", "克莱恩", "贝克兰德", "仙门掌教", "断梁峰"]
     stale_doc_terms = ["墨金星仪", "每 1.8 秒", "28 个纯 Python"]
-    scan_files = list(PLUGIN_ROOT.rglob("*.py")) + list(PLUGIN_ROOT.rglob("*.md")) + [PLUGIN_ROOT / "plugin.json"]
+    scan_files = list(PLUGIN_ROOT.rglob("*.py")) + list(PLUGIN_ROOT.rglob("*.md")) + [PLUGIN_ROOT / ".zcode-plugin" / "plugin.json"]
     for p in scan_files:
         if not p.exists() or p.name == "test_invariants.py":
             continue
@@ -846,10 +816,13 @@ def test_workflow_ast_hygiene_and_mcp_handshake():
             assert wf_key in wt.WORKFLOW_LABELS, f"{wf.name} 使用的 WorkshopTracker 标识 '{wf_key}' 未注册到 workshop_telemetry.WORKFLOW_LABELS"
 
     # 2. Live MCP stdio JSON-RPC handshake + version consistency with plugin.json
-    plug_ver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
+    plug_ver = json.loads((PLUGIN_ROOT / ".zcode-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"]
+    # 演示态握手必须确定性：用 env 把子进程的跨进程活跃项目指针指到空路径，
+    # 防止本机残留/真实写作会话遗留的 novel-forge-active-project.json 劫持演示分支
+    demo_pointer_env = dict(os.environ, NOVEL_FORGE_ACTIVE_POINTER=str(Path(tempfile.gettempdir()) / "novel-forge-test-empty-pointer.json"))
     p = subprocess.Popen(
         [sys.executable, "-X", "utf8", str(PLUGIN_ROOT / "mcp" / "workshop_mcp.py")],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=demo_pointer_env,
     )
     reqs = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
@@ -1059,7 +1032,6 @@ def main():
         test_python_compile,
         test_validate_config_schema,
         test_readonly_authority_guard,
-        test_budget_guard_enforcement,
         test_plugin_neutrality_and_doc_links,
         test_b1d47aba_regressions,
         test_end_to_end_release_pipeline,

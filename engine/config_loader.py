@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 CONFIG_FILENAME = "novel.config.json"
@@ -142,6 +143,7 @@ DEFAULT_CONFIG = {
         "fixed_rules_general_keys": ["文风禁词", "专名", "币制", "度量衡", "称谓"],
         "forbid_date_opening": True,
         "require_curly_quotes": True,
+        "forbid_prose_markdown": True,
         "max_outline_sentence_chars": 40,
         "max_prose_sentence_warn": 40,
         "max_prose_sentence_alert": 60,
@@ -208,6 +210,7 @@ DEFAULT_CONFIG = {
         "ai_cliche_scan_enabled": True,
         "ai_cliche_patterns": [],
         "map_chunk_chars": 20000,
+        "glossary_max_entities": 200,
         "golden_opening_chapters": 30,
         "golden_ending_chapters": 20,
         "require_deep_audit_before_release": True,
@@ -227,6 +230,7 @@ DEFAULT_CONFIG = {
         "verify_model": "flash",
         "prev_chapter_tail_paras": 4,
         "prev_chapter_tail_max_chars": 500,
+        "include_lookahead": True,
         "batch_rotate_chapters": 3,
         "continuity_audit_interval": 10,
     },
@@ -331,8 +335,21 @@ class BookConfig:
         self.has_config = self.config_path.exists()
         raw = data if data is not None else {}
         if not raw and self.has_config:
-            with io.open(self.config_path, encoding="utf-8") as f:
-                raw = json.load(f)
+            try:
+                with io.open(self.config_path, encoding="utf-8") as f:
+                    raw = json.load(f)
+            except json.JSONDecodeError as ex:
+                backups = (self.root / DEFAULT_CONFIG["paths"]["backups_dir"]).as_posix()
+                raise SystemExit(
+                    "novel.config.json 解析失败：%s（%s）\n"
+                    "  常见原因：多余逗号、缺引号或括号未闭合；请手工修复 JSON 语法，\n"
+                    "  或从备份目录 %s 恢复后重试。" % (self.config_path.as_posix(), ex, backups)
+                )
+            except (IOError, OSError) as ex:
+                raise SystemExit(
+                    "novel.config.json 读取失败：%s（%s）——请检查文件权限或手工修复该文件。"
+                    % (self.config_path.as_posix(), ex)
+                )
         self.data = deep_merge(DEFAULT_CONFIG, raw)
         self.book = self.data["book"]
         self.paths = self.data["paths"]
@@ -490,7 +507,10 @@ class BookConfig:
             except Exception:
                 data = {}
         data[self.rel_posix(target_path)] = key
-        cfile.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        # 原子写：先写临时文件再 os.replace，避免并发/中断留下半截 JSON
+        tmp = cfile.with_name(cfile.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        os.replace(tmp, cfile)
 
 
 def expand_volume_spec(spec, max_vol=999):
@@ -511,12 +531,48 @@ def expand_volume_spec(spec, max_vol=999):
     return sorted(set(out))
 
 
+# 路径模板键 → 允许的占位符（与 _fmt / prose_file_path 的实际注入字段一致）
+_PATTERN_FIELDS = {
+    "volume_outline_pattern": ("vol", "vol_cn", "title"),
+    "volume_work_pattern": ("vol", "vol_cn", "title"),
+    "volume_arch_pattern": ("vol", "vol_cn", "title"),
+    "prose_dir_pattern": ("vol", "vol_cn", "title"),
+    "canon_pattern": ("vol", "vol_cn", "title"),
+    "prose_file_pattern": ("vol", "vol_cn", "ch", "ch_cn", "title"),
+}
+_PATTERN_SAMPLES = {"vol": 1, "vol_cn": "一", "ch": 12, "ch_cn": "十二", "title": "章名"}
+# 按卷覆盖键 → 对应模板键的允许占位符
+_OVERRIDE_FIELDS = {
+    "volume_outline_overrides": _PATTERN_FIELDS["volume_outline_pattern"],
+    "volume_work_overrides": _PATTERN_FIELDS["volume_work_pattern"],
+    "volume_arch_overrides": _PATTERN_FIELDS["volume_arch_pattern"],
+}
+
+
+def _check_pattern(pv, allowed):
+    """校验单个路径模板：占位符均合法且可用样例实际格式化。返回错误列表。"""
+    errs = []
+    bad = sorted({
+        "{%s}" % name.split("!")[0].split(":")[0]
+        for name in re.findall(r"\{([^{}]+)\}", str(pv))
+        if name.split("!")[0].split(":")[0] not in allowed
+    })
+    if bad:
+        errs.append("含未知占位符 %s（允许：%s）" % ("、".join(bad), "、".join(allowed)))
+        return errs  # 占位符已错，格式化探测必然失败，不再重复报
+    try:
+        str(pv).format(**{k: v for k, v in _PATTERN_SAMPLES.items() if k in allowed})
+    except (KeyError, IndexError, ValueError) as ex:
+        errs.append("无法格式化（%s），请检查占位符写法" % ex)
+    return errs
+
+
 def validate_config(raw_cfg):
     """强类型校验 novel.config.json：返回错误列表（空列表表示通过）。"""
     errors = []
     if not isinstance(raw_cfg, dict):
         return ["顶层配置必须为 JSON 对象"]
-    allowed_top = set(DEFAULT_CONFIG.keys()) | {"guards", "world_rules", "v2"}
+    allowed_top = set(DEFAULT_CONFIG.keys()) | {"guards", "world_rules"}
     for k in raw_cfg:
         if k not in allowed_top:
             errors.append(f"未知顶层配置段：{k}（允许：{', '.join(sorted(allowed_top))}）")
@@ -539,6 +595,47 @@ def validate_config(raw_cfg):
                             for r in ranges
                         ):
                             errors.append(f"book.volume_act_ranges[{vk!r}] 必须为 [[start, end], ...] 合法章号区间")
+                        else:
+                            # 补强：幕区间须按章号升序且互不重叠（后一幕起点必须晚于前一幕终点）
+                            for i in range(1, len(ranges)):
+                                if ranges[i][0] <= ranges[i - 1][1]:
+                                    errors.append(
+                                        f"book.volume_act_ranges[{vk!r}] 幕区间须升序且互不重叠："
+                                        f"第 {i + 1} 个区间起点 {ranges[i][0]} 未晚于第 {i} 个区间终点 {ranges[i - 1][1]}"
+                                    )
+                                    break
+            vch = book.get("volume_chapters")
+            if vch is not None:
+                if not isinstance(vch, dict):
+                    errors.append("book.volume_chapters 必须为对象（卷号→章数）")
+                else:
+                    for vk, vv in vch.items():
+                        if isinstance(vv, bool) or not isinstance(vv, (int, str)) or not str(vv).strip().isdigit() or int(str(vv).strip()) < 1:
+                            errors.append(f"book.volume_chapters[{vk!r}] 必须为可解析的正整数，当前：{vv!r}")
+    paths = raw_cfg.get("paths")
+    if paths is not None:
+        if not isinstance(paths, dict):
+            errors.append("paths 必须为对象")
+        else:
+            for pk, pv in paths.items():
+                allowed = _PATTERN_FIELDS.get(pk)
+                if allowed is not None:
+                    # 路径模板：非空字符串 + 占位符与格式说明均须合法
+                    if not isinstance(pv, str) or not pv.strip():
+                        errors.append(f"paths.{pk} 必须为非空字符串，当前：{pv!r}")
+                        continue
+                    for e in _check_pattern(pv, allowed):
+                        errors.append(f"paths.{pk} {e}")
+                elif pk in _OVERRIDE_FIELDS:
+                    base = _OVERRIDE_FIELDS[pk]
+                    if not isinstance(pv, dict) or not all(isinstance(x, str) for x in pv.values()):
+                        errors.append(f"paths.{pk} 必须为 卷号→模板字符串 的映射，当前：{pv!r}")
+                        continue
+                    for sk, pat in pv.items():
+                        for e in _check_pattern(pat, base):
+                            errors.append(f"paths.{pk}[{sk}] {e}")
+                elif not isinstance(pv, str):
+                    errors.append(f"paths.{pk} 必须为字符串，当前：{pv!r}")
     budget = raw_cfg.get("budget")
     if budget is not None:
         if not isinstance(budget, dict):
@@ -547,6 +644,9 @@ def validate_config(raw_cfg):
             br = budget.get("batch_rotate_chapters")
             if br is not None and (not isinstance(br, int) or isinstance(br, bool) or br < 1):
                 errors.append(f"budget.batch_rotate_chapters 必须为 >=1 的整数，当前：{br!r}")
+            il = budget.get("include_lookahead")
+            if il is not None and not isinstance(il, bool):
+                errors.append(f"budget.include_lookahead 必须为布尔值，当前：{il!r}")
             gm = budget.get("guard_mode")
             if gm is not None and str(gm).lower() not in ("deny", "warn", "off"):
                 errors.append(f"budget.guard_mode 必须为 deny/warn/off，当前：{gm!r}")
@@ -587,7 +687,10 @@ def validate_config(raw_cfg):
         if not isinstance(qc, dict):
             errors.append("qc 必须为对象")
         else:
-            for k_int, lo_v in (("tic_repeat_threshold", 2), ("map_chunk_chars", 5000), ("golden_opening_chapters", 1), ("golden_ending_chapters", 1)):
+            for k_int, lo_v in (
+                ("tic_repeat_threshold", 2), ("map_chunk_chars", 5000),
+                ("glossary_max_entities", 1), ("golden_opening_chapters", 1), ("golden_ending_chapters", 1),
+            ):
                 val = qc.get(k_int)
                 if val is not None and (not isinstance(val, int) or isinstance(val, bool) or val < lo_v):
                     errors.append(f"qc.{k_int} 必须为 >={lo_v} 的整数，当前：{val!r}")
@@ -597,8 +700,41 @@ def validate_config(raw_cfg):
             bs = qc.get("block_release_severities")
             if bs is not None and (not isinstance(bs, list) or not all(str(x).upper() in ("S", "A", "B") for x in bs)):
                 errors.append(f"qc.block_release_severities 必须为 ['S','A','B'] 子集列表，当前：{bs!r}")
+    style = raw_cfg.get("style")
+    if style is not None:
+        if not isinstance(style, dict):
+            errors.append("style 必须为对象")
+        else:
+            smin, smax = style.get("prose_chars_min"), style.get("prose_chars_max")
+            for k_rng, sv in (("prose_chars_min", smin), ("prose_chars_max", smax)):
+                if sv is not None and (not isinstance(sv, int) or isinstance(sv, bool) or sv < 1):
+                    errors.append(f"style.{k_rng} 必须为 >=1 的整数，当前：{sv!r}")
+            if (
+                isinstance(smin, int) and not isinstance(smin, bool)
+                and isinstance(smax, int) and not isinstance(smax, bool)
+                and smin > smax
+            ):
+                errors.append(f"style.prose_chars_min 不能大于 prose_chars_max（当前 {smin} > {smax}）")
+            fpm = style.get("forbid_prose_markdown")
+            if fpm is not None and not isinstance(fpm, bool):
+                errors.append(f"style.forbid_prose_markdown 必须为布尔值，当前：{fpm!r}")
+    names = raw_cfg.get("names")
+    if names is not None:
+        if not isinstance(names, dict):
+            errors.append("names 必须为对象")
+        else:
+            al = names.get("aliases")
+            if al is not None and (
+                not isinstance(al, dict) or not all(isinstance(a, str) and isinstance(b, str) for a, b in al.items())
+            ):
+                errors.append("names.aliases 必须为 str→str 映射（别名→正式名），当前含非字符串键或值")
     return errors
 
 
 def load_config(project=None):
-    return BookConfig(root=project)
+    cfg = BookConfig(root=project)
+    # 主链路弱告警：校验错误只打印 stderr 中文警告，不中断加载（避免破坏存量项目）；
+    # 强校验入口请用 `ctx.py validate-config`（行为不变）。
+    for e in validate_config(cfg.data):
+        print("配置校验警告：%s（可运行 `ctx.py validate-config` 查看全部问题）" % e, file=sys.stderr)
+    return cfg

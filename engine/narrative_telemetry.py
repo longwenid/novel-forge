@@ -17,7 +17,8 @@
 7. 三车道弹性路由（route_chapter_lane）：
    自动把章节分流到 Lane S（高潮精雕）/ Lane A（重点转折）/ Lane B（标准快跑）；
 8. 作者味蕾自进化提取器（mine_author_taste）：
-   基于 difflib 解析 AI 初稿 vs 作者手改终稿，自动沉淀删除套话与声纹改写对照样本到 `ledger/taste_bank.jsonl`。
+   基于 difflib 解析 AI 初稿 vs 作者手改终稿，自动沉淀删除套话与声纹改写对照样本到 `ledger/taste_bank.jsonl`
+   （注意：消费闭环未接，沉淀数据暂未回流写作上下文，为已知待办；落盘按 500 条上限轮转保留最新）。
 """
 import difflib
 import json
@@ -38,6 +39,7 @@ SENSORY_RE = re.compile(
 )
 HOOK_CUES_RE = re.compile(r"(?:[？?!！…]|突然|忽然|却见|竟|猛地|戛然而止|脚步声|门开了|黑影|低语|冷笑|不见了)")
 QUOTE_RE = re.compile(r"“([^”]+)”")
+TASTE_BANK_MAX_LINES = 500  # taste_bank.jsonl 行数上限：超出时截断只保留最新，防止长期 taste-mine 无界膨胀
 
 
 def _strip_header_and_end_state(text: str) -> str:
@@ -580,6 +582,15 @@ def mine_author_taste(cfg, before_text: str, after_text: str, source_label: str 
     if save:
         tpath = wk.ledger_dir(cfg) / "taste_bank.jsonl"
         tpath.parent.mkdir(parents=True, exist_ok=True)
+        # 追加前轮转：超过 500 条上限时截断只保留最新（消费闭环未接，先防无界膨胀）
+        try:
+            old_lines = tpath.read_text(encoding="utf-8").splitlines() if tpath.exists() else []
+        except Exception:
+            old_lines = []
+        if len(old_lines) >= TASTE_BANK_MAX_LINES:
+            keep = old_lines[-(TASTE_BANK_MAX_LINES - 1):]
+            with open(tpath, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(keep) + ("\n" if keep else ""))
         with open(tpath, "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         rec["saved_to"] = cfg.rel_posix(tpath)

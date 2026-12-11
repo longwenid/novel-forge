@@ -2,8 +2,8 @@
 """Antigravity run_workflow 编排脚本：百万—四百万字完本小说「Map-Reduce + 三轮漏斗」工业级质检 (manuscript_audit)。
 
 完整落位四大阶段与三条避坑铁律（独立窗口防顺从偏见 / 独立核实防 AI 幻觉 / 微观精修保留作者毛边感、绝不自动改正文）：
-  Phase 1 (0-Token) ：全书正文扫雷（跳号/字数离群/形近漂移/口头禅热力图/POV/过度解释/人物蒸发）+ 5 万字边界 Map 切片 + 二八分层黄金 10% 队列 + 校准提示词包导出；
-  Phase 2 (Map)     ：每批 ~5 万字切片由低成本长文本模型（flash）降维提取 5 节《状态账本》（按批 SHA-256 断点续跑），汇总为《全书状态总账》；
+  Phase 1 (0-Token) ：全书正文扫雷（跳号/字数离群/形近漂移/口头禅热力图/POV/过度解释/人物蒸发）+ 2 万字边界 Map 切片 + 二八分层黄金 10% 队列 + 校准提示词包导出；
+  Phase 2 (Map)     ：每批 ~2 万字切片由低成本长文本模型（flash）降维提取 5 节《状态账本》（按批 SHA-256 断点续跑），汇总为《全书状态总账》；
   Phase 3 (Reduce)  ：独立高推理窗口审计全书总账 6 大超长篇绝症 + ≤300 字最致命 3 硬伤（总账 >14 万字自动双流拆分），再由独立核实员按章回查原文排幻觉；
   Phase 4 (中观抽检)：每卷独立窗口输入「单卷账本 + 开篇 3 章 + 高潮 3 章」，查黄金三章留存、砍 30% 注水测试、高潮兑现、人物弧光/OOC、反派立体度、1-10 分与 3 个最高性价比改法；
   Phase 5 (微观精修)：二八分层仅精修黄金 10%（前 30 章 / 各卷收尾高潮 / 大结局后 20 章），每次 3-5 章独立窗口输出 `[原文摘录]→[问题类型]→[修改示范]`，保留作者毛边感；
@@ -13,7 +13,7 @@
   project (str, 可选)          : 项目根目录，默认 WORKSPACES[0]
   source (str, 可选)           : 独立完本单文件 .txt/.md 或散章目录路径（省略则扫描项目 prose/）
   volumes (str, 可选)          : 卷范围如 "1-6"（默认配置全卷）
-  chunk_chars (int, 可选)      : Map 切片目标字数（默认取 config=50000）
+  chunk_chars (int, 可选)      : Map 切片目标字数（默认取 config=20000）
   run_map_reduce (bool, 默认 True)  : 是否运行 Phase 2-3 Map-Reduce 宏观逻辑终审
   run_volume_exam (bool, 默认 True) : 是否运行 Phase 4 单卷体验与黄金三章体检
   run_micro_polish (bool, 默认 True): 是否运行 Phase 5 黄金 10% 微观精修（3-5 章/批）
@@ -280,6 +280,7 @@ VERIFY_SCHEMA = {
 reduce_findings = []
 verified_reduce = []
 top3_fatal_notes = []
+checked_refs = set()  # 已进入独立核实环节的发现 ref（区分「核实后否决」与「名额限制未核实」）
 
 if do_map_reduce and full_ledger_path.exists():
     ledger_text = full_ledger_path.read_text(encoding="utf-8")
@@ -318,11 +319,18 @@ if do_map_reduce and full_ledger_path.exists():
         tracker.record_llm_call(reduce_model, wt.estimate_tokens(ledger_text) + 1500, wt.estimate_tokens(json.dumps(r_res, ensure_ascii=False)) + 400)
 
     # Independent verbatim source verification on S, A, and B factual findings (0-Token full-book grep FIRST, then LLM slice verify!)
+    # 按严重度配额核实：S 级全核（超额也必须核，绝不静默漏检），A/B 级共用剩余名额；
+    # 名额外的条目不再误标为幻觉，而是「未核实(名额限制)」并单列为需人工确认项（存在未核实 S 级时不自动放行）
     sev_order = {"S": 0, "A": 1, "B": 2}
-    to_check = sorted(
+    verify_quota = 25
+    sev_sorted = sorted(
         [f for f in reduce_findings if f.get("severity") in ("S", "A", "B")],
         key=lambda x: sev_order.get(x.get("severity", "B"), 9),
-    )[:25]
+    )
+    s_findings = [f for f in sev_sorted if f.get("severity") == "S"]
+    ab_findings = [f for f in sev_sorted if f.get("severity") != "S"]
+    to_check = s_findings + ab_findings[:max(0, verify_quota - len(s_findings))]
+    checked_refs = {f["ref"] for f in to_check}
     if to_check:
         tracker.set_phase(3, "3. 0-Token 检索前置 + 独立核实员排幻觉", role="Source-Verifier", model=verify_model)
         verifier = agent(
@@ -354,7 +362,11 @@ if do_map_reduce and full_ledger_path.exists():
                 enriched["verified_note"] = v_res.get("evidence_note", "")
                 verified_reduce.append(enriched)
         del verifier
-    tracker.log_event(f"Reduce 终审：候选 {len(reduce_findings)} 条｜S/A 核实成立 {len(verified_reduce)}/{len(to_check)} 条", level="ok", phase="Reduce 对账")
+    tracker.log_event(
+        f"Reduce 终审：候选 {len(reduce_findings)} 条｜核实 {len(to_check)} 条（S 级全核）｜成立 {len(verified_reduce)}｜超名额未核实 {len(reduce_findings) - len(to_check)} 条",
+        level="ok",
+        phase="Reduce 对账",
+    )
 tracker.state["active_run"]["run_completed"] = 3
 
 # ==============================================================================
@@ -541,12 +553,16 @@ block_sevs = {str(x).upper() for x in ((cfg.qc or {}).get("block_release_severit
 verified_s_count = sum(1 for x in verified_reduce if str(x.get("severity", "")).upper() == "S")
 verified_a_count = sum(1 for x in verified_reduce if str(x.get("severity", "")).upper() == "A")
 blocking_verified_count = sum(1 for x in verified_reduce if str(x.get("severity", "")).upper() in block_sevs)
+# 超出核实名额未逐条核实的发现（报告单列需人工确认；其中存在 S 级时不自动放行）
+unverified_findings = [f for f in reduce_findings if f["ref"] not in checked_refs]
+unverified_s_count = sum(1 for f in unverified_findings if str(f.get("severity", "")).upper() == "S")
 vol_scores = [float(v.get("score_1_to_10", 0)) for v in volume_exam_results if v.get("score_1_to_10") is not None]
 min_vol_score = min(vol_scores) if vol_scores else None
 release_ready = bool(
     sweep.get("ok_hard_gates")
     and do_map_reduce
     and blocking_verified_count == 0
+    and unverified_s_count == 0
 )
 
 master_payload = {
@@ -571,6 +587,8 @@ master_payload = {
     "verified_s_count": verified_s_count,
     "verified_a_count": verified_a_count,
     "blocking_verified_count": blocking_verified_count,
+    "unverified_quota_count": len(unverified_findings),
+    "unverified_s_count": unverified_s_count,
     "min_volume_score": min_vol_score,
     "top3_fatal_summary": top3_fatal_notes,
     "verified_reduce_findings": verified_reduce,
@@ -580,10 +598,15 @@ master_payload = {
 }
 wt.atomic_replace_text(master_json_path, json.dumps(master_payload, ensure_ascii=False, indent=2) + "\n")
 
+blocked_reason = (
+    f"存在 {blocking_verified_count} 条核实成立的 {sorted(block_sevs)} 级硬伤或机械阻塞"
+    + (f"，另有 {unverified_s_count} 条 S 级发现因核实名额限制未核实（需人工确认）" if unverified_s_count else "")
+    + "，禁止发布正式版"
+)
 md = [
     f"# 《{book_title}》完本全书工业级质检终审总报告",
     "",
-    f"- 放行签章：**{'PASS（全部质检已结束且零阻塞，允许发布正式版）' if release_ready else f'BLOCKED（存在 {blocking_verified_count} 条核实成立的 {sorted(block_sevs)} 级硬伤或机械阻塞，禁止发布正式版）'}**",
+    f"- 放行签章：**{'PASS（全部质检已结束且零阻塞，允许发布正式版）' if release_ready else f'BLOCKED（{blocked_reason}）'}**",
     f"- 作品规模：{len(chapters)} 章 / {master_payload['total_chars']:,} 字｜覆盖卷：{manuscript_fp['volumes']}｜执行模式：**{sweep['recommended_qc_mode']}**",
     f"- 正文校验指纹：`{manuscript_fp['manuscript_sha256'][:16]}…`（改稿后须重跑复检）",
     f"- 0-Token 扫雷报告：`{sweep.get('report_md', '')}`（硬阻塞 {sweep['hard_blocker_count']}｜形近漂移 {len(sweep['entity_drift'])}｜人物蒸发 {len(sweep['character_evaporation'])}｜黄金10% {sweep['golden_10']['golden_count']} 章）",
@@ -601,11 +624,27 @@ md += [
 ]
 ver_map = {x["ref"]: x.get("verified_note", "成立") for x in verified_reduce}
 for f in reduce_findings:
-    vtag = f"✓ {ver_map[f['ref']][:40]}" if f["ref"] in ver_map else ("未过核实/幻觉剔除" if f["severity"] in ("S", "A") else "B级留档")
+    if f["ref"] in ver_map:
+        vtag = f"✓ {ver_map[f['ref']][:40]}"
+    elif f["ref"] in checked_refs:
+        vtag = "未过核实/幻觉剔除"
+    else:
+        vtag = "未核实(名额限制)"
     md.append(
         f"| {f['severity']} | {f['dimension']} | {f['chapters']} | "
         f"{f['conflict_detail'].replace('|', '｜')} | {f['min_cost_fix'].replace('|', '｜')} | {vtag.replace('|', '｜')} |"
     )
+
+if unverified_findings:
+    md += [
+        "",
+        f"### 需人工确认（核实名额限制，未逐条核实 {len(unverified_findings)} 条，其中 S 级 {unverified_s_count} 条；存在未核实 S 级时不自动放行）",
+        "",
+    ]
+    for f in unverified_findings:
+        md.append(
+            f"- [{f['severity']}] {f['dimension']}｜{f['chapters']}｜{f['conflict_detail'].replace('|', '｜')[:120]}"
+        )
 
 if volume_exam_results:
     md += ["", "## 三、单卷阅读体验与黄金三章体检", ""]
@@ -636,7 +675,7 @@ wt.atomic_replace_text(master_md_path, "\n".join(md) + "\n")
 tracker.state["active_run"]["run_completed"] = 6
 tracker.finish_run(
     "completed" if release_ready else "warning",
-    f"完本质检结束：{len(chapters)} 章｜核实 S/A 硬伤 {len(verified_reduce)} 条（S={verified_s_count}/A={verified_a_count}）｜放行={'PASS' if release_ready else 'BLOCKED'}",
+    f"完本质检结束：{len(chapters)} 章｜核实 S/A 硬伤 {len(verified_reduce)} 条（S={verified_s_count}/A={verified_a_count}）｜超名额未核实 {len(unverified_findings)} 条（S={unverified_s_count}）｜放行={'PASS' if release_ready else 'BLOCKED'}",
 )
 print(json.dumps({
     "status": "completed",
@@ -650,6 +689,8 @@ print(json.dumps({
     "verified_a_count": verified_a_count,
     "verified_sa_count": len(verified_reduce),
     "blocking_verified_count": blocking_verified_count,
+    "unverified_quota_count": len(unverified_findings),
+    "unverified_s_count": unverified_s_count,
     "volume_exams": len(volume_exam_results),
     "micro_batches": len(micro_results),
     "workshop": tracker.summary_dict(),

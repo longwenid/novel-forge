@@ -22,13 +22,69 @@ import check_prose_ext  # noqa: E402
 import ctx_prose_review  # noqa: E402
 import prose_guards  # noqa: E402
 
-DIALOG_RE = re.compile(r"“([^“”]{1,300})”")
+DIALOG_RE = prose_guards.DIALOG_RE  # 对白统计统一口径（弯+直引号都计，与 check_prose 等共用同一正则）
+
+_CN_DIGIT_MAP = {"〇": 0, "零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_UNIT_MAP = {"十": 10, "百": 100, "千": 1000, "万": 10000, "亿": 100000000}
+
+
+def _cn_num_to_int(s):
+    """中文数字串转 int（支持 十/百/千/万/亿 组合，如 三千／两万四千／三万五千五百）；失败返回 None。"""
+    s = (s or "").strip()
+    if not s:
+        return None
+    total, section, cur, seen = 0, 0, 0, False
+    for ch in s:
+        if ch in _CN_DIGIT_MAP:
+            cur, seen = _CN_DIGIT_MAP[ch], True
+        elif ch in _CN_UNIT_MAP:
+            u = _CN_UNIT_MAP[ch]
+            if u >= 10000:
+                # 万/亿：把当前段并入高位后再清零（十万=10×10000，三亿五千万=3.5亿）
+                section = (section + cur) * u
+                total += section
+                section, cur, seen = 0, 0, False
+            else:
+                section += (cur if seen else 1) * u
+                cur, seen = 0, False
+        else:
+            return None
+    return total + section + cur if (total > 0 or seen or section) else None
+
+
+def _fmt_num(f):
+    """浮点数转紧凑键值（整数值去小数点，如 35000.0→"35000"、1.5→"1.5"）。"""
+    return str(int(f)) if f == int(f) else ("%g" % f)
 
 
 def extract_numbers(text, currency_units):
+    """抽取「数字+量词/币制」对，阿拉伯与中文数字统一归一化为阿拉伯键，便于细纲↔正文两侧对齐：
+    - 中文数字支持 〇零一二三四五六七八九十百千万两 组合（三千人／三千两／第三日）；
+    - 支持「数字+万+单位」形态（3万人）与序数「第X+单位」（第三日 与 3日 归一为同键）。
+    """
     cu = "|".join(re.escape(u) for u in (currency_units or ["元", "两"]))
-    pat = re.compile(r"(\d[\d,，]*(?:\.\d+)?)\s*(%s|人|名|日|天|夜|小时|分钟|里|米|步|件|份|把|艘|辆)" % cu)
-    return {"%s%s" % (m.group(1).replace(",", "").replace("，", ""), m.group(2)) for m in pat.finditer(text or "")}
+    # 两 兼作常见币制单位，固定纳入，避免调用方配置缺「两」时两侧提取口径不一致
+    units = r"(?:%s|两|人|名|日|天|夜|小时|分钟|里|米|步|件|份|把|艘|辆)" % cu
+    pat = re.compile(
+        r"(第)?("
+        r"\d[\d,，]*(?:\.\d+)?"
+        r"|[〇零一二三四五六七八九十百千万两][〇零一二三四五六七八九十百千万]*"
+        r")(万)?\s*(%s)" % units
+    )
+    out = set()
+    for m in pat.finditer(text or ""):
+        num, wan, unit = m.group(2), m.group(3), m.group(4)
+        if num[0].isdigit():
+            s_val = num.replace(",", "").replace("，", "")
+            if wan:
+                s_val = _fmt_num(float(s_val) * 10000.0)
+        else:
+            iv = _cn_num_to_int(num)
+            if iv is None:
+                continue
+            s_val = str(iv)
+        out.add(s_val + unit)
+    return out
 
 
 def run_check(cfg, volume, lo, hi):
@@ -73,9 +129,11 @@ def run_check(cfg, volume, lo, hi):
         avg_dlg = round(sum(len(x) for x in dlgs) / len(dlgs), 1) if dlgs else 0.0
         dialog_stats.append(dict(chapter=ch, file=pf.name, dialog_lines=len(dlgs), avg_dialog_len=avg_dlg))
 
-        # 3. 别名与全名同现统计
+        # 3. 别名与全名同现统计（先数全名并从文本中扣除命中段，再数短别名，避免别名是全名子串时重复计数）
         for al, full in aliases.items():
-            c1, c2 = body.count(al), body.count(full)
+            c2 = body.count(full)
+            rest = body.replace(full, "\x00") if c2 else body
+            c1 = rest.count(al)
             if c1:
                 alias_hits[full][al] += c1
             if c2:

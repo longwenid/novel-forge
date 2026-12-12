@@ -30,7 +30,7 @@ from pathlib import Path
 ENGINE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(ENGINE_DIR))
 
-from config_loader import load_config, num_to_cn, validate_config  # noqa: E402
+from config_loader import ParamError, atomic_write_text, load_config, num_to_cn, validate_config  # noqa: E402
 from ctx_cards import Ctx  # noqa: E402
 from ctx_lib import Arch, Doc, Manual, Outline, codes  # noqa: E402
 from ctx_style import StyleEngine  # noqa: E402
@@ -50,18 +50,66 @@ import style_profiler  # noqa: E402
 import world_kernel as wk  # noqa: E402
 
 
+_REAL_STDERR = sys.stderr
+_DIAG = []  # --json 模式下截住的诊断文本：随 JSON 的 diagnostics 字段输出，调用方把 stderr 并进 stdout 也能解析
+
+
+class _DiagTap(io.TextIOBase):
+    """--json 模式下顶替 sys.stderr：写进来的诊断文本只进 _DIAG，不落管道。"""
+
+    encoding = "utf-8"
+    errors = "replace"
+
+    def write(self, s):
+        if s:
+            _DIAG.extend(ln for ln in s.splitlines() if ln.strip())
+        return len(s)
+
+    def isatty(self):
+        try:
+            return _REAL_STDERR.isatty()
+        except Exception:
+            return False
+
+
 def out(*xs):
     sys.stdout.reconfigure(encoding="utf-8")
+    if _DIAG and len(xs) == 1 and isinstance(xs[0], str) and xs[0].lstrip()[:1] in ("{", "["):
+        try:
+            obj = json.loads(xs[0])
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            diag = obj.setdefault("diagnostics", [])
+            if isinstance(diag, list):
+                diag.extend(_DIAG)
+            _DIAG.clear()
+            xs = (json.dumps(obj, ensure_ascii=False, indent=1),)
     print(*xs)
 
 
+def _child_stderr(a):
+    """调用子进程的命令用：--json 时子进程 stderr 单独捕获后交给 _relay_stderr（不并进 stdout）；文本模式照旧并流。"""
+    return subprocess.PIPE if getattr(a, "json", False) else subprocess.STDOUT
+
+
+def _relay_stderr(r):
+    """把子进程 stderr 交给当前 sys.stderr（--json 下是 _DiagTap，随 JSON 输出；文本模式下 r.stderr 为 None）。"""
+    if getattr(r, "stderr", None):
+        sys.stderr.write(r.stderr.decode("utf-8", "replace"))
+
+
+def param_error(msg, as_json=False):
+    """参数错误统一出口：JSON 输出的命令回 {ok:false,error} 并以 2 退出（合并流下仍是合法 JSON），文本命令直接提示。"""
+    if as_json:
+        out(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
+        sys.exit(2)
+    sys.exit(msg)
+
+
 def write(path, text):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    # 原子写：先写临时文件再 os.replace，避免并发/中断留下半截章包
-    tmp = Path(str(path) + ".tmp")
-    with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    # 原子写：临时名带 pid+随机后缀（并发 chapter 进程互不抢占），目标被占用时短暂重试，避免留下半截章包
+    atomic_write_text(path, text)
     return len(text), text.count("\n")
 
 
@@ -78,10 +126,12 @@ def _file_stamp(p):
 
 
 def load_ctx(cfg, volume):
-    # 细纲解析缓存：键含 novel.config.json 与第 1..V 卷细纲的 (mtime, size)，任一变化即失效重析。
+    # 细纲解析缓存：键含 novel.config.json、第 1..V 卷细纲与各卷 ctx_cards_extra.md（Outline 会把它并入 people）的
+    # (mtime, size)，任一变化（含文件出现/消失）即失效重析。
     # Outline 构造后全库只读（调用方仅查询 chapters/people/clues），故直接缓存实例，不做防御性拷贝。
     key = (_file_stamp(cfg.config_path),) + tuple(
-        _file_stamp(cfg.volume_outline_path(v)) for v in range(1, volume + 1)
+        _file_stamp(p) for v in range(1, volume + 1)
+        for p in (cfg.volume_outline_path(v), cfg.volume_work_dir(v) / "ctx_cards_extra.md")
     )
     vols = _OUTLINE_CACHE.get(key)
     if vols is None:
@@ -142,8 +192,9 @@ def build_chapters(ctx, lo, hi, include_prev_tail=True):
     # 极低 Token 衔接窗：只嵌入上一章成品末 4 段（≤500 字），彻底避免写手再 Read 3500 字整章正文！
     prev_tail_block = ""
     if include_prev_tail:
-        prev_v, prev_ch = (V, lo - 1) if lo > 1 else (V - 1, cfg.volume_total_chapters(V - 1) if V > 1 else 0)
-        if prev_v >= 1 and prev_ch >= 1:
+        prev_loc = cfg.prev_chapter(V, lo)  # 上一章所在 (卷, 章)：连续编号跨卷书的卷首章要回查上一卷末章
+        if prev_loc:
+            prev_v, prev_ch = prev_loc
             pf = ctx_prose_review.find_prose_file(cfg, prev_v, prev_ch)
             if pf and pf.exists():
                 tail_txt = ctx_prose_review.extract_prose_tail(
@@ -287,18 +338,17 @@ def cmd_chapter(a, cfg):
         cfg.path("voice_stages"),
         cfg.volume_work_dir(a.volume) / "ctx_cards_extra.md",
     ]
-    # 前卷细纲也进缓存键：章包经 load_ctx 装载第 1..V 全部卷并遍历前卷人物/线索，前卷改纲必须重出章包
+    # 前卷细纲与人物卡也进缓存键：章包经 load_ctx 装载第 1..V 全部卷并遍历前卷人物/线索，前卷改纲/加卡必须重出章包。
+    # 依赖不存在时照样计入（cache_key 记为 missing）：依赖文件出现或消失都要让缓存失效。
     for pv in range(1, a.volume):
-        prev_outline = cfg.volume_outline_path(pv)
-        if prev_outline.exists():
-            deps.append(prev_outline)
-    if lo > 1:
-        pf = ctx_prose_review.find_prose_file(cfg, a.volume, lo - 1)
-        if pf:
-            deps.append(pf)
-    es_path = prose_guards.end_states_path(cfg, a.volume)
-    if es_path.exists():
-        deps.append(es_path)
+        deps.append(cfg.volume_outline_path(pv))
+        deps.append(cfg.volume_work_dir(pv) / "ctx_cards_extra.md")
+    prev_loc = cfg.prev_chapter(a.volume, lo)  # 连续编号跨卷书：卷首章的上一章在上一卷
+    if prev_loc and not a.no_prev_tail:
+        deps.append(ctx_prose_review.find_prose_file(cfg, *prev_loc))
+    deps.append(prose_guards.end_states_path(cfg, a.volume))
+    if prev_loc and prev_loc[0] != a.volume:  # 卷首章「上一章终态核对」读的是上一卷的 end_states.json
+        deps.append(prose_guards.end_states_path(cfg, prev_loc[0]))
     if wk.has_world_ledger(cfg):
         deps.extend(sorted(wk.events_dir(cfg).glob("*.jsonl")))
         if wk.world_rules_path(cfg).exists():
@@ -370,6 +420,8 @@ def cmd_get(a, cfg):
             )
         if hi < lo:
             sys.exit("get chapter 键「%s」是反向区间（%d > %d），请写升序区间，如：%d-%d" % (key, lo, hi, hi, lo))
+        if hi - lo >= 100:  # 区间宽度上限：一次误传即把上下文冲爆
+            param_error("get chapter 键「%s」区间过宽（%d 章）：单次至多取 100 章，请分段取用，如：%d-%d" % (key, hi - lo + 1, lo, lo + 99))
         o = ctx.vols.get(v) or Outline(v, cfg)
         if not o.ok:
             sys.exit("没有第%s卷细纲" % num_to_cn(v))
@@ -396,7 +448,13 @@ def cmd_get(a, cfg):
                     "合法示例：S3、C12、2:S5（第2卷的 S3）" % (key, head)
                 )
             ctx, key = load_ctx(cfg, v_head), tail
-        out(ctx.clue_text(codes(key, cfg.style.get("clue_prefixes", "SCRU")), a.chapter, a.chapter))
+        ids = codes(key, cfg.style.get("clue_prefixes", "SCRU"))
+        if not ids:  # 键解析不出任何线索编号（如 s1、hello）：明确报错，不静默空输出
+            param_error(
+                "get clue 键「%s」无法解析为线索编号：应为「卷:线索编号」或单「线索编号」，编号 = 前缀字母（本项目：%s，区分大小写）+ 数字；"
+                "合法示例：S3、C12、S1-S3、2:S5（第2卷的 S3）" % (key, cfg.style.get("clue_prefixes", "SCRU"))
+            )
+        out(ctx.clue_text(ids, a.chapter, a.chapter))
     elif kind == "dossier":
         ev = events(ctx, ctx.find_person(key), a.chapter, 40, 3)
         out("；".join(ev) if ev else "〔细纲到第 %d 章为止未单独提到此人〕" % a.chapter)
@@ -485,7 +543,7 @@ def cmd_check(a, cfg):
         found = ctx_prose_review.find_prose_files(cfg, a.volume, a.chapter)
         if len(found) > 1:
             dup_files = [p.name for p in found]
-        files = [str(found[0])] if found else []
+        files = [str(ctx_prose_review.pick_prose_file(found))] if found else []
     if not files:
         sys.exit("找不到第 %d 章正文（目录：%s）" % (a.chapter, cfg.prose_dir(a.volume)))
 
@@ -498,7 +556,8 @@ def cmd_check(a, cfg):
     if banned_file.exists():
         cmd += ["--words", str(banned_file)]
     cmd += files
-    r = subprocess.run(cmd, cwd=str(cfg.root), env=dict(os.environ, PYTHONIOENCODING="utf-8"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    r = subprocess.run(cmd, cwd=str(cfg.root), env=dict(os.environ, PYTHONIOENCODING="utf-8"), stdout=subprocess.PIPE, stderr=_child_stderr(a))
+    _relay_stderr(r)
     prose_out = r.stdout.decode("utf-8", "replace").strip()
     bad = r.returncode
 
@@ -517,7 +576,6 @@ def cmd_check(a, cfg):
         if not lines or lines[0].strip() != want:
             supp_issues.append("L001: 首行应为「%s」，实际「%s」" % (want, lines[0].strip()[:40] if lines else ""))
             issue_lines.add(1)
-        body = "\n".join(lines[1:])
         scan_lines = strip_es(lines) if strip_es else lines
         scan_body = "\n".join(scan_lines[1:])
         for w in bans:
@@ -528,11 +586,12 @@ def cmd_check(a, cfg):
                 ln_tag = ("（" + ",".join("L%03d" % x for x in hit_lns[:5]) + "）") if hit_lns else ""
                 supp_issues.append("本卷禁词「%s」命中 %d 处%s" % (w, scan_body.count(w), ln_tag))
         # BUG FIXED: real fullwidth space \u3000 instead of literal "\\u3000"
+        # 全角空格 /「下称」/ ASCII 引号三项同样扫描剥离终态块后的正文：终态核对行里的写法不算正文问题
         for w, label in (("\u3000", "全角空格"), ("下称", "细纲括注「下称」")):
-            if w in body:
-                supp_issues.append("%s %d 处" % (label, body.count(w)))
+            if w in scan_body:
+                supp_issues.append("%s %d 处" % (label, scan_body.count(w)))
         if cfg.style.get("require_curly_quotes", True):
-            n_ascii = len(re.findall(r"[\"']", body))
+            n_ascii = len(re.findall(r"[\"']", scan_body))
             if n_ascii:
                 supp_issues.append("ASCII 引号 %d 个（对白只用弯引号）" % n_ascii)
         if cfg.style.get("forbid_date_opening", True):
@@ -554,7 +613,8 @@ def cmd_check(a, cfg):
         if a.strict:
             ecmd.append("--strict")
         ecmd += files
-        er = subprocess.run(ecmd, cwd=str(cfg.root), env=dict(os.environ, PYTHONIOENCODING="utf-8"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        er = subprocess.run(ecmd, cwd=str(cfg.root), env=dict(os.environ, PYTHONIOENCODING="utf-8"), stdout=subprocess.PIPE, stderr=_child_stderr(a))
+        _relay_stderr(er)
         ext_out = er.stdout.decode("utf-8", "replace").strip()
         ext_rc = er.returncode
         if ext_rc != 0:
@@ -598,8 +658,9 @@ def cmd_style_proxy(a, cfg):
         [sys.executable, "-X", "utf8", str(ENGINE_DIR / "style_profiler.py")] + cli,
         cwd=str(cfg.root),
         env=dict(os.environ, PYTHONIOENCODING="utf-8"),
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdout=subprocess.PIPE, stderr=_child_stderr(a),
     )
+    _relay_stderr(r)
     out(r.stdout.decode("utf-8", "replace").strip())
     sys.exit(r.returncode)
 
@@ -642,8 +703,9 @@ def cmd_publish(a, cfg):
         [sys.executable, "-X", "utf8", str(ENGINE_DIR / "publish_release.py")] + cli,
         cwd=str(cfg.root),
         env=dict(os.environ, PYTHONIOENCODING="utf-8"),
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdout=subprocess.PIPE, stderr=_child_stderr(a),
     )
+    _relay_stderr(r)
     out(r.stdout.decode("utf-8", "replace").strip())
     sys.exit(r.returncode)
 
@@ -664,8 +726,9 @@ def cmd_dashboard(a, cfg):
         [sys.executable, "-X", "utf8", str(ENGINE_DIR / "workshop_dashboard.py")] + cli,
         cwd=str(cfg.root),
         env=dict(os.environ, PYTHONIOENCODING="utf-8"),
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdout=subprocess.PIPE, stderr=_child_stderr(a),
     )
+    _relay_stderr(r)
     out(r.stdout.decode("utf-8", "replace").strip())
     sys.exit(r.returncode)
 
@@ -700,7 +763,7 @@ def cmd_world_event(a, cfg):
     if isinstance(payload, dict) and ("require" in payload or "ensure" in payload):
         res = nc.dry_run_contract(cfg, payload)
         if a.commit and res["ok"] and res["risk_level"] != "RED":
-            evs = list(payload.get("ensure") or []) + list(payload.get("emergent") or [])
+            evs = nc.normalize_contract_events(cfg, payload)  # 补齐卷 / 章 / tick：落盘的必须是预演通过的那一份
             res["committed"] = wk.append_events(cfg, evs, volume=int(payload.get("volume", 1)))
         if a.json:
             out(json.dumps(res, ensure_ascii=False, indent=1))
@@ -710,17 +773,21 @@ def cmd_world_event(a, cfg):
                 out("  ✗ " + v)
         sys.exit(0 if res["ok"] else 2)
     evs = payload if isinstance(payload, list) else [payload]
+    # 只拿「本次提交新增的违规」定夺：materialize 返回的是全部违规，账本里只要有一条存量违规，
+    # 与它无关的日常事件也会被永久拒绝。做法同 simulate_retcon_branch：先重放原账本取基线，再做差集。
+    base_conn, base_violations, _ = wk.materialize(cfg)
+    base_conn.close()
+    baseline = set(base_violations)
+    conn, all_violations, _ = wk.materialize(cfg, extra_events=evs)
+    conn.close()
+    violations = [v for v in all_violations if v not in baseline]
+    res = {"violations": violations, "pre_existing_violations": len(baseline)}
     if a.dry_run:
-        conn, violations, _ = wk.materialize(cfg, extra_events=evs)
-        conn.close()
-        res = {"ok": len(violations) == 0, "dry_run": True, "violations": violations}
+        res.update(ok=not violations, dry_run=True)
+    elif violations and not a.force:
+        res.update(ok=False, committed=[])
     else:
-        conn, violations, _ = wk.materialize(cfg, extra_events=evs)
-        conn.close()
-        if violations and not a.force:
-            res = {"ok": False, "committed": [], "violations": violations}
-        else:
-            res = {"ok": True, "committed": wk.append_events(cfg, evs), "violations": violations}
+        res.update(ok=True, committed=wk.append_events(cfg, evs))
     out(json.dumps(res, ensure_ascii=False, indent=1))
     sys.exit(0 if res["ok"] else 2)
 
@@ -745,6 +812,8 @@ def cmd_retcon_impact(a, cfg):
 
 
 def cmd_pacing(a, cfg):
+    if a.to_ch is not None and a.to_ch < a.from_ch:
+        param_error("pacing 参数错误：--from %d 大于 --to %d，请写升序区间；示例：--from %d --to %d" % (a.from_ch, a.to_ch, a.to_ch, a.from_ch), as_json=bool(a.json))
     pdir = cfg.prose_dir(a.volume)
     scanned = ctx_prose_review.scan_prose_dir(pdir)
     chs = sorted(c for c in scanned if c >= a.from_ch and (a.to_ch is None or c <= a.to_ch))
@@ -779,6 +848,8 @@ def cmd_pacing(a, cfg):
 
 
 def cmd_voice_test(a, cfg):
+    if a.to_ch is not None and a.to_ch < a.from_ch:
+        param_error("voice-test 参数错误：--from %d 大于 --to %d，请写升序区间；示例：--from %d --to %d" % (a.from_ch, a.to_ch, a.to_ch, a.from_ch), as_json=True)
     pdir = cfg.prose_dir(a.volume)
     scanned = ctx_prose_review.scan_prose_dir(pdir)
     files = [scanned[c] for c in sorted(scanned) if c >= a.from_ch and (a.to_ch is None or c <= a.to_ch)]
@@ -938,6 +1009,8 @@ def cmd_import_prose(a, cfg):
         if res.get("calibrated_config"):
             msg += "｜已校准字数门=%s" % res["calibrated_config"]
         out(msg)
+        for w in res.get("warnings") or []:  # 冲突 / 重复章号逐条提示，不藏在 JSON 里
+            out("  ⚠ " + w)
 
 
 def cmd_sync_export(a, cfg):
@@ -1083,17 +1156,22 @@ def cmd_audit(a, cfg):
 
 
 def main():
+    for _stream in (sys.stdout, sys.stderr):  # Windows 管道/重定向默认 GBK，中文报错走 stderr 会 UnicodeEncodeError
+        try:
+            _stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(description="Novel Forge 按需上下文引擎与统一入口")
     ap.add_argument("--project", default=None, help="小说项目根目录（默认向上查找 novel.config.json）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("init", help="初始化新项目目录与 novel.config.json")
-    p.add_argument("--title", default="未命名长篇")
-    p.add_argument("--protagonist", default="主角")
-    p.add_argument("--volumes", type=int, default=3)
-    p.add_argument("--acts", type=int, default=5)
-    p.add_argument("--chapters-per-act", type=int, default=18)
-    p.add_argument("--start-year", type=int, default=2025)
+    p.add_argument("--title", default=None, help="书名（不传：新项目用「未命名长篇」，已有项目沿用配置）")
+    p.add_argument("--protagonist", default=None, help="主角名称（不传：新项目用「主角」，已有项目沿用配置）")
+    p.add_argument("--volumes", type=int, default=None, help="规划卷数（不传：新项目默认 3，已有项目沿用配置）")
+    p.add_argument("--acts", type=int, default=None, help="默认每卷幕数（不传：新项目默认 5，已有项目沿用配置）")
+    p.add_argument("--chapters-per-act", type=int, default=None, help="默认每幕章数（不传：新项目默认 18，已有项目沿用配置）")
+    p.add_argument("--start-year", type=int, default=None, help="故事起始年份（不传：新项目默认 2025，已有项目沿用配置）")
     p.add_argument("--currency", default="")
     p.add_argument("--enable-canon", action="store_true")
     p.add_argument("--enable-special-ledger", default="")
@@ -1397,20 +1475,30 @@ def main():
             i += 1
 
     a = ap.parse_args(cleaned)
-    if a.cmd == "init":
-        currencies = [x.strip() for x in a.currency.replace("，", ",").split(",") if x.strip()] if a.currency else None
-        root, created, skipped = init_project.init_project(
-            proj or ".",
-            title=a.title, protagonist=a.protagonist, volumes=a.volumes,
-            acts=a.acts, chapters_per_act=a.chapters_per_act, start_year=a.start_year,
-            currencies=currencies, enable_canon=a.enable_canon,
-            special_ledger_name=a.enable_special_ledger, force=a.force,
-        )
-        out("初始化完成：%s（新建 %d，跳过 %d）" % (root, len(created), len(skipped)))
-        return
+    if getattr(a, "json", False):
+        sys.stderr = _DiagTap()  # --json：诊断不落 stderr（自测与 run_py 都是合并流后 json.loads）
+    try:
+        if a.cmd == "init":
+            currencies = [x.strip() for x in a.currency.replace("，", ",").split(",") if x.strip()] if a.currency else None
+            root, created, skipped = init_project.init_project(
+                proj or ".",
+                title=a.title, protagonist=a.protagonist, volumes=a.volumes,
+                acts=a.acts, chapters_per_act=a.chapters_per_act, start_year=a.start_year,
+                currencies=currencies, enable_canon=a.enable_canon,
+                special_ledger_name=a.enable_special_ledger, force=a.force,
+            )
+            out("初始化完成：%s（新建 %d，跳过 %d）" % (root, len(created), len(skipped)))
+            return
 
-    cfg = load_config(proj)
-    a.fn(a, cfg)
+        cfg = load_config(proj)
+        a.fn(a, cfg)
+    except ParamError as e:  # 参数错误（如反向卷区间）：一句中文提示并非零退出，不静默产出空结果
+        param_error(str(e), as_json=bool(getattr(a, "json", False)))
+    finally:
+        sys.stderr = _REAL_STDERR
+        for _ln in _DIAG:  # 没能并入 JSON 的诊断（非对象输出 / 中途异常）照常写回 stderr
+            print(_ln, file=_REAL_STDERR)
+        _DIAG.clear()
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ from pathlib import Path
 
 import prose_guards
 import world_kernel as wk
+from config_loader import atomic_write_text  # noqa: E402
 
 ACTION_VERBS_RE = re.compile(
     r"(?:劈|斩|刺|挡|跃|闪|扑|抓|握|扣|拔|掷|踹|撞|冲|退|翻|按|掀|砸|推|拉|拽|甩|截|踏|奔|掠|纵|抽|压)"
@@ -38,7 +39,7 @@ SENSORY_RE = re.compile(
     r"(?:听见|声响|铃|风声|脚步|气味|血腥|焦味|潮湿|冰冷|炽热|粗糙|刺眼|昏暗|微光|颤动|发麻|酸痛|苦涩|咸腥)"
 )
 HOOK_CUES_RE = re.compile(r"(?:[？?!！…]|突然|忽然|却见|竟|猛地|戛然而止|脚步声|门开了|黑影|低语|冷笑|不见了)")
-QUOTE_RE = re.compile(r"“([^”]+)”")
+QUOTE_RE = prose_guards.DIALOG_RE  # 与 check_prose / style_profiler 同一口径：弯引号与 ASCII 直引号都计
 TASTE_BANK_MAX_LINES = 500  # taste_bank.jsonl 行数上限：超出时截断只保留最新，防止长期 taste-mine 无界膨胀
 
 
@@ -541,6 +542,17 @@ def route_chapter_lane(cfg, volume: int, chapter: int, pacing_directives=None, c
     }
 
 
+def _taste_line_ok(line: str) -> bool:
+    """taste_bank.jsonl 的一行是否完整可解析（空行 / 含替换字符的坏行 / 半行 JSON 均为 False）。"""
+    if not line.strip() or "\ufffd" in line:
+        return False
+    try:
+        json.loads(line)
+    except ValueError:
+        return False
+    return True
+
+
 def mine_author_taste(cfg, before_text: str, after_text: str, source_label: str = "", save: bool = True) -> dict:
     """作者味蕾自进化提取器（0-Token）：对比 AI 初稿与作者手改稿，沉淀删词黑名单与句式/对白对照样本。"""
     b_lines = [ln.strip() for ln in before_text.replace("\r\n", "\n").splitlines() if ln.strip() and not ln.strip().startswith("#")]
@@ -582,15 +594,19 @@ def mine_author_taste(cfg, before_text: str, after_text: str, source_label: str 
     if save:
         tpath = wk.ledger_dir(cfg) / "taste_bank.jsonl"
         tpath.parent.mkdir(parents=True, exist_ok=True)
-        # 追加前轮转：超过 500 条上限时截断只保留最新（消费闭环未接，先防无界膨胀）
+        # 追加前轮转：超过 500 条上限时截断只保留最新（消费闭环未接，先防无界膨胀）。
+        # 读取不得 fail-open：坏字节（上次写入被中断留下半个多字节字符）时按替换字符读入、轮转时丢弃坏行；
+        # 否则读取异常被吞成「空文件」，轮转永远不触发、文件无界追加。重写走原子写，避免再留下半截文件。
         try:
-            old_lines = tpath.read_text(encoding="utf-8").splitlines() if tpath.exists() else []
-        except Exception:
+            old_lines = tpath.read_text(encoding="utf-8", errors="replace").splitlines() if tpath.exists() else []
+        except OSError:
             old_lines = []
         if len(old_lines) >= TASTE_BANK_MAX_LINES:
             keep = old_lines[-(TASTE_BANK_MAX_LINES - 1):]
-            with open(tpath, "w", encoding="utf-8", newline="\n") as f:
-                f.write("\n".join(keep) + ("\n" if keep else ""))
+            good = [ln for ln in keep if _taste_line_ok(ln)]
+            rec["taste_bank_rotated"] = {"dropped_bad_lines": len(keep) - len(good)}
+            keep = good
+            atomic_write_text(tpath, "\n".join(keep) + ("\n" if keep else ""))
         with open(tpath, "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         rec["saved_to"] = cfg.rel_posix(tpath)

@@ -24,7 +24,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_loader import cn_to_num, load_config, num_to_cn  # noqa: E402
 from ctx_lib import Arch, Doc, Outline, match_key, name_keys, table_rows  # noqa: E402
-from outline_clue_util import strip_paren_notes  # noqa: E402
+from apply_fixes import guard_writable_out  # noqa: E402
+from outline_clue_util import chapter_nums  # noqa: E402
 
 DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
 VERBS = [
@@ -42,18 +43,13 @@ def ch_date(ch):
 
 
 def nums(text, max_span=200):
-    t = strip_paren_notes(text)  # 先剥全角括号注记（…），防把金额/日期等注记数字当章号
-    if re.search(r"ch\s*\d+", t):
-        # 同格混写时只取 chN 记法（含 chA—B 连写区间），裸数字可能是金额/日期等，防串台
-        t = " ".join(m.group(0) for m in re.finditer(r"ch\s*\d+(?:\s*[—–-]\s*(?:ch\s*)?\d+)?", t))
-    out = []
-    for m in re.finditer(r"(\d+)(?:\s*[—–-]\s*(\d+))?", t):
-        a, b = int(m.group(1)), int(m.group(2) or m.group(1))
-        if m.group(2) and not m.group(1).startswith("0") and not m.group(2).startswith("0") and 0 <= b - a <= max_span:
-            out += list(range(a, b + 1))
-        else:
-            out += [a, b] if m.group(2) else [a]
-    return out
+    """单元格 → 章号列表，与大纲质检共用 outline_clue_util.chapter_nums 的判定口径。
+
+    此前两版各偏一头：全取裸数字会把金额/日期当章号；「格里有 chN 就只取 chN」又把整合器写的
+    「22、58；动作未辨 ch1」砍成 [1]、先剥括注把「18（前置 ch9、ch13）」的交叉引用一并丢掉，
+    机械自洽的账本被 B 检查误判，修单循环去修一个假阳性。
+    """
+    return chapter_nums(text, max_span=max_span)
 
 
 def split_top(text, seps):
@@ -507,8 +503,9 @@ def main():
     text = "\n".join(lines) + "\n"
     print(text)
     if a.out:
-        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(a.out).write_text("机械核对 %s\n%s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M"), text), encoding="utf-8")
+        out_path = guard_writable_out(cfg, a.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text("机械核对 %s\n%s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M"), text), encoding="utf-8")
 
 
 if __name__ == "__main__":

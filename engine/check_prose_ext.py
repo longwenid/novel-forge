@@ -40,19 +40,23 @@ def bracket_check(text, short, blocking):
     # 弯双引号跨段配对状态机（carry 计数，所选规则如下，语义歧义处取宽容侧以保证行为可解释）：
     # - carry 为全文累计未闭合 “ 数，carry > 0 视为延续状态（上一段对白未收口）；
     # - 延续状态下段首装饰性 “（多段对白每段重开引号的排版习惯）不计新开，仅扣除；
-    # - 段首装饰性 ”：延续状态下随 carry 自然归零闭合；非延续状态视为段界挪动的装饰性收尾，
-    #   扣除后不判多闭——跨段对白（如「“先生，您曾说——／“路要自己走。”／”这句话我记了十年。」）
-    #   不再误报多闭；段中不成对的 ” 仍会计入文末 carry<0 的多闭结论；
+    # - 段首装饰性 ”：延续状态下随 carry 自然归零闭合；非延续状态下只有前面攒有「被扣除的段首装饰性 “」
+    #   额度时才扣除——跨段对白（如「“先生，您曾说——／“路要自己走。”／”这句话我记了十年。」）
+    #   不再误报多闭；没有额度却以 ” 起头（全文 “×1 ”×2）是真·多闭，照样计入文末 carry<0 的结论；
     # - 全文结束 carry > 0 报未闭合；carry < 0 报多闭（并给出首个失衡段位）。
     carry = 0
     first_neg = 0
+    deco_credit = 0  # 段首装饰性 “ 被扣除后攒下的额度：之后段首的 ” 只有在有额度时才可扣除
     paras_q = [x for x in text.split("\n") if x.strip()]
     for i, para in enumerate(paras_q, 1):
         o, c = para.count("“"), para.count("”")
         if carry > 0 and para.startswith("“"):
             o -= 1
+            deco_credit += 1
         elif carry <= 0 and para.startswith("”"):
-            c -= 1
+            if deco_credit > 0:
+                c -= 1
+                deco_credit -= 1
         carry += o - c
         if carry < 0 and not first_neg:
             first_neg = i
@@ -80,7 +84,7 @@ def analyze(paths, cfg):
     shingle_count = Counter()
 
     for p in paths:
-        t = read(p)
+        t = prose_guards.END_STATE_BLOCK_RE.sub("\n", read(p))  # 章末 END_STATE 终态核对块是机器对账不是正文：字数 / 标点 / 句长一概不计
         short = Path(p).name
         body = "\n".join(body_lines(t))
         bracket_check(t, short, blocking)

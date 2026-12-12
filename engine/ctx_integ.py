@@ -126,6 +126,13 @@ def flat(cells):
     return "| " + " | ".join(str(c).replace("|", "／") for c in cells) + " |"
 
 
+def _ch_notation(text):
+    """架构「出场章」列的裸数字章位 → ch 记法（「5—7、12」→「ch5—ch7、ch12」，「全卷（除 2、9 外）」同理）。
+
+    附录 A 轨迹格要按本章进度截断，而 ctx_lib.upto_k 只认带前缀的章号；裸数字原样拼进去就永远截不掉。"""
+    return re.sub(r"(?<![A-Za-z0-9])(\d+)", r"ch\1", str(text or ""))
+
+
 def act_info(arch, chapters, yrs):
     res = []
     for r in table_rows(arch.sec.get("一", "").split("\n")):
@@ -227,11 +234,11 @@ def appendix_a(cfg, arch, chapters):
                 voice = v1 if v1 == v2 else "；".join(x for x in (v1, v2) if x)
                 vals = [r[0], pick(r, cm, "id"), first, trace, voice, src]
             elif key == "3.1":
-                trace = "；".join(x for x in ("在场章 %s" % (compress_ch(pres) or "—"), "架构出场章：%s" % (arch_ch or "—")) if x)
+                trace = "；".join(x for x in ("在场章 %s" % (compress_ch(pres) or "—"), "架构出场章：%s" % (_ch_notation(arch_ch) or "—")) if x)
                 know = pick(r, cm, "know")
                 vals = [r[0], pick(r, cm, "where", "id"), first, "；".join(x for x in (trace, "所知边界：%s" % know if know else "") if x), pick(r, cm, "voice"), src]
             else:
-                trace = "；".join(x for x in ("在场章 %s" % (compress_ch(pres) or "—"), "架构出场章：%s" % (arch_ch or "—")) if x)
+                trace = "；".join(x for x in ("在场章 %s" % (compress_ch(pres) or "—"), "架构出场章：%s" % (_ch_notation(arch_ch) or "—")) if x)
                 use, _, desire = pick(r, cm, "trace", "id").partition("欲望：")
                 ban = pick(r, cm, "ban")
                 vals = [

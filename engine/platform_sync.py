@@ -22,8 +22,8 @@ CH_LINE_RE = re.compile(
 VOL_LINE_RE = re.compile(
     r"^\s*(?:#{1,2}\s*|={2,}\s*)?第\s*([〇零一二三四五六七八九十百\d]+)\s*卷(?:\s*[:：\-—]?\s*(.*?))?(?:\s*={2,})?$"
 )
-# 章头哨兵：真章标题短（≤40 字）且不含句末标点。像「第三节车厢挤满了人，他找不到座位。」这类
-# 叙述句虽能被 CH_LINE_RE 匹配（「节/回」在编号字内），也不得视为章头切分。
+# 章头哨兵的历史常量（保留给外部引用）；实际判定见 manuscript_qc.looks_like_chapter_head：
+# 带标点的真章名（「难道是他？」）是章头，「第三节车厢挤满了人，…」这类叙述句不是。
 CH_HEAD_MAX_LEN = 40
 SENT_END_CHARS = "。！？…；"
 # 分章 TXT 导出根目录统一默认 export/；cfg.paths 配置了 export_dir 键时两处（sync_export 与
@@ -62,6 +62,30 @@ def _sanitize_filename(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|]+', "_", (name or "").strip()).strip("_") or "无题"
 
 
+def _find_identical(vdir: Path, base: str, content: str):
+    """目标卷目录里与 content 逐字相同的章文件名（原名优先，其次编号最小的 _N 副本）；没有则 None。"""
+    pat = re.compile(r"^" + re.escape(base) + r"(?:_(\d+))?\.md$")
+    try:
+        names = [fp.name for fp in vdir.iterdir() if pat.match(fp.name)]
+    except OSError:
+        return None
+    for name in sorted(names, key=lambda n: int(pat.match(n).group(1) or 0)):
+        try:
+            if (vdir / name).read_text(encoding="utf-8", errors="replace") == content:
+                return name
+        except OSError:
+            continue
+    return None
+
+
+def _export_clean_text(raw: str) -> str:
+    """prose .md → 分章 TXT 正文：剥掉首行 Markdown 标题符，统一换行，结尾补一个换行。"""
+    lines = raw.replace("\r\n", "\n").strip().split("\n")
+    if lines and lines[0].startswith("#"):
+        lines[0] = re.sub(r"^#+\s*", "", lines[0]).strip()
+    return "\n".join(lines).strip() + "\n"
+
+
 def import_prose(cfg, source: str, calibrate_length: bool = False) -> dict:
     """将已有散章目录或单文件全本 .txt/.md 按卷导入 prose/第{vol_cn}卷/。
 
@@ -69,7 +93,11 @@ def import_prose(cfg, source: str, calibrate_length: bool = False) -> dict:
     源内重复章号同样只保留首现原名、后续出现改后缀落盘；每个冲突逐条记入返回报告 warnings。
     """
     loaded = mqc.load_manuscript_chapters(cfg, source=source)
-    chapters = loaded.get("chapters") or []
+    chapters = list(loaded.get("chapters") or [])
+    # 散章目录里同章号的其余文件不静默丢弃：一并交给下面的循环（按「源内重复章号」改名落盘并告警）
+    for dup_no in sorted(loaded.get("duplicate_files") or {}, key=lambda x: int(x)):
+        for dup_fp in loaded["duplicate_files"][dup_no]:
+            chapters.append(mqc._chapter_from_scattered_file(Path(dup_fp), int(dup_no), len(chapters) + 1))
     if not chapters:
         return {"ok": False, "error": f"未在 {source} 中解析到任何章节"}
 
@@ -98,29 +126,29 @@ def import_prose(cfg, source: str, calibrate_length: bool = False) -> dict:
         content = header + "\n\n" + body + "\n"
 
         fname = base + ".md"
+        # 目标卷里已有逐字相同的章文件（原名或任一 _N 副本）→ 直接复用：重复导入幂等，不再每次多出一批副本
+        same_name = _find_identical(vdir, base, content)
         conflict = ""
-        if gch in seen_src:
-            # 源内重复章号：首现保留原名，本章改后缀落盘，绝不静默互相覆盖
-            conflict = f"源内重复章号 {gch}（保留 {seen_src[gch]}）"
-        elif (vdir / fname).exists():
-            try:
-                same = (vdir / fname).read_text(encoding="utf-8", errors="replace") == content
-            except OSError:
-                same = False
-            if same:
-                # 目标已存在且内容完全一致：视为已导入，复用不重写
-                seen_src.setdefault(gch, fname)
-                claimed.add((target_v, fname))
-                imported += 1
-                char_counts.append(len(_norm_ws(body)))
-                continue
-            conflict = f"目标已存在且内容不同（保留 {fname}）"
+        if same_name is None:
+            if gch in seen_src:
+                # 源内重复章号：首现保留原名，本章改后缀落盘，绝不静默互相覆盖
+                conflict = f"源内重复章号 {gch}（保留 {seen_src[gch]}）"
+            elif (vdir / fname).exists():
+                conflict = f"目标已存在且内容不同（保留 {fname}）"
         if conflict:
             n = 1
             while (vdir / f"{base}_{n}.md").exists() or (target_v, f"{base}_{n}.md") in claimed:
                 n += 1
             fname = f"{base}_{n}.md"
             warnings.append(f"章{gch:03d}：{conflict}，本章改名落盘为 {fname}")
+        elif same_name:
+            # 内容已落盘：视为已导入，复用不重写
+            fname = same_name
+            seen_src.setdefault(gch, fname)
+            claimed.add((target_v, fname))
+            imported += 1
+            char_counts.append(len(_norm_ws(body)))
+            continue
         claimed.add((target_v, fname))
         seen_src.setdefault(gch, fname)
         (vdir / fname).write_text(content, encoding="utf-8", newline="\n")
@@ -184,11 +212,7 @@ def sync_export(cfg, out_dir: str = None, full_name: str = None) -> dict:
             continue
         vol_chs = []
         for f in md_files:
-            raw = f.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").strip()
-            lines = raw.split("\n")
-            if lines and lines[0].startswith("#"):
-                lines[0] = re.sub(r"^#+\s*", "", lines[0]).strip()
-            clean = "\n".join(lines).strip() + "\n"
+            clean = _export_clean_text(f.read_text(encoding="utf-8", errors="replace"))
             (ch_dir / (f.stem + ".txt")).write_text(clean, encoding="utf-8", newline="\n")
             vol_chs.append(clean.strip())
             total_chs += 1
@@ -243,7 +267,7 @@ def diff_platform_export(cfg, export_file: str = None, git_base: str = None, txt
         for idx, ln in enumerate(lines, 1):
             m = CH_LINE_RE.match(ln)
             s_ln = ln.strip()
-            if m and len(s_ln) <= CH_HEAD_MAX_LEN and not any(c in s_ln for c in SENT_END_CHARS):
+            if m and mqc.looks_like_chapter_head(ln, m, cur_no):  # 带标点的真章名是章头，「第N节…」叙述行不是
                 if cur_no is not None:
                     ext_chs.append((cur_no, cur_title, cur_ln, _strip_trailing_vol_heading("\n".join(cur_buf))))
                 num = cn_to_num(m.group(1))
@@ -328,6 +352,7 @@ def diff_platform_export(cfg, export_file: str = None, git_base: str = None, txt
             if not txt_root.is_absolute():
                 txt_root = cfg.root / txt_root
             rows = []
+            refreshed = 0  # 因陈旧而被按当前正文重导的分章 TXT 数
             for line in r.stdout.decode("utf-8", "replace").strip().splitlines():
                 parts = line.split("\t")
                 if len(parts) != 3:
@@ -337,13 +362,31 @@ def diff_platform_export(cfg, export_file: str = None, git_base: str = None, txt
                 m = re.search(r"第(\d+)章", p.name)
                 ch_no = int(m.group(1)) if m else 0
                 cand_txt = txt_root / (p.stem + ".txt")
-                link_path = cand_txt if cand_txt.exists() else p
+                link_path = p
+                txt_state = "missing"  # 未导出过分章 TXT：回退正文源文件
+                if cand_txt.exists():
+                    link_path, txt_state = cand_txt, "current"
+                    try:
+                        want = _export_clean_text(p.read_text(encoding="utf-8", errors="replace")) if p.exists() else None
+                        have = cand_txt.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        want = have = None
+                    if want is not None and _norm_ws(have) != _norm_ws(want):
+                        # 这份 TXT 是修订前的旧稿导出的：按当前正文重导该章。用户会照着替换表去平台草稿箱
+                        # 「替换」，贴回去的绝不能是旧稿；写不进去时宁可回退到正文源文件。
+                        try:
+                            cand_txt.write_text(want, encoding="utf-8", newline="\n")
+                            txt_state = "refreshed"
+                            refreshed += 1
+                        except OSError:
+                            link_path, txt_state = p, "stale"
                 rows.append({
                     "chapter": ch_no,
                     "prose_file": rel,
                     "link_name": link_path.name,
                     "link_uri": link_path.resolve().as_uri(),
                     "diff": f"+{ins}/-{dels}",
+                    "txt_state": txt_state,
                 })
             rows.sort(key=lambda x: x["chapter"])
             md_lines = [
@@ -359,6 +402,7 @@ def diff_platform_export(cfg, export_file: str = None, git_base: str = None, txt
             result["git_replacement"] = {
                 "git_base": git_base,
                 "changed_count": len(rows),
+                "stale_txt_refreshed": refreshed,
                 "chapters": rows,
                 "markdown_table": "\n".join(md_lines) + "\n",
             }

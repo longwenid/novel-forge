@@ -11,6 +11,8 @@ import json
 import os
 import re
 import sys
+import time
+import uuid
 from pathlib import Path
 
 CONFIG_FILENAME = "novel.config.json"
@@ -326,6 +328,32 @@ def discover_project_root(start=None):
     return cwd
 
 
+def atomic_write_text(path, text, retries=10, delay=0.05):
+    """原子写文本（UTF-8 / LF）。临时名带 pid + 随机后缀，并发进程各写各的临时文件、互不抢占；
+    os.replace 遇目标被短暂占用（Windows 下他人仍开着句柄、杀软扫描）时退避重试，仍失败才抛出。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name("%s.%d.%s.tmp" % (path.name, os.getpid(), uuid.uuid4().hex[:8]))
+    try:
+        with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        last = None
+        for i in range(max(1, int(retries))):
+            try:
+                os.replace(tmp, path)
+                return True
+            except PermissionError as e:
+                last = e
+                time.sleep(delay * (i + 1))
+        raise last
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 class BookConfig:
     """单项目配置对象：封装路径模板、卷幕结构、可选功能开关与哈希缓存。"""
 
@@ -336,8 +364,13 @@ class BookConfig:
         raw = data if data is not None else {}
         if not raw and self.has_config:
             try:
-                with io.open(self.config_path, encoding="utf-8") as f:
+                with io.open(self.config_path, encoding="utf-8-sig") as f:  # utf-8-sig：兼容带 BOM 的配置
                     raw = json.load(f)
+            except UnicodeDecodeError as ex:
+                raise SystemExit(
+                    "novel.config.json 不是 UTF-8 编码：%s（%s）\n"
+                    "  常见原因：用记事本「另存为」时选了 ANSI/GBK；请用编辑器另存为 UTF-8 后重试。" % (self.config_path.as_posix(), ex)
+                )
             except json.JSONDecodeError as ex:
                 backups = (self.root / DEFAULT_CONFIG["paths"]["backups_dir"]).as_posix()
                 raise SystemExit(
@@ -350,6 +383,11 @@ class BookConfig:
                     "novel.config.json 读取失败：%s（%s）——请检查文件权限或手工修复该文件。"
                     % (self.config_path.as_posix(), ex)
                 )
+        if not isinstance(raw, dict):
+            raise SystemExit(
+                "novel.config.json 顶层必须是 JSON 对象（{...}）：%s（当前是 %s）——请手工修复该文件。"
+                % (self.config_path.as_posix(), type(raw).__name__)
+            )
         self.data = deep_merge(DEFAULT_CONFIG, raw)
         self.book = self.data["book"]
         self.paths = self.data["paths"]
@@ -433,6 +471,15 @@ class BookConfig:
         lo, hi = self.volume_chapter_range(v)
         return max(1, hi - lo + 1)
 
+    def prev_chapter(self, v, ch):
+        """上一章所在的 (卷, 章)；兼容连续编号跨卷书（卷首章的上一章在上一卷）。全书第一章返回 None。"""
+        start = self.volume_chapter_range(v)[0]
+        if ch > start:
+            return v, ch - 1
+        if v <= 1:
+            return None
+        return v - 1, self.volume_chapter_range(v - 1)[1]
+
     def act_of_chapter(self, v, ch):
         for m, lo, hi in self.volume_acts(v):
             if lo <= ch <= hi:
@@ -480,10 +527,14 @@ class BookConfig:
         h = hashlib.sha256()
         h.update(tag.encode("utf-8"))
         h.update(extra.encode("utf-8"))
-        for p in sorted({Path(x) for x in dep_paths if x and Path(x).exists()}):
-            st = p.stat()
+        for p in sorted({Path(x) for x in dep_paths if x}):
             h.update(str(p).encode("utf-8"))
-            h.update(f":{st.st_size}:{st.st_mtime_ns};".encode("utf-8"))
+            if p.exists():
+                st = p.stat()
+                h.update(f":{st.st_size}:{st.st_mtime_ns};".encode("utf-8"))
+            else:
+                # 缺失依赖也计入键：此前不存在的依赖（如上一章成品、上一卷终态）补上后必须让缓存失效
+                h.update(b":missing;")
         return h.hexdigest()[:24]
 
     def cache_hit(self, target_path, key):
@@ -507,14 +558,16 @@ class BookConfig:
             except Exception:
                 data = {}
         data[self.rel_posix(target_path)] = key
-        # 原子写：先写临时文件再 os.replace，避免并发/中断留下半截 JSON
-        tmp = cfile.with_name(cfile.name + ".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-        os.replace(tmp, cfile)
+        # 原子写：临时名带 pid+随机后缀（并发 chapter 进程互不抢占），目标被占用时短暂重试
+        atomic_write_text(cfile, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
+
+
+class ParamError(ValueError):
+    """命令行参数错误（如反向区间）：各入口应转成一句中文提示并非零退出，绝不静默产出空结果。"""
 
 
 def expand_volume_spec(spec, max_vol=999):
-    """解析 '1-6'、'2,4,6'、'1-3,5' 为有序去重整数列表。"""
+    """解析 '1-6'、'2,4,6'、'1-3,5' 为有序去重整数列表；反向区间抛 ParamError。"""
     out = []
     for part in re.split(r"[，,\s]+", str(spec or "").strip()):
         if not part:
@@ -522,8 +575,9 @@ def expand_volume_spec(spec, max_vol=999):
         m = re.match(r"^(\d+)\s*[-—–~至]\s*(\d+)$", part)
         if m:
             a, b = int(m.group(1)), int(m.group(2))
-            if a <= b:
-                out.extend(range(a, min(b, max_vol) + 1))
+            if a > b:  # 反向区间（如 3-1）是传参错序：报参数错误，不静默当成空集
+                raise ParamError("卷范围「%s」是反向区间（%d > %d），请写升序区间，如：%d-%d" % (part, a, b, b, a))
+            out.extend(range(a, min(b, max_vol) + 1))
         elif part.isdigit():
             v = int(part)
             if 1 <= v <= max_vol:
@@ -733,8 +787,11 @@ def validate_config(raw_cfg):
 
 def load_config(project=None):
     cfg = BookConfig(root=project)
-    # 主链路弱告警：校验错误只打印 stderr 中文警告，不中断加载（避免破坏存量项目）；
-    # 强校验入口请用 `ctx.py validate-config`（行为不变）。
-    for e in validate_config(cfg.data):
-        print("配置校验警告：%s（可运行 `ctx.py validate-config` 查看全部问题）" % e, file=sys.stderr)
+    # 主链路不因校验错误中断加载（避免破坏存量项目）；问题挂在 cfg.validation_errors 上。
+    # 绝不往管道里的 stderr 打印：workflows/*.py 的 run_py 与 ctx.py 代理子进程都可能把 stderr 并进
+    # stdout 再 json.loads，任何一行告警都会让 --json 输出不可解析。只有交互终端才即时提示。
+    cfg.validation_errors = validate_config(cfg.data)
+    if cfg.validation_errors and sys.stderr is not None and sys.stderr.isatty():
+        for e in cfg.validation_errors:
+            print("配置校验警告：%s（可运行 `ctx.py validate-config` 查看全部问题）" % e, file=sys.stderr)
     return cfg

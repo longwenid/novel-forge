@@ -9,8 +9,14 @@
 5. save_end_state / load_prev_end_state / strip_end_state_from_file: 零成本跨章终态快照
 """
 import json
+import os
 import re
+import shutil
+import sys
+import time
 from pathlib import Path
+
+from file_lock import FileLock  # noqa: E402
 
 DEFAULT_ACT_VERBS = re.compile(
     r"(?:冷笑|笑道|沉声道|怒喝|喝道|起身|抬手|走来|走出|上前|拱手|拍案|踏步|"
@@ -18,23 +24,27 @@ DEFAULT_ACT_VERBS = re.compile(
     r"转身|点头|摇头|叹道|皱眉|站起|坐下|伸手|举起|递过|拔出|冲上前)"
 )
 
-# 追忆/提及/祭奠类引导词：仅当出现在角色名之前的行前缀时豁免（如「想起林惊鸿生前的笑」「灵堂内，林惊鸿…」）。
-# 旧版单字 死|斩|杀|曾|遗|亡|尸 在行内任意位置即豁免整行，导致「死死盯着」「杀气腾腾」「竟不曾」被误放行（漏报），
-# 现改为复合词表并限定位置；曾 用 (?<![不未竟从何似好])曾 排除「不曾/未曾/竟不曾」等否定语境。
-DEFAULT_EXCLUDE_DEAD_PREFIX = re.compile(
-    r"(?:当年|昔年|曾经|(?<![不未竟从何似好])曾|往昔|昔日|旧事|想起|忆起|回想|回忆|追忆|念及|提起|谈起|说起|"
-    r"生前|牌位|灵位|祠|灵堂|灵柩|棺|墓|碑|坟|陵|祭|悼|殉|忌日|报丧|讣告|挽联|骨灰|魂灯|葬|"
-    r"遗物|遗愿|遗像|遗言|遗训|遗诏|遗书|遗体|遗骸|遗容|尸体|尸首|尸骨|尸身|首级|头颅|残甲|收敛|化灰|"
-    r"已死|死了|死亡|身亡|已故|故去|离世|逝去|逝世|陨落|坐化|阵亡|战殁|殉职|殉难|殒命|毙命|归天|仙逝|"
-    r"病逝|战死|溺亡|横死|暴毙|惨死|遇害|遇刺|被杀|该死|死死|杀气|斩杀|击杀|杀死|诛杀|格杀|剿杀|虐杀)"
-)
+# 死亡锁的豁免按「每一处表层名」单独判定，不再看整行前缀里有没有排除词：
+# 行前缀出现排除词就整行豁免，会放行「他死死盯着林惊鸿，林惊鸿抬手一掌拍出」「满身杀气的林惊鸿走上前来」
+# ——死者就在句中行动，却因为别的词里带 死/杀 被当成追忆；反过来「林惊鸿的墓碑前，他伸手拂去落叶」
+# 又因为名字后面没有排除词而被误报。现在一处名字只在下列语境才算「不是在写活」：
+#   ① 身后指称紧随名字（4 字窗口）：已死 / 的牌位 / 死后 / 当年 / 曾说……见 DEFAULT_EXCLUDE_DEAD_WINDOW；
+#   ② 同一分句里名字紧跟提及动词做宾语：提起林惊鸿、说起已故的林惊鸿（「提起长剑，林惊鸿冷笑一声」不算）；
+#   ③ 同一句里名字之前有追忆引导（想起 / 记得 / 回忆 / 梦见，只管到它后面第一处名字）或时间标记（当年 / 曾经 / 那一幕）。
+# 都不满足时，名字之后到句末出现活人动作词即告警；动作词只出现在名字之前的（死者只是宾语）不算。
+DEFAULT_EXCLUDE_DEAD_MENTION = re.compile(r"(?:念及|提起|谈起|说起|提到|谈及)[^，,。！？；：、”」]{0,8}$")
+DEFAULT_EXCLUDE_DEAD_MEMORY = re.compile(r"(?:想起|想到|记得|记起|忆起|回想|回忆|追忆|梦见|梦回|脑海中)")
+DEFAULT_EXCLUDE_DEAD_TIME = re.compile(r"(?:当年|昔年|往昔|昔日|曾经|旧事|那一幕|那些年|那时候|那时)")
+_DEAD_SENT_SEPS = "。！？…\n"
+_DEAD_CLAUSE_SEPS = "，,。！？；：、…”』」）)"
 
 # 死亡断言/祭奠指称：仅当紧随角色名后 4 字窗口内出现时豁免（如「林惊鸿已死」「林惊鸿的牌位」「林惊鸿生前旧部」）。
 # 刻意不收 死死|杀气|该死|斩杀|击杀|杀死 等活人动作/情绪词——紧随名字出现时不豁免，避免复活锁漏报。
 DEFAULT_EXCLUDE_DEAD_WINDOW = re.compile(
     r"(?:已死|死了|死亡|身亡|已故|故去|离世|逝去|逝世|陨落|坐化|阵亡|战殁|殉职|殉难|殒命|毙命|归天|仙逝|"
     r"病逝|战死|溺亡|横死|暴毙|惨死|遇害|遇刺|被杀|葬身|生前|"
-    r"遗言|遗物|遗愿|遗像|遗体|遗骸|牌位|灵位|灵柩|灵前|尸骨|尸体|尸身|骨灰|之墓|墓前|坟前)"
+    r"遗言|遗物|遗愿|遗像|遗体|遗骸|牌位|灵位|灵柩|灵前|尸骨|尸体|尸身|骨灰|之墓|墓前|坟前|"
+    r"死后|之死|当年|昔年|往昔|昔日|(?<![不未竟从何似好])曾|灵堂|墓碑|墓地|坟墓|坟头|尸首|遗骨|忌日|画像|塑像|名字|留下的?)"
 )
 
 # 对白统一统计口径（弯+直引号都计）：check_prose / style_profiler / check_prose_ext /
@@ -73,24 +83,63 @@ def load_guard_config(cfg, volume: int) -> dict:
             _merge_from(json.loads(vol_ctx.read_text(encoding="utf-8")))
         except Exception:
             pass
+    # 死亡锁按「同一角色的全部表层名」匹配：名单里写本名或别名都行，其余别名取自 names.aliases
+    # （复制一份再改，不回写 cfg.data 里的原条目）
+    aliases_cfg = {
+        str(k).strip(): str(v).strip()
+        for k, v in ((((getattr(cfg, "names", None) or {}).get("aliases")) or {}).items())
+        if str(k).strip() and str(v).strip()
+    }
+    merged["dead_guards"] = [dict(dg) if isinstance(dg, dict) else dg for dg in merged["dead_guards"]]
+    for dg in merged["dead_guards"]:
+        if isinstance(dg, dict):
+            _expand_dead_aliases(dg, aliases_cfg)
     return merged
 
 
-def _dead_ctx_exempt(ln: str, name: str) -> bool:
-    """位置感知追忆/死亡陈述豁免（默认排除词表专用；自定义 exclude_ctx 保持行内任意位置命中的旧行为）：
-    1) 排除词出现在角色名之前的行前缀（记忆/提及类引导，如「想起林惊鸿生前的笑」）→ 豁免；
-    2) 死亡断言/祭奠词紧随名字后 4 字窗口内（如「林惊鸿已死」「林惊鸿的牌位」）→ 豁免；
-    3) 其余位置不豁免：「林惊鸿死死盯着他」「杀气腾腾地走上前来」等活人动作不再因单字 死/杀/曾 误放行。
-    """
-    start = 0
-    while True:
-        pos = ln.find(name, start)
-        if pos < 0:
+def _expand_dead_aliases(dg: dict, aliases_cfg: dict):
+    """给死亡守卫补全表层名：本名、它在 names.aliases 里的规范名 / 别名、以及条目自带的 aliases。"""
+    name = str(dg.get("name") or "").strip()
+    canon = aliases_cfg.get(name, name)
+    surfaces = {name, canon}
+    surfaces |= {str(a).strip() for a in (dg.get("aliases") or [])}
+    surfaces |= {al for al, full in aliases_cfg.items() if full == canon}
+    surfaces.discard("")
+    dg["aliases"] = sorted(surfaces)
+
+
+def _dead_name_quiet(ln: str, a: int, b: int, spans, act_re) -> bool:
+    """行内 [a, b) 这一处死者表层名是否「不在行动」（语境判定见 DEFAULT_EXCLUDE_DEAD_WINDOW 上方说明）。"""
+    if DEFAULT_EXCLUDE_DEAD_WINDOW.search(ln[b:b + 4]):
+        return True
+    sent_start = max(ln.rfind(sep, 0, a) for sep in _DEAD_SENT_SEPS) + 1
+    clause_start = max(ln.rfind(sep, 0, a) for sep in _DEAD_CLAUSE_SEPS) + 1
+    if DEFAULT_EXCLUDE_DEAD_MENTION.search(ln[clause_start:a]) or DEFAULT_EXCLUDE_DEAD_TIME.search(ln[sent_start:a]):
+        return True
+    leads = list(DEFAULT_EXCLUDE_DEAD_MEMORY.finditer(ln[sent_start:a]))
+    if leads and not any(sent_start + leads[-1].end() <= c < a for c, _d in spans):
+        return True  # 引导与这处名字之间没有别的表层名：这处名字就是被追忆的对象
+    sent_end = min([i for i in (ln.find(sep, b) for sep in _DEAD_SENT_SEPS) if i >= 0] or [len(ln)])
+    return not act_re.search(ln[b:sent_end])
+
+
+def _dead_line_exempt(ln: str, surfaces, act_re) -> bool:
+    """默认排除口径下整行是否豁免：死者的每一处表层名都不在行动（自定义 exclude_ctx 保持行内任意位置命中的旧行为）。"""
+    spans = []
+    for s in surfaces:
+        start = 0
+        while True:
+            pos = ln.find(s, start)
+            if pos < 0:
+                break
+            spans.append((pos, pos + len(s)))
+            start = pos + len(s)
+    for a, b in spans:
+        if any(c < a and b < d for c, d in spans):
+            continue  # 落在更长表层名内部的片段（本名落在别名「叶辰哥」里）不重复计
+        if not _dead_name_quiet(ln, a, b, spans, act_re):
             return False
-        name_end = pos + len(name)
-        if DEFAULT_EXCLUDE_DEAD_PREFIX.search(ln[:pos]) or DEFAULT_EXCLUDE_DEAD_WINDOW.search(ln[name_end:name_end + 4]):
-            return True
-        start = name_end
+    return True
 
 
 def run_guards(lines: list, chapter: int, guard_cfg: dict):
@@ -119,19 +168,21 @@ def run_guards(lines: list, chapter: int, guard_cfg: dict):
         dead_after = dg.get("dead_after")
         if not name or dead_after is None or chapter <= int(dead_after):
             continue
+        # 死者以别名出场同样是写活：按本名 + 别名的全部表层名匹配（口径同 voice_rules 的 aliases）
+        surfaces = [name] + [a for a in (dg.get("aliases") or []) if a and a != name]
         act_re = re.compile(dg["act_verbs"]) if dg.get("act_verbs") else DEFAULT_ACT_VERBS
         exc_custom = str(dg.get("exclude_ctx") or "").strip()
         exc_re = re.compile(exc_custom) if exc_custom else None
         for idx, raw_ln in enumerate(lines, 1):
             if idx == 1 and raw_ln.strip().startswith("#"):
                 continue
-            if name not in raw_ln or not act_re.search(raw_ln):
+            if not any(s in raw_ln for s in surfaces) or not act_re.search(raw_ln):
                 continue
             if exc_re is not None:
                 # 自定义排除词保持旧行为：行内任意位置命中即豁免
                 if exc_re.search(raw_ln):
                     continue
-            elif _dead_ctx_exempt(raw_ln, name):
+            elif _dead_line_exempt(raw_ln, surfaces, act_re):
                 continue
             issue_lines.add(idx)
             issues.append(
@@ -283,40 +334,75 @@ def end_states_path(cfg, volume: int) -> Path:
     return cfg.volume_work_dir(volume) / "ctx" / "end_states.json"
 
 
+def _read_json_state(path: Path, what: str = "") -> tuple:
+    """读状态 JSON，返回 (data, 主文件是否完好)。主文件损坏（半截 JSON / 手工改坏）时回退到 .bak 旧完好副本并告警，
+    而不是把整卷记录当成空——当成空会让已过门的章全部回到「未完成」。"""
+    for cand in (path, path.with_name(path.name + ".bak")):
+        if not cand.exists():
+            continue
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            if cand != path:
+                sys.stderr.write("[prose_guards][WARNING] %s主文件损坏，已从旧副本 %s 恢复（最近一次写入可能丢失）\n" % (what, cand.name))
+            return data, cand == path
+    return {}, False
+
+
+def _update_json_state(path: Path, mutate, what: str = "") -> bool:
+    """带跨进程写锁的「读-改-写」：mutate(data) 原地修改后原子落盘；主文件完好时先把旧副本轮转为 .bak。
+
+    并行写同卷多章时各进程只改自己那章的条目；此前无锁的全量覆盖写会让后写者抹掉先写者的整份更新
+    （含 drafted / warning 阻塞记录），非原子写还会在并发出错时留下半截 JSON。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(path.with_name(path.name + ".lock"), label=what):
+        data, main_ok = _read_json_state(path, what)
+        mutate(data)
+        text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        tmp = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if main_ok and path.exists():  # 主文件本身已损坏时不能拿它盖掉完好的 .bak
+            try:
+                shutil.copyfile(path, path.with_name(path.name + ".bak"))
+            except OSError:
+                pass
+        for i in range(20):  # Windows 下目标被编辑器/杀软/同步客户端短暂占用时退避重试
+            try:
+                os.replace(tmp, path)
+                return True
+            except PermissionError:
+                if i == 19:
+                    raise
+                time.sleep(0.05 * (i + 1))
+    return False
+
+
 def save_end_state(cfg, volume: int, chapter: int, end_state: str) -> bool:
-    """将单章终态核对行保存到 work/volN/ctx/end_states.json。"""
+    """将单章终态核对行保存到 work/volN/ctx/end_states.json（带跨进程写锁的读-改-写，见 _update_json_state）。"""
     txt = (end_state or "").strip()
     if not txt:
         return False
-    p = end_states_path(cfg, volume)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    data = {}
-    if p.exists():
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
-    data[str(int(chapter))] = txt
-    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    return True
+
+    def _put(d):
+        d[str(int(chapter))] = txt
+
+    return _update_json_state(end_states_path(cfg, volume), _put, "终态文件")
 
 
 def load_prev_end_state(cfg, volume: int, chapter: int):
     """读取上一章终态记录（支持跨卷回查上一卷末章）。"""
-    prev_v, prev_ch = (volume, chapter - 1) if chapter > 1 else (volume - 1, cfg.volume_total_chapters(volume - 1) if volume > 1 else 0)
-    if prev_v < 1 or prev_ch < 1:
+    prev_loc = cfg.prev_chapter(volume, chapter)  # 连续编号跨卷书：卷首章的上一章在上一卷（终态也落在上一卷的文件里）
+    if not prev_loc:
         return None, ""
-    p = end_states_path(cfg, prev_v)
-    if not p.exists():
-        return None, ""
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        val = str(data.get(str(prev_ch)) or "").strip()
-        if val:
-            return prev_ch, val
-    except Exception:
-        pass
-    return None, ""
+    prev_v, prev_ch = prev_loc
+    val = str(_read_json_state(end_states_path(cfg, prev_v), "终态文件")[0].get(str(prev_ch)) or "").strip()
+    return (prev_ch, val) if val else (None, "")
 
 
 def strip_end_state_from_file(file_path) -> str:
@@ -356,34 +442,32 @@ def _status_path(cfg, volume: int) -> Path:
 
 
 def load_chapter_status(cfg, volume: int) -> dict:
-    p = _status_path(cfg, volume)
-    if not p.exists():
-        return {}
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    return _read_json_state(_status_path(cfg, volume), "章状态文件")[0]
 
 
 def save_chapter_status(cfg, volume: int, chapter: int, stage: str, gate_ok: bool, chars: int = 0, file_path=None):
-    """持久化单章状态机（drafted / gate_passed / reviewed / warning），防断点续跑跳过残稿。"""
+    """持久化单章状态机（drafted / gate_passed / reviewed / warning），防断点续跑跳过残稿。
+
+    带跨进程写锁的「读-改-写」：并行写同卷多章时只改本章条目，其余章的记录（含阻塞记录）原样保留。
+    """
     p = _status_path(cfg, volume)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    data = load_chapter_status(cfg, volume)
     mtime_ns = 0
     if file_path and Path(file_path).exists():
         try:
             mtime_ns = Path(file_path).stat().st_mtime_ns
         except OSError:
             pass
-    data[str(chapter)] = {
+    rec = {
         "stage": str(stage),
         "gate_ok": bool(gate_ok),
         "chars": int(chars),
         "mtime_ns": mtime_ns,
     }
-    p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+    def _put(d):
+        d[str(chapter)] = rec
+
+    return _update_json_state(p, _put, "章状态文件")
 
 
 def is_chapter_completed(cfg, volume: int, chapter: int, prose_path, require_review: bool = True) -> bool:
@@ -689,7 +773,10 @@ TIME_OPENING_PREFIX_RE = re.compile(
     + _DAY_PART + r"[，,]?\s*" + _CLOCK_EXPR + r"|"
     + _CLOCK_EXPR + r"|"
     + _WEEK_OR_DATE + r"(?:至" + _WEEK_OR_DATE + r")?" + _DAY_PART + r"|"
-    + r"(?:[〇零一二三四五六七八九十\d]{1,4}年[〇零一二三四五六七八九十\d]{1,2}月|[〇零一二三四五六七八九十\d]{1,2}月[〇零一二三四五六七八九十\d]{1,2}[日号]|\d{4}-\d{1,2}-\d{1,2})"
+    # 裸日期：年 / 年月 / 年月日（1352年3月20日，）、农历月日（三月初三，/ 三月二十，/ 腊月二十三，）、数字月日、裸日（二十日，）、ISO
+    + r"(?:[〇零一二三四五六七八九十\d]{1,4}年(?:[〇零一二三四五六七八九十\d]{1,2}月(?:[〇零一二三四五六七八九十\d]{1,2}[日号])?)?"
+    + r"|(?:正|腊|闰|冬)?[〇零一二三四五六七八九十\d]{1,2}月(?:初[一二三四五六七八九十]|十[一二三四五六七八九十]?|[一二三四五六七八九十]|二十[一二三四五六七八九十]?|廿[一二三四五六七八九十])[日号]?"
+    + r"|[〇零一二三四五六七八九十\d]{1,2}日|\d{4}-\d{1,2}-\d{1,2})"
     + r")(?=[，。！？、\s]|$)"
 )
 

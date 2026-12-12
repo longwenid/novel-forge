@@ -72,7 +72,7 @@ def main():
     ap.add_argument("--volume", type=int, default=1)
     ap.add_argument("--arch", default=None)
     ap.add_argument("--parts", default=None)
-    ap.add_argument("--lo", type=int, default=1)
+    ap.add_argument("--lo", type=int, default=None, help="起始章号（默认取本卷章号区间起点；连续编号跨卷的书不从 1 起）")
     ap.add_argument("--hi", type=int, default=None)
     ap.add_argument("--start-year", type=int, default=None)
     ap.add_argument("--strict", action="store_true", help="将剧情超长句与迫使/使得也计入非零退出码")
@@ -88,15 +88,18 @@ def main():
     max_sent = int(cfg.style.get("max_outline_sentence_chars", 40))
 
     rows = arch_rows(arch_path, start_year)
-    hi = a.hi if a.hi is not None else (max(rows) if rows else cfg.volume_total_chapters(a.volume))
+    # 章号区间以配置为准：连续编号跨卷的书（卷二 = 181—190）不能写死从 1 起算；total_ch 是「章数」不是末章号
+    vol_lo, vol_hi = cfg.volume_chapter_range(a.volume)
+    lo = a.lo if a.lo is not None else vol_lo
+    hi = a.hi if a.hi is not None else (max(rows) if rows else vol_hi)
 
     chapters = {}
     for p in sorted(parts_dir.glob("act*.md")):
         if re.match(r"^act\d+\.md$", p.name):
             chapters.update(act_chapters(p, fields))
 
-    todo = [n for n in range(a.lo, hi + 1) if n in chapters and n in rows]
-    missing = [n for n in range(a.lo, hi + 1) if n not in chapters]
+    todo = [n for n in range(lo, hi + 1) if n in chapters and n in rows]
+    missing = [n for n in range(lo, hi + 1) if n not in chapters]
     stat = dict(章名=0, 日期=0, 在场=0, 线索=0, 钩子=0)
     long_total, shi_total, over_chaps, items = 0, 0, [], []
 
@@ -150,7 +153,7 @@ def main():
 
     for it in items:
         print(it)
-    print("\n范围 ch%d—ch%d：已有 %d 章，缺 %s" % (a.lo, hi, len(todo), missing or "无"))
+    print("\n范围 ch%d—ch%d：已有 %d 章，缺 %s" % (lo, hi, len(todo), missing or "无"))
     print("告警章数：%s" % stat)
     print("剧情单句超 %d 字：共 %d 句，分布在 %d 章" % (max_sent, long_total, len(over_chaps)))
     print("「迫使／使得」命中：%d 处" % shi_total)

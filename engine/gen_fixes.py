@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from apply_fixes import field_span  # noqa: E402
+from apply_fixes import field_span, guard_writable_out  # noqa: E402
 from config_loader import load_config, num_to_cn  # noqa: E402
 from ctx_integ import load_parts, md_dates, year_map  # noqa: E402
 from ctx_lib import Arch, Outline, match_key, name_keys, read_text, table_rows  # noqa: E402
@@ -36,12 +36,18 @@ def act_for_chapter(arch, cfg, vol, ch):
 
 
 def hook_col(arch):
-    """从章位表表头行解析「章末钩子」列索引；找不到列头时回退模板默认第 8 列（r[7]）并告警。"""
+    """「章末钩子」列在 arch.rows 行里的下标。
+
+    Arch 构造时已按表头把章位表各行归一到模板列序，归一成功时恒为 7（列名叫「钩子句」「章末钩子（悬念）」、
+    或者被挪到别的位置都一样）。归一失败时不再带着错列继续产出修单——此前回退 r[7] 会把线索列当成钩子
+    写回细纲，而主管线的 stderr 告警在合并流里被丢弃——而是直接中止。
+    """
+    if getattr(arch, "cols_normalized", False):
+        return 7
     for r in table_rows(arch.sec.get("二", "").split("\n")):
-        if r and r[0] in ("章", "章号") and "章末钩子" in r:
-            return r.index("章末钩子")
-    sys.stderr.write("警告：章位表表头未找到「章末钩子」列，回退默认第 8 列（r[7]）\n")
-    return 7
+        if r and r[0].strip() in ("章", "章号") and any("钩子" in c for c in r):
+            return next(i for i, c in enumerate(r) if "钩子" in c)
+    sys.exit("章位表表头认不全九列（章号｜章名｜日期｜地点｜在场人物｜事件｜线索｜章末钩子｜标记），无法定位「章末钩子」列，已中止")
 
 
 def cmd_date(a, cfg):
@@ -69,7 +75,7 @@ def cmd_date(a, cfg):
         new = "%04d-%02d-%02d" % (yrs[n], md[0], md[1])
         act_m = act_for_chapter(arch, cfg, a.volume, n)
         items.append((act_m, n, "时间地点", m.group(0), new))
-    out_path = Path(a.out) if a.out else (cfg.volume_work_dir(a.volume) / "fixes_dates.py")
+    out_path = guard_writable_out(cfg, a.out) if a.out else (cfg.volume_work_dir(a.volume) / "fixes_dates.py")
     body = [
         "# -*- coding: utf-8 -*-",
         '"""第%s卷细纲「时间地点」补全年份（gen_fixes.py date 生成）。"""' % num_to_cn(a.volume),
@@ -113,7 +119,7 @@ def cmd_hook(a, cfg):
                 # 空字段值用空串定位在 apply_fixes 永不唯一命中（会拒写整批）：改用字段行前缀定位
                 pre = "- **章末钩子**："
                 ch.append((m, k, "章末钩子", pre, pre + new))
-    out_path = Path(a.out) if a.out else (base / "fixes_hooks.py")
+    out_path = guard_writable_out(cfg, a.out) if a.out else (base / "fixes_hooks.py")
     body = "# -*- coding: utf-8 -*-\nVOL = %d\n\nCH = [\n" % a.volume
     body += "".join("    (%d, %d, '章末钩子', %r, %r),\n" % (x[0], x[1], x[3], x[4]) for x in ch) + "]\n"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -174,7 +180,7 @@ def cmd_cast(a, cfg):
             else:
                 new = "、".join("%d（信）" % x if x in ltr or x in keep else str(x) for x in sorted(pres | ltr | keep))
             items.append((old_line, m.group(1).rstrip(" |") + " | " + new + " |"))
-    out_path = Path(a.out) if a.out else (cfg.volume_work_dir(a.volume) / "fixes_cast.py")
+    out_path = guard_writable_out(cfg, a.out) if a.out else (cfg.volume_work_dir(a.volume) / "fixes_cast.py")
     rel_arch = cfg.rel_posix(arch.path)
     body = [
         "# -*- coding: utf-8 -*-",

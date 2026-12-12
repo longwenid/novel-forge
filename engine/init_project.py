@@ -346,12 +346,12 @@ TEMPLATES = {
 
 def init_project(
     project_dir,
-    title="未命名长篇",
-    protagonist="主角",
-    volumes=3,
-    acts=5,
-    chapters_per_act=18,
-    start_year=2025,
+    title=None,
+    protagonist=None,
+    volumes=None,
+    acts=None,
+    chapters_per_act=None,
+    start_year=None,
     currencies=None,
     enable_canon=False,
     special_ledger_name="",
@@ -360,20 +360,21 @@ def init_project(
     root = Path(project_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
 
-    # CLI 显式覆盖项：与默认值不同的参数才视为「显式给定」。重初始化已有项目时仅合并这些项，
+    # 显式覆盖项：传了的参数才算「显式给定」（None = 没传）。重初始化已有项目时仅合并这些项，
     # 避免全量重置把用户的字数门/禁词/别名表/qc 阈值等定制静默归零。
+    # 不能拿「参数 != 默认字面量」判断：显式传入恰好等于默认值的参数（如把 --acts 从 4 改回 5）必须生效。
     overrides = {}
-    if title != "未命名长篇":
+    if title is not None:
         overrides.setdefault("book", {})["title"] = title
-    if protagonist != "主角":
+    if protagonist is not None:
         overrides.setdefault("book", {})["protagonist"] = protagonist
-    if int(volumes) != 3:
+    if volumes is not None:
         overrides.setdefault("book", {})["volume_count"] = int(volumes)
-    if int(acts) != 5:
+    if acts is not None:
         overrides.setdefault("book", {})["default_acts_per_volume"] = int(acts)
-    if int(chapters_per_act) != 18:
+    if chapters_per_act is not None:
         overrides.setdefault("book", {})["default_chapters_per_act"] = int(chapters_per_act)
-    if int(start_year) != 2025:
+    if start_year is not None:
         overrides.setdefault("book", {})["start_year"] = int(start_year)
     if currencies:
         overrides.setdefault("style", {})["currency_units"] = list(currencies)
@@ -396,9 +397,9 @@ def init_project(
         for sect, dv in DEFAULT_CONFIG.items():
             if sect not in c:
                 c[sect] = copy.deepcopy(dv)
-        for key in ("paths", "style", "features", "names"):
-            if isinstance(c.get(key), dict):
-                for k, dvk in DEFAULT_CONFIG.get(key, {}).items():
+        for key, dv in DEFAULT_CONFIG.items():  # 每个对象型配置段都补缺键：budget / qc / book 与 paths/style 同等对待
+            if isinstance(dv, dict) and isinstance(c.get(key), dict):
+                for k, dvk in dv.items():
                     c[key].setdefault(k, copy.deepcopy(dvk))
 
     created, skipped = [], []
@@ -420,9 +421,11 @@ def init_project(
     elif cfg_path.exists():
         # --force 且已有配置：旧配置先备份到 backups_dir（带时间戳，不覆盖旧备份），
         # 然后仅合并本次显式覆盖项写回——不再全量重置，保住用户的字数门/禁词/别名/qc 定制
-        bak_dir = root / (old_cfg or {}).get("paths", {}).get(
-            "backups_dir", DEFAULT_CONFIG["paths"]["backups_dir"]
-        )
+        # 旧配置的 paths 不是对象、backups_dir 为 null 或空串时回落默认备份目录
+        # （键存在但值为 null 时 dict.get 不走默认值，直接 root / None 会 TypeError）
+        old_paths = (old_cfg or {}).get("paths")
+        bak_rel = (old_paths.get("backups_dir") if isinstance(old_paths, dict) else None) or DEFAULT_CONFIG["paths"]["backups_dir"]
+        bak_dir = root / str(bak_rel)
         bak_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         bak = bak_dir / f"{CONFIG_FILENAME}.{ts}.bak"
@@ -444,17 +447,33 @@ def init_project(
         cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
         created.append(CONFIG_FILENAME)
 
+    # 目录与模板用「有效值」：没传的参数取配置现值——已有项目不会被 argparse 默认值（3 卷 / 2025 年）带偏
+    book = cfg.get("book") if isinstance(cfg.get("book"), dict) else {}
+    style = cfg.get("style") if isinstance(cfg.get("style"), dict) else {}
+
+    def _eff(val, dflt):
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return dflt
+
+    title = book.get("title") or "未命名长篇"
+    protagonist = book.get("protagonist") or "主角"
+    volumes = _eff(book.get("volume_count"), 3)
+    start_year = _eff(book.get("start_year"), 2025)
     vol_rows = "\n".join(
         f"| **第{num_to_cn(v)}卷** | 待定 | {start_year + v - 1}—{start_year + v - 1} 年 | 待填写 |"
         for v in range(1, int(volumes) + 1)
     )
 
     def write_if(rel, content):
+        """写模板/骨架文件：已存在的一律跳过、绝不覆盖。docs/ 下的总纲/手册与 work/volN/ctx.json 禁词账本是
+        用户写过或引擎沉淀的状态，比模板值钱；--force 只作用于 novel.config.json（先备份再合并显式覆盖项）。"""
         p = root / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if p.exists() and not force:
+        if p.exists():
             skipped.append(rel)
             return
+        p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8", newline="\n")
         created.append(rel)
     fmt_args = dict(
@@ -462,8 +481,8 @@ def init_project(
         protagonist=protagonist,
         start_year=start_year,
         vol_rows=vol_rows,
-        pmin=cfg["style"]["prose_chars_min"],
-        pmax=cfg["style"]["prose_chars_max"],
+        pmin=style.get("prose_chars_min", 2000),
+        pmax=style.get("prose_chars_max", 8000),
     )
     for key, tpl in TEMPLATES.items():
         rel = cfg["paths"][key]
@@ -494,16 +513,16 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description="初始化 Novel Forge 长篇小说写作项目")
     ap.add_argument("--project", default=".", help="项目根目录（默认当前目录）")
-    ap.add_argument("--title", default="未命名长篇", help="书名")
-    ap.add_argument("--protagonist", default="主角", help="主角名称")
-    ap.add_argument("--volumes", type=int, default=3, help="规划卷数")
-    ap.add_argument("--acts", type=int, default=5, help="默认每卷幕数")
-    ap.add_argument("--chapters-per-act", type=int, default=18, help="默认每幕章数")
-    ap.add_argument("--start-year", type=int, default=2025, help="故事起始年份")
+    ap.add_argument("--title", default=None, help="书名（不传：新项目用「未命名长篇」，已有项目沿用配置）")
+    ap.add_argument("--protagonist", default=None, help="主角名称（不传：新项目用「主角」，已有项目沿用配置）")
+    ap.add_argument("--volumes", type=int, default=None, help="规划卷数（不传：新项目默认 3，已有项目沿用配置）")
+    ap.add_argument("--acts", type=int, default=None, help="默认每卷幕数（不传：新项目默认 5，已有项目沿用配置）")
+    ap.add_argument("--chapters-per-act", type=int, default=None, help="默认每幕章数（不传：新项目默认 18，已有项目沿用配置）")
+    ap.add_argument("--start-year", type=int, default=None, help="故事起始年份（不传：新项目默认 2025，已有项目沿用配置）")
     ap.add_argument("--currency", default="", help="逗号分隔币制单位，如 '两,贯,文' 或 '灵石,仙晶'")
     ap.add_argument("--enable-canon", action="store_true", help="启用原著/设定参照模块（同人或厚重世界观用）")
     ap.add_argument("--enable-special-ledger", default="", help="启用可选特殊机制台账（如系统/法宝/契约，填名称）")
-    ap.add_argument("--force", action="store_true", help="覆盖已存在的模板文件；已有 novel.config.json 时仅合并本次显式覆盖项（旧配置先备份到 work/backups，不重置其余定制）")
+    ap.add_argument("--force", action="store_true", help="允许改写已有的 novel.config.json：先备份到 backups_dir，再仅合并本次显式传入的参数（其余定制原样保留）。其它已存在的文件（docs/ 创作文档、work/volN/ctx.json 禁词账本）一律不覆盖")
     a = ap.parse_args()
 
     currencies = [x.strip() for x in a.currency.replace("，", ",").split(",") if x.strip()] if a.currency else None

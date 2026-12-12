@@ -33,9 +33,11 @@ def main():
     pov_kw = cfg.features.get("other_pov_marker", "他人视角")
     start_year = a.start_year if a.start_year is not None else int(cfg.book.get("start_year", 2025))
     total_ch = a.chapters if a.chapters is not None else cfg.volume_total_chapters(a.volume)
+    # 连续编号跨卷的书（卷二 = 181—190）：章号从本卷区间起点起算，不写死 1；--chapters 给的是「章数」
+    start_ch = cfg.volume_chapter_range(a.volume)[0]
     act_ends, vol_end = cfg.act_end_chapters(a.volume)
     if a.chapters is not None:
-        vol_end = a.chapters
+        vol_end = start_ch + total_ch - 1
 
     lines = io.open(a.path, encoding="utf-8").read().replace("\r\n", "\n").split("\n")
     heads = [(i, l) for i, l in enumerate(lines) if l.startswith("## ")]
@@ -58,8 +60,8 @@ def main():
 
     errors = []
     nums = [int(c[0]) for _, c in rows]
-    if nums != list(range(1, total_ch + 1)):
-        errors.append("章位表应恰 %d 行且章号 1—%d 连续；实际 %d 行" % (total_ch, total_ch, len(nums)))
+    if nums != list(range(start_ch, start_ch + total_ch)):
+        errors.append("章位表应恰 %d 行且章号 %d—%d 连续；实际 %d 行" % (total_ch, start_ch, start_ch + total_ch - 1, len(nums)))
 
     prev, year, flips = None, start_year, []
     marks, event_lens = [], []

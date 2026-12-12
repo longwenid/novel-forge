@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -42,29 +43,92 @@ def field_span(text, ch, field):
 
 
 def is_readonly_authority(cfg, target_path):
-    """强制执行权威只读红线：总纲、串联总表、口径裁定、参照包默认禁止通过修单改写。"""
+    """强制执行权威只读红线：总纲、串联总表、口径裁定、参照包默认禁止通过修单改写。
+
+    比较一律在 resolve() 之后做，且不要求目标位于项目根内：权威文件配置成项目根之外的绝对路径
+    （共享盘总纲）、修单用 ../ 引用、canon_pattern 写成 './work/canon/…' 或绝对路径，都必须同样拦住。
+    """
+    root = cfg.root.resolve()
     try:
         target = Path(target_path).resolve()
-        rel = target.relative_to(cfg.root.resolve()).as_posix()
-    except Exception:
+    except OSError:
         return False
     for key in ("outline_master", "series_seams", "ruling"):
-        v = str(cfg.paths.get(key, "")).replace("\\", "/").strip()
+        v = str(cfg.paths.get(key, "") or "").replace("\\", "/").strip()
         if not v:
             continue
         p = Path(v)
-        if not p.is_absolute():
-            p = cfg.root / p
         try:
-            if p.resolve() == target:  # 归一后比较，兼容 './docs/总纲.md' 与绝对路径写法
+            if (p if p.is_absolute() else root / p).resolve() == target:
                 return True
         except OSError:
             continue
-    canon_pat = str(cfg.paths.get("canon_pattern", "work/canon/vol{vol}.md")).replace("\\", "/")
-    canon_prefix = canon_pat.split("{", 1)[0]
-    if canon_prefix and rel.startswith(canon_prefix):
-        return True
+    canon_pat = str(cfg.paths.get("canon_pattern", "") or "work/canon/vol{vol}.md").replace("\\", "/")
+    canon_prefix = canon_pat.split("{", 1)[0]  # 文件名前缀（如 work/canon/vol），不是目录
+    if canon_prefix.strip("./"):
+        try:
+            canon_base = (root / canon_prefix).resolve().as_posix().rstrip("/")
+            root_s = root.as_posix().rstrip("/")
+            target_s = target.as_posix()
+            if os.name == "nt":  # Windows 路径不区分大小写
+                canon_base, root_s, target_s = canon_base.lower(), root_s.lower(), target_s.lower()
+            if canon_base != root_s and target_s.startswith(canon_base):
+                return True
+        except OSError:
+            pass
     return False
+
+
+def guard_writable_out(cfg, out_path, what="--out"):
+    """带 --out 的脚本落盘前的红线守卫：返回按项目根解析后的路径；命中权威只读文件直接非零退出。
+
+    相对路径按项目根解析（不按进程 cwd）。报告 / 修单 / 整合稿都不得直接写进总纲、串联总表、口径裁定、参照包。
+    """
+    p = Path(out_path)
+    if not p.is_absolute():
+        p = cfg.root / p
+    if is_readonly_authority(cfg, p):
+        sys.exit("拒绝写出：%s 命中权威只读红线（总纲/串联总表/口径裁定/参照包），请改用其他 %s 路径" % (cfg.rel_posix(p), what))
+    return p
+
+
+def _backup_dst(bdir: Path, root: Path, p: str) -> Path:
+    """备份落点：项目内文件按相对路径镜像到备份目录；项目根之外的文件（绝对路径 / ../ 的修单目标）归到 _external/ 下。
+
+    此前根外路径经 rel_posix 原样返回，bdir / 绝对路径 == 目标文件本身，备份会落到源文件旁边。
+    """
+    rp = Path(p).resolve()
+    try:
+        return bdir / rp.relative_to(root.resolve())
+    except ValueError:
+        parts = [re.sub(r'[<>:"/\\|?*]', "_", x) for x in re.split(r"[\\/]+", str(rp)) if x]
+        return bdir.joinpath("_external", *parts)
+
+
+def _replace_with_retry(src, dst, tries=6, wait=0.1):
+    """os.replace：Windows 下目标被编辑器/杀软/同步客户端短暂占用时退避重试，仍失败才抛出。"""
+    for i in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(wait * (i + 1))
+
+
+def _restore_text(p, text, tries=4, wait=0.15):
+    """回滚：把改前原文写回。返回 None 表示成功，否则返回最后一次异常（调用方必须如实上报）。"""
+    last = None
+    for _ in range(tries):
+        try:
+            with io.open(p, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            return None
+        except OSError as ex:
+            last = ex
+            time.sleep(wait)
+    return last
 
 
 def main():
@@ -146,7 +210,7 @@ def main():
         if a.backup:
             bdir = cfg.path("backups_dir") / a.backup
             for p in texts:
-                dst = bdir / cfg.rel_posix(p)
+                dst = _backup_dst(bdir, cfg.root, p)  # 根外目标归到 _external/ 下：备份路径绝不能算成目标文件本身
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if dst.exists():  # 已有同名备份不覆盖（.bak2、.bak3…），改前状态链不断
                     k = 2
@@ -163,23 +227,26 @@ def main():
                     f.write(t)
                 tmps.append((tmp, p))
             for tmp, p in tmps:
-                os.replace(tmp, p)
+                _replace_with_retry(tmp, p)
                 done.append(p)
             applied = True
         except OSError as ex:
+            rolled, stuck = [], []
             for p in done:  # 任一替换失败：按内存中保留的原文回滚已替换文件
-                try:
-                    with io.open(p, "w", encoding="utf-8", newline="\n") as f:
-                        f.write(original_texts.get(p, ""))
-                except OSError:
-                    pass
+                err_x = _restore_text(p, original_texts.get(p, ""))
+                (stuck if err_x else rolled).append((p, err_x))
             for tmp, _p in tmps:
                 try:
                     os.remove(tmp)
                 except OSError:
                     pass
-            sys.exit("写入失败已中止：%s；已回滚 %d 个已替换文件（%s），请重试或手动检查" % (
-                ex, len(done), "、".join(cfg.rel_posix(p) for p in done) or "无"))
+            msg = "写入失败已中止：%s；已回滚 %d 个已替换文件（%s）" % (
+                ex, len(rolled), "、".join(cfg.rel_posix(p) for p, _ in rolled) or "无")
+            if stuck:  # 回滚自身失败（文件被杀软/同步客户端瞬时占用等）：如实上报，绝不谎称「已回滚」
+                msg += "；【警告】另有 %d 个文件回滚失败、仍是新内容（%s），项目处于半更新态，请关闭占用进程后%s" % (
+                    len(stuck), "、".join("%s（%s）" % (cfg.rel_posix(p), e) for p, e in stuck),
+                    ("从改前备份恢复：%s" % backup_rel) if backup_rel else "按修单逐个手动还原")
+            sys.exit(msg + "，请重试或手动检查")
 
     if a.json:
         print(json.dumps({

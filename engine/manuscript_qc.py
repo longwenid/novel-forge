@@ -23,7 +23,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from config_loader import cn_to_num, expand_volume_spec, load_config, num_to_cn  # noqa: E402
+from config_loader import ParamError, cn_to_num, expand_volume_spec, load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline  # noqa: E402
 import ctx_prose_review  # noqa: E402
 import narrative_telemetry as nt  # noqa: E402
@@ -37,6 +37,40 @@ VOL_HEAD_RE = re.compile(
     r"^\s*(?:#{1,2}\s*|={2,}\s*)?第\s*([〇零一二三四五六七八九十百\d]+)\s*卷(?:\s*[:：\-—]?\s*(.*?))?(?:\s*={2,})?$"
 )
 QUOTE_STRIP_RE = re.compile(r"“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|\"[^\"\n]*\"")
+# 章头判定（切分 / 平台导出核对共用）。真章标题短（≤40 字），单位字后通常跟分隔符（空白/冒号/破折号/点）或行尾。
+CH_HEAD_MAX_LEN = 40
+_CH_HEAD_SEP_RE = re.compile(r"^\s*(?:#{1,3}\s*)?第\s*[〇零一二三四五六七八九十百千万两\d]+\s*[章回节](?:[\s:：\-—._]|$)")
+_CH_NARR_PUNCT = "，,。！？…；;、"
+# 无分隔符粘写时，单位字后若紧跟这些字，几乎必是叙述（「第三章的内容」「第二回合的较量」「第三节课上」）
+_CH_NARR_NEXT = set("的合课次内里所讲写说是有在被")
+
+
+def looks_like_chapter_head(line: str, m, cur_no=None) -> bool:
+    """被 CHAPTER_HEAD_RE / CH_LINE_RE 命中的行是否真是章头。
+
+    只看「长度 ≤40 且不含句末标点」两头都错：带标点的真章名（「你是谁？」「反击！」「落幕。」）被并进上一章，
+    而「第三节车厢挤满了人，他找不到座位。」这类叙述句又被切成假章。这里改看形态：
+      - Markdown 标题行（# 开头）必是章头；
+      - 单位字后紧跟分隔符或行尾（「第三章 风起」「第3章：落幕。」「第 1 章 你是谁？」）→ 章头；
+      - 无分隔符的粘写（「第三章龙抬头」）只在全行没有任何句读、不像叙述开头、且章号正好顺延（或本卷首章）时才算章头。
+    cur_no：当前所在章号（切分时为当前章，核对时为上一个章头）；None 表示尚无章头。
+    """
+    s = line.strip()
+    if len(s) > CH_HEAD_MAX_LEN:
+        return False
+    if s.startswith("#"):
+        return True
+    if _CH_HEAD_SEP_RE.match(s):
+        return True
+    if any(c in s for c in _CH_NARR_PUNCT):
+        return False
+    tail = (m.group(2) or "").strip()
+    if tail and tail[0] in _CH_NARR_NEXT:
+        return False
+    if cur_no is None:
+        return True
+    num = cn_to_num(m.group(1))
+    return num is None or num == cur_no + 1
 HALF_PUNCT_EXT_RE = re.compile(r"[\u4e00-\u9fff][,;:!?()]|[,;:!?()][\u4e00-\u9fff]")
 SPAM_PUNCT_RE = re.compile(r"[！!]{2,}|[？?]{2,}|！？！|？！\?")
 BLANK_RUN_RE = re.compile(r"\n{4,}")
@@ -54,12 +88,14 @@ TELL_EMOTION_RE = re.compile(
     r"心中无比愤怒|气氛十分压抑|内心十分纠结|心中充满愤怒|无比激动)"
 )
 
+# 姓名捕获组用惰性量词：贪婪时「白露说道」会被挖成「白露说」、「顾总笑道」被挖成「顾总笑」——
+# 动词候选里有单字的「道 / 说」，三字优先会把「人名 + 动词首字」当成一个独立实体。
 SPEAKER_MINE_RE = re.compile(
-    r"(?:^|[，。！？；：、\n\s“「])([\u4e00-\u9fff]{2,3})(?:沉声|冷声|低声|轻声|淡淡|微微|缓缓|连忙|急忙|冷冷|默默|笑着|叹着)?"
+    r"(?:^|[，。！？；：、\n\s“「])([\u4e00-\u9fff]{2,3}?)(?:沉声|冷声|低声|轻声|淡淡|微微|缓缓|连忙|急忙|冷冷|默默|笑着|叹着)?"
     r"(?:说道|答道|问道|喝道|笑道|叹道|冷笑|道|说|点头|摇头|转身|起身|皱眉|开口|缓步|快步|大步|上前|退后|推开|伸手|抬手|站起|坐下|与|和|同)"
 )
 PARTNER_MINE_RE = re.compile(
-    r"(?:与|和|同)([\u4e00-\u9fff]{2,3})(?:核对|商议|交谈|同行|交手|并肩|对坐|一起|站在|坐在|走在|来到|回到|前往|在|道|说|笑|叹|问|答)"
+    r"(?:与|和|同)([\u4e00-\u9fff]{2,3}?)(?:核对|商议|交谈|同行|交手|并肩|对坐|一起|站在|坐在|走在|来到|回到|前往|在|道|说|笑|叹|问|答)"
 )
 PARTICLE_IN_NAME_RE = re.compile(
     r"[的了着是有不这那们就都很太更最还要会能到把被让给向从为以而但却若如当于之其所与和同及或个些么呢吧啊吗呀哇哦哼唉]"
@@ -226,7 +262,7 @@ def _split_single_manuscript(path: Path) -> list:
                 cur_start_line = idx + 1
                 continue
         cm = CHAPTER_HEAD_RE.match(ln)
-        if cm:
+        if cm and looks_like_chapter_head(ln, cm, cur_ch):  # 「第N节/回…」开头的叙述行不是章头
             _flush()
             cnum = cn_to_num(cm.group(1))
             cur_ch = cnum if cnum is not None else (len(chapters) + 1)
@@ -255,11 +291,31 @@ def _split_single_manuscript(path: Path) -> list:
     return chapters
 
 
+def _chapter_from_scattered_file(fp: Path, cnum: int, idx: int) -> "_LazyBodyChapter":
+    """把散章目录里的单个文件解析成一条章节记录（标题取首个一级标题，否则文件名）。"""
+    raw = fp.read_text(encoding="utf-8", errors="replace")
+    raw_lines, body_paras = _clean_body_lines(raw)
+    first_h = next((ln[2:].strip() for ln in raw_lines if ln.startswith("# ")), fp.stem)
+    return _LazyBodyChapter(
+        global_idx=idx,
+        volume=1,
+        chapter=cnum,
+        title=first_h,
+        file=fp.name,
+        path=str(fp),
+        start_line=1,
+        lines=raw_lines,
+        body_paras=body_paras,
+        chars=_cjk_char_count(body_paras),
+    )
+
+
 def load_manuscript_chapters(cfg, source=None, volumes=None) -> dict:
     """加载完本全书章节：支持 novel-forge 项目、单文件全本 .txt/.md 或散章目录。"""
     chapters = []
     missing_chapters = []
     duplicate_chapters = {}
+    duplicate_files = {}  # 散章目录：同章号里未进入 chapters 的其余文件 {章号: [Path, ...]}（供 import_prose 一并导入）
     sequence_jumps = []
     mode = "project"
 
@@ -284,24 +340,11 @@ def load_manuscript_chapters(cfg, source=None, volumes=None) -> dict:
                 by_ch[cnum].append(fp)
             for cnum in sorted(by_ch):
                 flist = by_ch[cnum]
+                first_fp = ctx_prose_review.pick_prose_file(flist)  # 与 scan_prose_dir 同一取舍
                 if len(flist) > 1:
                     duplicate_chapters[f"v1_ch{cnum}"] = [p.name for p in flist]
-                fp = flist[0]
-                raw = fp.read_text(encoding="utf-8", errors="replace")
-                raw_lines, body_paras = _clean_body_lines(raw)
-                first_h = next((ln[2:].strip() for ln in raw_lines if ln.startswith("# ")), fp.stem)
-                chapters.append(_LazyBodyChapter(
-                    global_idx=len(chapters) + 1,
-                    volume=1,
-                    chapter=cnum,
-                    title=first_h,
-                    file=fp.name,
-                    path=str(fp),
-                    start_line=1,
-                    lines=raw_lines,
-                    body_paras=body_paras,
-                    chars=_cjk_char_count(body_paras),
-                ))
+                    duplicate_files[cnum] = [p for p in flist if p != first_fp]
+                chapters.append(_chapter_from_scattered_file(first_fp, cnum, len(chapters) + 1))
         else:
             raise FileNotFoundError(f"找不到完本输入源：{source}")
     else:
@@ -323,7 +366,7 @@ def load_manuscript_chapters(cfg, source=None, volumes=None) -> dict:
                     continue
                 if len(flist) > 1:
                     duplicate_chapters[f"v{v}_ch{ch}"] = [p.name for p in flist]
-                fp = flist[0]
+                fp = ctx_prose_review.pick_prose_file(flist)  # 与 scan_prose_dir 同一取舍
                 raw = fp.read_text(encoding="utf-8", errors="replace")
                 raw_lines, body_paras = _clean_body_lines(raw)
                 first_h = next((ln[2:].strip() for ln in raw_lines if ln.startswith("# ")), fp.stem)
@@ -359,6 +402,7 @@ def load_manuscript_chapters(cfg, source=None, volumes=None) -> dict:
         "chapters": chapters,
         "missing_chapters": missing_chapters,
         "duplicate_chapters": duplicate_chapters,
+        "duplicate_files": duplicate_files,
         "sequence_jumps": sequence_jumps,
     }
 
@@ -448,9 +492,15 @@ def detect_entity_drift(
     min_canon_count: int = 4,
     max_typo_count: int = 5,
     max_ratio: float = 0.25,
+    known_aliases: set = None,
 ) -> list:
-    """O(N) 专名/人名形近漂移模糊检测：抓单字形近替换（如许平生→许平声）与邻字颠倒（如许平生→许生平）。"""
-    canon_pool = set(registered_names or set()) | set(auto_mined_names or set())
+    """O(N) 专名/人名形近漂移模糊检测：抓单字形近替换（如许平生→许平声）与邻字颠倒（如许平生→许生平）。
+
+    known_aliases：配置里声明的别名（别名 → 规范名映射的键）。别名是合法表层名，一律不当作笔误嫌疑——
+    否则低频的同姓别名（「叶少」）会被报成规范名（「叶辰」）的疑似笔误。
+    """
+    alias_keys = {a for a in (known_aliases or set()) if 2 <= len(a) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", a)}
+    canon_pool = set(registered_names or set()) | set(auto_mined_names or set()) | alias_keys
     canon_pool = {
         n for n in canon_pool
         if 2 <= len(n) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", n) and n not in GENERIC_NON_NAMES
@@ -477,7 +527,8 @@ def detect_entity_drift(
 
     active_canons = {
         nm for nm in canon_pool
-        if (nm in (registered_names or set()) and canon_counts[nm] >= 2)
+        if nm in alias_keys
+        or (nm in (registered_names or set()) and canon_counts[nm] >= 2)
         or canon_counts[nm] >= min_canon_count
     }
     if not active_canons:
@@ -660,17 +711,28 @@ def detect_micro_prose_signals(
     pov_mode: str = "third_limited",
     default_pov: str = "",
     known_cast: set = None,
+    alias_map: dict = None,
 ) -> dict:
-    """单章微观质感 0-Token 探针：POV 视角偏移初筛 + Tell-Don't-Show 抽象情绪 + 排版标点硬伤。"""
+    """单章微观质感 0-Token 探针：POV 视角偏移初筛 + Tell-Don't-Show 抽象情绪 + 排版标点硬伤。
+
+    alias_map（别名 → 规范名）让 POV 初筛按「角色」而不是按表层名比对：非视点角色以别名出场并直连内心词
+    同样是越界（别名没被自动挖掘到时此前会漏报）；视点人物自己的别名 + 内心词则不是。不传时退化为表层名比对。
+    """
     pov_alerts = []
     tell_alerts = []
     typo_blockers = []
     typo_warnings = []
 
-    other_cast = sorted(
-        [n for n in (known_cast or set()) if n and n != default_pov and 2 <= len(n) <= 4],
-        key=len, reverse=True,
-    )
+    amap = dict(alias_map or {})
+    pov_canon = amap.get(default_pov, default_pov)
+    pov_surfaces = {default_pov, pov_canon} | {al for al, full in amap.items() if full == pov_canon}
+    surfaces = {n for n in (known_cast or set()) if n and n not in pov_surfaces and 2 <= len(n) <= 4}
+    # 非视点角色的别名同样参与初筛，不依赖它是否碰巧被自动挖掘进 known_cast
+    surfaces |= {
+        al for al, full in amap.items()
+        if full in (known_cast or set()) and al not in pov_surfaces and 2 <= len(al) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", al)
+    }
+    other_cast = sorted(surfaces, key=len, reverse=True)
     pov_re = None
     if pov_mode == "third_limited" and other_cast:
         if len(other_cast) > 120:
@@ -749,9 +811,13 @@ def detect_micro_prose_signals(
                 for pm in pov_re.finditer(narr):
                     # 紧邻触发词前是转述/回溯引导（如「复述了阿尔杰暗道过的那句价码」）时，
                     # 属转述/回想他人旧话而非视角偏移，不告警
-                    if RETELL_LEAD_RE.search(narr[max(0, pm.start() - 12):pm.start()]):
+                    # 引导词必须与角色名同处一个分句（不跨逗号 / 句号）：上一句、上一分句里的「回忆 / 提到」是别人的事
+                    lead = re.split(r"[，,。！？；：、\n]", narr[max(0, pm.start() - 12):pm.start()])[-1]
+                    if RETELL_LEAD_RE.search(lead):
                         continue
-                    if narr[pm.end():pm.end() + 1] == "过":
+                    tail = narr[pm.end():pm.end() + 2]
+                    # 「暗道过的」「说过，」是转述旧话；「心想过去」「暗想过往」里的「过」是下一个词的首字，属当下心理
+                    if tail[:1] == "过" and (len(tail) < 2 or tail[1] in "的了那这，。！？；、”」）)"):
                         continue
                     pov_alerts.append({
                         "volume": ch["volume"], "chapter": ch["chapter"], "file": ch["file"], "line": ln_no,
@@ -844,7 +910,8 @@ def detect_character_evaporation(
     for nm in cast_names:
         canon_surfaces[amap.get(nm, nm)].add(nm)
     for al, full in amap.items():
-        if full in canon_surfaces:
+        # 别名须与规范名同为 2–4 字纯中文：单字别名会让每一处「照顾」都算成该角色出场，真蒸发被漏报
+        if full in canon_surfaces and 2 <= len(al) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", al):
             canon_surfaces[full].add(al)
 
     cutoff_idx = int(n_total * (1.0 - vanish_tail_ratio))
@@ -991,7 +1058,10 @@ def chunk_manuscript(cfg, chapters: list, out_dir=None, target_chars: int = None
     g_json_path = dest / "entity_glossary.json"
     g_md_path.write_text(glossary["markdown"], encoding="utf-8", newline="\n")
     g_json_path.write_text(json.dumps(glossary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-    glossary_sha = hashlib.sha256(glossary["markdown"].encode("utf-8")).hexdigest()[:16]
+    # 续跑缓存键只取词典的「口径」（入典规范名 + 别名归并 + 退场标记，按名排序），不含逐实体词频与排名。
+    # 词频随任一章微改而变；混进键里会让全书所有批次的 sha 连带变化，任一章改一个字就作废全部 Map 账本缓存。
+    # 口径真变了（入典实体集合 / 别名归并 / 退场标记）才必须整体重建，防止旧口径建出的账本与新批次混用。
+    glossary_sha = hashlib.sha256(glossary_identity_text(glossary).encode("utf-8")).hexdigest()[:16]
 
     batches = []
     cur_chs = []
@@ -1015,8 +1085,7 @@ def chunk_manuscript(cfg, chapters: list, out_dir=None, target_chars: int = None
             parts.append(ch["body"])
             parts.append("")
         content = "\n".join(parts).rstrip() + "\n"
-        # 词典词频随任一章微改而变化 → glossary_sha 变化会连带改变全部批次 sha 与续跑缓存键，
-        # 这是有意保留的正确性语义（防止旧词典口径建出的账本与新批次混用）。
+        # glossary_sha 只取词典口径（见上）：口径不变时各批次 sha 只随自身正文变化，续跑缓存按批命中。
         # 文件尾部落盘 "#G:<glossary_sha>" 标记行，使 manifest 的 sha256 可直接对切片文件全文复算；
         # 旧格式（无标记行的历史切片）由 recompute_batch_sha 回退旧行为兼容。
         full_content = content + "\n#G:" + glossary_sha
@@ -1079,7 +1148,7 @@ def build_canonical_entity_glossary(cfg, chapters: list, max_entities: int = Non
     别名统一归并到规范名：词典只登记规范名条目，别名作为该条目的「别名：…」附注展示，
     别名命中频次计入其规范名（不出现独立别名条目）。
     max_entities 缺省读取 cfg.qc.glossary_max_entities（默认 200），显式传参可覆盖配置；
-    任一章微改都会改变词频 → glossary_sha 变化 → 全部批次缓存失效，属有意保留的正确性语义。
+    glossary_sha 只取词典口径（规范名 + 别名归并 + 退场标记），词频变化不作废批次缓存，口径变化才整体重建。
     """
     if max_entities is None:
         max_entities = max(1, int((cfg.qc or {}).get("glossary_max_entities", 200)))
@@ -1097,7 +1166,8 @@ def build_canonical_entity_glossary(cfg, chapters: list, max_entities: int = Non
                 counts[nm] += c
         # 别名命中折算进规范名词频（与全书 body.count 口径一致；别名恰为其他实体名子串时允许少量重叠）
         for al, full in alias_to_full.items():
-            if full in canon_set:
+            # 别名与规范名同口径：只认 2–4 字纯中文。单字别名（「顾」）按裸子串计数会把「照顾 / 顾问」全算进去
+            if full in canon_set and 2 <= len(al) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", al):
                 c = body.count(al)
                 if c:
                     counts[full] += c
@@ -1134,6 +1204,42 @@ def build_canonical_entity_glossary(cfg, chapters: list, max_entities: int = Non
         "counts": {nm: counts[nm] for nm in ranked},
         "markdown": "\n".join(md_lines) + "\n",
     }
+
+
+def glossary_identity_text(glossary: dict) -> str:
+    """词典的「口径」文本：入典规范名 + 各自别名 + 退场标记，按名排序。与词频、排名无关，供续跑缓存键使用。"""
+    amap = glossary.get("alias_map") or {}
+    dead = {amap.get(n, n) for n in (glossary.get("dead_names") or [])}
+    lines = []
+    for nm in sorted(glossary.get("canonical_entities") or []):
+        als = ",".join(sorted(al for al, full in amap.items() if full == nm))
+        lines.append(nm + ("|别名:" + als if als else "") + ("|退场" if nm in dead else ""))
+    return "\n".join(lines)
+
+
+def glossary_prompt_brief(glossary_md: str, max_chars: int = None) -> str:
+    """注入 Map 提示词的词典文本：按「整条实体行」截取，绝不把一行拦腰截断。
+
+    此前两处工作流各按字符数硬切（3200 / 3000），入典实体一多，排在后面的实体整条进不了提示词，
+    Map 建账就按残缺口径归一名字。max_chars 缺省不设上限（词典规模由 qc.glossary_max_entities 控制）；
+    显式给上限时丢弃的是末尾的整条，并注明被省略的条数。
+    """
+    text = str(glossary_md or "")
+    if max_chars is None or len(text) <= max_chars:
+        return text
+    head = [ln for ln in text.split("\n") if not ln.startswith("  - `")]
+    ents = [ln for ln in text.split("\n") if ln.startswith("  - `")]
+    out, used = list(head), sum(len(x) + 1 for x in head)
+    kept = 0
+    for ln in ents:
+        if used + len(ln) + 1 > max_chars:
+            break
+        out.append(ln)
+        used += len(ln) + 1
+        kept += 1
+    if kept < len(ents):
+        out.append(f"  - ……另有 {len(ents) - kept} 个低频实体未列出，按正文原名稳定登记（完整词典见 entity_glossary.md）")
+    return "\n".join(out)
 
 
 def verify_keywords_in_manuscript(chapters: list, keywords: list, max_hits_per_kw: int = 12) -> dict:
@@ -1608,9 +1714,11 @@ def sweep_manuscript(cfg, source=None, volumes=None, write_reports: bool = True)
     alias_map = _alias_to_canon_map(cfg)
 
     length_report = detect_length_outliers(chapters, min_chars=min_c, max_chars=max_c)
-    name_drift = detect_entity_drift(chapters, registered_names, auto_mined_names)
+    name_drift = detect_entity_drift(chapters, registered_names, auto_mined_names, known_aliases=set(alias_map))
     tic_heatmap = detect_tic_heatmap(chapters, watch_words=watch_words, threshold=tic_thresh, entity_names=all_cast)
-    micro_signals = detect_micro_prose_signals(chapters, pov_mode=pov_mode, default_pov=prot, known_cast=all_cast)
+    micro_signals = detect_micro_prose_signals(
+        chapters, pov_mode=pov_mode, default_pov=prot, known_cast=all_cast, alias_map=alias_map,
+    )
     evaporation = detect_character_evaporation(chapters, all_cast, dead_names=dead_names, alias_map=alias_map)
     golden = select_golden_10_and_filler_risks(chapters, cfg)
     platform_risks = detect_platform_risk_words(
@@ -1862,4 +1970,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ParamError as e:  # 参数错误（如反向卷区间）：一句中文提示并非零退出，不吐 traceback
+        sys.exit(str(e))

@@ -222,12 +222,30 @@ def display_name(token):
     return re.sub(r"[（(〔\[「『].*$", "", str(token)).strip() or str(token)
 
 
-CH_REF_RE = re.compile(r"ch\s*(\d+)|第\s*(\d+)\s*章", re.IGNORECASE)
+_CH_NUM_CLS = r"〇零一二三四五六七八九十百千两\d"
+# 轨迹里的章号记法：ch40 / ch9-40｜第40章 / 第四十章 / 第40—42章｜40章 / 40—42章
+CH_REF_RES = (
+    re.compile(r"ch\s*(\d+)(?:\s*[—–\-~～至到]\s*(?:ch\s*)?(\d+))?", re.IGNORECASE),
+    re.compile(r"第\s*([%s]+)\s*(?:[—–\-~～至到]\s*(?:第\s*)?([%s]+)\s*)?[章回]" % (_CH_NUM_CLS, _CH_NUM_CLS)),
+    re.compile(r"(?<![A-Za-z0-9])(\d+)\s*(?:[—–\-~～至到]\s*(\d+)\s*)?章"),
+)
+CH_REF_RE = CH_REF_RES[0]  # 兼容旧名
 
 
 def _ch_refs(text):
-    """片段中的章号引用（chN 不限大小写，兼容手写「第N章」记法）。"""
-    return [int(a or b) for a, b in CH_REF_RE.findall(str(text))]
+    """片段中出现的全部章号（区间两端都算）。
+
+    记法认不全等于 fail-open：「第四十章」「第40—42章」「40章后」识别不到就会整句原样保留，
+    把未来章位泄给写手章包。"""
+    out = []
+    for rx in CH_REF_RES:
+        for m in rx.finditer(str(text)):
+            for g in m.groups():
+                if g:
+                    v = cn_to_num(g)
+                    if v is not None:
+                        out.append(v)
+    return out
 
 
 def upto_k(text, k):
@@ -247,6 +265,23 @@ def upto_k(text, k):
             continue
         out.append(seg)
     return "；".join(out)
+
+
+_LABELED_CH_LIST_RE = re.compile(
+    r"(在场章|架构出场章|出场章|首现章|首现|末见)\s*[:：]?\s*"
+    r"(\d[\d\s]*(?:[—–\-~～至到]\s*\d+)?(?:\s*[、，,]\s*\d+(?:\s*[—–\-~～至到]\s*\d+)?)*)"
+)
+
+
+def ch_notate(text):
+    """轨迹 / 账本文本里跟在「在场章」「架构出场章」「首现」等标签后的裸数字章位 → ch 记法。
+
+    升级前落盘的附录 A 行（「在场章 5—7、12」）不会被重新生成（ctx_integ.build 对已存在的 _附录.part*.md
+    不覆盖），而 upto_k 只认带前缀的章号；在消费方读入时补前缀，这些章位才能按本章进度截断。
+    """
+    return _LABELED_CH_LIST_RE.sub(
+        lambda m: m.group(1) + " " + re.sub(r"\d+", lambda x: "ch" + x.group(0), m.group(2)), str(text or "")
+    )
 
 
 def chapter_date(text):
@@ -411,6 +446,50 @@ class Outline:
         return "卷%s ch%d《%s》" % (num_to_cn(self.volume), n, ch["name"])
 
 
+# 章位表规范列序（模板）：章号｜章名｜日期｜地点｜在场人物｜事件｜线索｜章末钩子｜标记。
+# 下游一律按 r[0..8] 取值（幕末钩子 r[7]、日期 r[2]、他人视角标记 r[8]…）；用户自定义模板挪动或改名列时，
+# Arch 构造即按表头把各行归一到这个列序，否则「线索」列会被当成「章末钩子」写进幕信息与修单。
+_ARCH_COLS = (
+    ("章号", ("章号", "章")),
+    ("章名", ("章名", "标题")),
+    ("日期", ("日期", "时间")),
+    ("地点", ("地点", "场景")),
+    ("在场人物", ("在场人物", "在场", "人物")),
+    ("事件", ("事件", "剧情")),
+    ("线索", ("线索",)),
+    ("章末钩子", ("章末钩子", "钩子")),
+    ("标记", ("标记", "备注")),
+)
+
+
+def arch_col_order(rows):
+    """章位表表头 → 各规范列在物理行里的下标；表头缺失或九列认不全返回 None（调用方保持物理列序）。
+
+    先按整格相等匹配，再按「别名（两字以上）包含于格名」匹配：「钩子句」「章末钩子（悬念）」「章名（暂定）」都能认。
+    """
+    header = next((r for r in rows if r and r[0].strip() in ("章", "章号")), None)
+    if not header:
+        return None
+    cells = [c.strip() for c in header]
+    used, order = set(), []
+    for _name, aliases in _ARCH_COLS:
+        hit = next((i for i, c in enumerate(cells) if i not in used and c in aliases), None)
+        if hit is None:
+            hit = next((i for i, c in enumerate(cells) if i not in used and any(len(a) > 1 and a in c for a in aliases)), None)
+        if hit is None:
+            return None
+        used.add(hit)
+        order.append(hit)
+    return order
+
+
+def _arch_normalize_row(r, order):
+    """物理行 → 规范列序行（未映射的多余列接在末尾；行短于表头的单元格补空串）。"""
+    if not order:
+        return r
+    return [r[i] if i < len(r) else "" for i in order] + [c for j, c in enumerate(r) if j not in set(order)]
+
+
 class Arch:
     """某卷架构：〇 口径、一 幕表、二 章位表、三 人物表、四 线索账本、五 接口卡、六 待作者定项。"""
 
@@ -423,14 +502,20 @@ class Arch:
         self.doc = Doc(self.path)
         self.ok = self.doc.exists
         self.rows, self.parts, self.sec, self.phases, self.act_ranges = {}, {}, {}, [], []
+        self.cols_normalized = False  # 章位表是否已按表头归一到规范列序
         if not self.ok:
             return
         self.sec = {k: self.doc.section_optional(2, v) for k, v in self.KEYS.items()}
         if not self.sec.get("〇"):
             self.sec["〇"] = self.doc.section_optional(2, "〇")
-        for r in table_rows(self.sec.get("二", "").split("\n")):
-            if len(r) >= 9 and r[0].isdigit():
-                self.rows[int(r[0])] = r
+        arch_rows = table_rows(self.sec.get("二", "").split("\n"))
+        order = arch_col_order(arch_rows)
+        self.cols_normalized = order is not None
+        need = len(order) if order else 9
+        for r in arch_rows:
+            key = (r[order[0]] if order else r[0]).strip()  # 章号列被挪走时也能认出数据行
+            if len(r) >= need and key.isdigit():
+                self.rows[int(key)] = _arch_normalize_row(r, order)
         sec0 = self.sec.get("〇", "")
         for para in re.split(r"\n\s*\n", sec0):
             m = re.match(r"^\*\*(.+?)\*\*", para.strip())
@@ -508,13 +593,32 @@ class Manual:
             return self.protagonist_rows
         matched = []
         for item in self.periods:
-            name = item.get("name", "")
+            name = str(item.get("name") or "")
+            if not name:
+                continue  # 没有期名的分段条目不参与匹配（空串会命中所有行）
             v_lo = int(item.get("vol_min", 1))
             v_hi = int(item.get("vol_max", 999))
             c_lo = int(item.get("ch_min", 1))
             c_hi = int(item.get("ch_max", 99999))
             if (v_lo, c_lo) <= (volume, k) <= (v_hi, c_hi):
                 matched.extend(r for r in self.protagonist_rows if name in r[0])
-        # 命中期为空（章号早于第一期或落在分期间隙）时返回空表，
-        # 由消费方输出「沿用基础档」占位；严禁回退到最后一期，把全书后期声纹注入早期章包。
-        return matched
+        if matched:
+            return matched
+        # 命中期为空（首期之前 / 分期间隙 / 末期之后）不能返回空表：主角没有可沿用的「基础档」行时，
+        # 主角卡只剩一行占位、没有口癖 / 句法 / 情绪——而开篇几章恰恰最需要声纹。回退顺序都不会取到尚未开始的后期：
+        # ① 手册里不带期名的主角行（作者写的基础档）；② 最近一个已经开始的分期（声纹停在上一期）；③ 首期。
+        names = [str(it.get("name") or "") for it in self.periods if it.get("name")]
+        base = [r for r in self.protagonist_rows if not any(n in r[0] for n in names)]
+        if base:
+            return base
+        started = [
+            it for it in self.periods
+            if it.get("name") and (int(it.get("vol_min", 1)), int(it.get("ch_min", 1))) <= (volume, k)
+        ]
+        if started:
+            last = str(started[-1]["name"])
+            rows = [r for r in self.protagonist_rows if last in r[0]]
+            if rows:
+                return rows
+        first = next((str(it["name"]) for it in self.periods if it.get("name")), "")
+        return [r for r in self.protagonist_rows if first and first in r[0]]

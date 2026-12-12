@@ -7,7 +7,7 @@
 import re
 
 from config_loader import num_to_cn
-from ctx_lib import chapter_date, codes, match_key, name_keys, upto_k
+from ctx_lib import chapter_date, ch_notate, codes, match_key, name_keys, upto_k
 from ctx_voice import events, load_stages, resolve, stage_text
 
 VERBS = ("埋设", "埋下", "加强", "回收", "使用", "兑现", "落点", "首现", "埋", "收", "用")
@@ -31,20 +31,40 @@ def frag_item(frag, cid, prefixes="SCRU"):
 
 
 def nums(text):
-    text = str(text)
+    """单元格里的章号列表：chN 记法取 N，否则取全部整数；全/半角括号内的备注数字不是章号。"""
+    text = re.sub(r"（[^（）]*）|\([^()]*\)", "", str(text))
     if "ch" in text:
         return [int(x) for x in re.findall(r"ch\s*(\d+)", text)]
     return [int(x) for x in re.findall(r"\d+", text)]
 
 
+_HIDDEN_MEANING = "〔含义未揭：写到它的加强或回收章才给，本章不要解释它〕"
+
+
+def _mask_content(content):
+    """「名＝含义」只留名，其余整体换成遮蔽语。"""
+    content = content.strip()
+    return (content.split("＝")[0] + "＝" + _HIDDEN_MEANING) if "＝" in content else _HIDDEN_MEANING
+
+
 def ledger_scoped(line, k, full=False, prefixes="SCRU"):
     """线索账本行按本章进度裁剪：未到加强/回收章则遮蔽真实含义。
 
+    竖线表格行与附录 B.3 / D 的 bullet（`- R1 <含义>：ch2 埋→ch6 加强→ch11 收。`）同等对待：
+    bullet 首段是埋设，其余段是加强/回收；未写到任一加强/回收章就遮蔽含义与后续章号。
     prefixes 与 ctx_lib.clue_row_re 同源（novel.config.json style.clue_prefixes，默认 SCRU），
     只遮蔽白名单前缀的行；未列入前缀（如旧配置仅 SC）的行原样放行。
     """
     px = re.escape(prefixes or "SCRU")
-    c = [x.strip() for x in line.strip().strip("|").split("|")]
+    s = line.strip()
+    mb = re.match(r"^[-*]\s*([%s]\d+)\s*(.+?)\s*[：:]\s*(?=ch\s*\d)(.+)$" % px, s)
+    if mb:
+        segs = [x.strip() for x in mb.group(3).split("→")]
+        later = [int(x) for x in re.findall(r"ch\s*(\d+)", "→".join(segs[1:]))]
+        if full or any(x <= k for x in later):
+            return s
+        return "- %s %s：埋设 %s｜加强、回收：本章之前未到" % (mb.group(1), _mask_content(mb.group(2)), segs[0])
+    c = [x.strip() for x in s.strip("|").split("|")]
     if len(c) < 4 or not re.match(r"^[%s]\d+$" % px, c[0]):
         return line
     if len(c) >= 6:
@@ -86,6 +106,7 @@ class Ctx:
             lambda m: m.group(0) + "（ch%d）" % self.dates[m.group(0)] if m.group(0) in self.dates else m.group(0),
             str(text),
         )
+        t0 = ch_notate(t0)  # 存量数据兼容：升级前落盘的「在场章 5—7、12」是裸数字，补成 ch 记法后才截得掉
         t = upto_k(t0, k)
         return t, t != t0
 

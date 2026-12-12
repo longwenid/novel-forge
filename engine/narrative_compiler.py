@@ -140,6 +140,35 @@ def classify_commit_risk(planned_events: list, emergent_events: list, violations
     return {"risk_level": level, "action": action, "reasons": reasons}
 
 
+def contract_tick(cfg, contract: dict) -> int:
+    """契约对应的章节 tick：显式给了 tick 就用它，否则按（卷, 章）换算。"""
+    vol = int(contract.get("volume", 1))
+    ch = int(contract.get("chapter", 1))
+    return int(contract.get("tick") if contract.get("tick") is not None else wk.chapter_to_tick(cfg, vol, ch))
+
+
+def normalize_contract_events(cfg, contract: dict) -> list:
+    """契约里将要落盘的事件（ensure + emergent），按预演的同一口径补齐 volume / chapter / tick / source。
+
+    此前 ctx.py world-event --commit 把它们原样追加：事件不带章号，world_kernel.append_events 按缺省值记成第 0 章，
+    tick 落在卷起点（第一卷是 0）。落盘的账本和预演通过的那份并不是一回事——历史视角会提前看到未来章节才确立的事实，
+    伏笔时间窗与行程耗时也全部错位。
+    """
+    vol = int(contract.get("volume", 1))
+    ch = int(contract.get("chapter", 1))
+    tick = contract_tick(cfg, contract)
+    out = []
+    for key in ("ensure", "emergent"):
+        for raw in (contract.get(key) or []):
+            ev = dict(raw) if isinstance(raw, dict) else {"type": str(raw)}
+            ev.setdefault("volume", vol)
+            ev.setdefault("chapter", ch)
+            ev["tick"] = tick
+            ev.setdefault("source", "planned")
+            out.append(ev)
+    return out
+
+
 def dry_run_contract(cfg, contract: dict) -> dict:
     """契约先行 0-Token 预演：在 tick-1 切面上检验 REQUIRE 与 ENSURE，不写磁盘。"""
     vol = int(contract.get("volume", 1))
@@ -369,7 +398,9 @@ def compile_light_cone(cfg, volume: int, chapter: int, pov: str = "", present_ac
     if epi.get("known"):
         md.append("- **POV 已知事实**：" + "；".join(f"`{x['fact_id']}` {x['summary']}" for x in epi["known"][-6:]))
     if epi.get("false_beliefs"):
-        md.append("- **POV 当前误判（按此误判演，切勿写穿）**：" + "；".join(f"`{x['fact_id']}` 误信「{x['believed_value'] or x['summary']}」" for x in epi["false_beliefs"]))
+        _fb = [x for x in epi["false_beliefs"] if x.get("believed_value")]  # 缺 believed_value 不得回退成客观真值（与 compile_wargame_sandbox 同口径）
+        if _fb:
+            md.append("- **POV 当前误判（按此误判演，切勿写穿）**：" + "；".join(f"`{x['fact_id']}` 误信「{x['believed_value']}」" for x in _fb))
     if epi.get("forbidden_secrets"):
         md.append("- **POV 认知迷雾禁区（绝对未知，严禁猜中/说漏）**：" + "；".join(
             f"`{x['fact_id']}`（禁词：{'/'.join(x['leak_keywords']) if x['leak_keywords'] else '勿泄底'}）" for x in epi["forbidden_secrets"][:8]
@@ -398,20 +429,43 @@ def compile_light_cone(cfg, volume: int, chapter: int, pov: str = "", present_ac
 
 
 def _event_resource_keys(ev: dict) -> tuple:
-    """提取单条事件读写的因果键（reads, writes）用于自动构图。"""
+    """提取单条事件读写的因果键（reads, writes）用于自动构图。
+
+    键的粒度决定改纲波及面还能不能用：主角的每条 STATE_SET / RESOURCE_DELTA / INJURY_* 若都写同一个粗键
+    entity:主角，那么改主角任意一条事件，其后所有主角事件都会被串进同一条因果链，「零因果耦合安全章」恒为 0。
+    因此：
+      - 细粒度状态各成一键：state:<实体>:<键>、resource:<实体>:<资源>、injury:<实体>:<伤名>、power:<实体>、location:<实体>；
+      - 粗键 entity:<实体> 只表示「存在 / 存亡」（ENTITY_UPSERT / ENTITY_DIE / ENTITY_REVIVE）；
+      - actor 只读粗键——一个人还能不能行动取决于他是否活着，而不取决于别人给他设过哪些状态。
+    """
     et = str(ev.get("type") or "").upper()
     actor = str(ev.get("actor") or "").strip()
     target = str(ev.get("target") or "").strip()
     p = ev.get("payload") or {}
     reads, writes = set(), set()
 
+    def _rw(key):
+        if key:
+            reads.add(key)
+            writes.add(key)
+
     if actor:
         reads.add(f"entity:{actor}")
-    if et in ("ENTITY_UPSERT", "ENTITY_MOVE", "ENTITY_DIE", "ENTITY_REVIVE", "POWER_SET", "RESOURCE_DELTA", "INJURY_ADD", "INJURY_HEAL", "STATE_SET"):
-        ent = str(p.get("id") or target or actor).strip()
-        if ent:
-            writes.add(f"entity:{ent}")
-            reads.add(f"entity:{ent}")
+    if et in ("ENTITY_UPSERT", "ENTITY_DIE", "ENTITY_REVIVE"):
+        _rw(f"entity:{str(p.get('id') or target or actor).strip()}")
+    elif et == "ENTITY_MOVE":
+        _rw(f"location:{actor or target}")
+    elif et == "POWER_SET":
+        _rw(f"power:{target or actor}")
+    elif et == "RESOURCE_DELTA":
+        res_key = str(p.get("resource") or p.get("key") or "").strip()
+        _rw(f"resource:{actor or target}" + (f":{res_key}" if res_key else ""))
+    elif et in ("INJURY_ADD", "INJURY_HEAL"):
+        label = str(p.get("injury") or p.get("label") or "").strip()
+        _rw(f"injury:{target or actor}" + (f":{label}" if label else ""))
+    elif et == "STATE_SET":
+        state_key = str(p.get("key") or "").strip()
+        _rw(f"state:{target or actor}" + (f":{state_key}" if state_key else ""))
     elif et in ("ITEM_UPSERT", "ITEM_TRANSFER", "ITEM_CONSUME"):
         iid = str(p.get("item_id") or p.get("id") or target).strip()
         if iid:
@@ -445,6 +499,22 @@ def _event_resource_keys(ev: dict) -> tuple:
     return reads, writes
 
 
+def _depends_on_list(ev: dict) -> list:
+    """事件的 depends_on 规范成字符串列表。
+
+    手写成单个字符串（"E00003" 或 "E00003,E00004"）时按分隔符拆开——直接迭代字符串会把每个字符
+    都当成一条「目标不存在的悬空引用」，并把该事件所在章无条件并入波及；其它非列表写法视为无依赖。
+    """
+    deps = ev.get("depends_on")
+    if deps is None or deps == "":
+        return []
+    if isinstance(deps, str):
+        return [x for x in re.split(r"[,，;；\s]+", deps.strip()) if x]
+    if isinstance(deps, (list, tuple, set)):
+        return [str(x).strip() for x in deps if str(x).strip()]
+    return []
+
+
 def _prose_chapters_without_events(cfg, event_chapters: set) -> list:
     """复用 ctx_prose_review.scan_prose_dir 扫描各卷正文目录，返回有正文但 ledger 无事件的 (卷, 章) 列表。"""
     try:
@@ -474,8 +544,7 @@ def analyze_retcon_impact(cfg, target_event_id: str) -> dict:
     dangling_refs = []  # (event_id, 悬空目标)：depends_on 指向不存在的事件，不静默丢弃
     for ev in events:
         eid = str(ev["event_id"])
-        for dep in (ev.get("depends_on") or []):
-            dep = str(dep)
+        for dep in _depends_on_list(ev):
             if dep in adj and dep != eid:
                 adj[dep].add(eid)
             elif dep not in adj:
@@ -509,7 +578,11 @@ def analyze_retcon_impact(cfg, target_event_id: str) -> dict:
     affected_events = [ev_map[eid] for eid in visited]
     affected_events.sort(key=lambda e: (int(e["tick"]), str(e["event_id"])))
     all_chapters = sorted({(int(e["volume"]), int(e["chapter"])) for e in events if int(e["chapter"]) > 0})
-    affected_chapters = sorted({(int(e["volume"]), int(e["chapter"])) for e in affected_events if int(e["chapter"]) > 0})
+    events_by_chapter = {}  # 按章分组一次，避免 surgical_plan 里「波及章数 × 波及事件数」的嵌套推导
+    for e in affected_events:
+        if int(e["chapter"]) > 0:
+            events_by_chapter.setdefault((int(e["volume"]), int(e["chapter"])), []).append(e["event_id"])
+    affected_chapters = sorted(events_by_chapter)
 
     # 悬空 depends_on 不静默丢弃：输出警告并把引用方所在章视为受影响
     if dangling_refs:
@@ -550,7 +623,7 @@ def analyze_retcon_impact(cfg, target_event_id: str) -> dict:
             {
                 "volume": v,
                 "chapter": c,
-                "events": [e["event_id"] for e in affected_events if int(e["volume"]) == v and int(e["chapter"]) == c],
+                "events": events_by_chapter.get((v, c), []),
                 "action": "生成局部 fix_order 并执行接缝连贯性回归",
             }
             for v, c in affected_chapters
@@ -859,6 +932,7 @@ def emit_verified_ast(cfg, volume: int, chapter: int, prose_path, contract: dict
         pov_mode=str((cfg.book or {}).get("pov_mode") or "third_limited"),
         default_pov=pov_name,
         known_cast=reg_names | mined_names,
+        alias_map=mqc._alias_to_canon_map(cfg),  # 按角色比对：非视点角色的别名越界同样报，视点人物自己的别名不误报
     )
     for pa in micro["pov_drift_alerts"][:10]:
         diagnostics.append({
@@ -1030,6 +1104,10 @@ def simulate_retcon_branch(
             "affected_chapters": dag_info.get("affected_chapters", []),
             "proven_safe_chapters": dag_info.get("proven_safe_chapters", []),
             "blast_radius_ratio": dag_info.get("blast_radius_ratio", 0.0),
+            # 账本覆盖缺口与悬空依赖必须进 JSON：只消费 JSON 的调用方（MCP / 工作流）看不到 stderr 警告，
+            # 「5 章正文零账本覆盖」与「账本完整」的输出不能一模一样
+            "uncovered_prose_chapters": dag_info.get("uncovered_prose_chapters", []),
+            "dangling_depends_on": dag_info.get("dangling_depends_on", []),
         },
         "broken_asserts": broken_asserts,
         "broken_chapters": [{"volume": v, "chapter": c} for v, c in sorted(broken_ch_set)],

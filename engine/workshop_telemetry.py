@@ -1634,6 +1634,8 @@ class WorkshopTracker:
         # 多会话并发保护：记录构造时刻基线与本会话 dirty 键集合（flush 时「写过的键以内存为准，其余以磁盘为准」）
         self._dirty_keys = set()
         self._tok_base = copy.deepcopy(self.state.get("tokens") or {})
+        self._tok_flushed = {}  # 累加型 token 键：本会话已落盘的增量水位（同一会话多次 flush 只补新增量，不重复入账）
+        self._tok_flushed_tiers = None  # tiers：上次落盘时的内存快照，作为下次加法合并的基线
         self._base_events = [copy.deepcopy(e) for e in (self.state.get("events") or [])]
 
     def _touch(self, *keys: str):
@@ -1734,7 +1736,20 @@ class WorkshopTracker:
             disk = _read_existing_state(self.state_file)
             if isinstance(disk, dict):
                 merged = self._merge_state(disk)
-            _atomic_write_json(self.state_file, merged)
+            written = _atomic_write_json(self.state_file, merged)
+        if written is not False:
+            self._mark_tokens_flushed()
+
+    def _mark_tokens_flushed(self):
+        """落盘成功后把「已落盘增量」水位推进到当前内存值；下次加法合并只补这之后的新增部分。"""
+        tok_m = self.state.get("tokens") or {}
+        tok_b = self._tok_base or {}
+        for k in _ADDITIVE_TOKEN_KEYS:
+            mv = tok_m.get(k)
+            if isinstance(mv, (int, float)) and not isinstance(mv, bool):
+                self._tok_flushed[k] = max(0, int(mv) - int(tok_b.get(k, 0) or 0))
+        if isinstance(tok_m.get("tiers"), dict):
+            self._tok_flushed_tiers = copy.deepcopy(tok_m["tiers"])
 
     def _merge_state(self, disk: dict) -> dict:
         """键级合并：本会话 dirty 键以内存为准，其余以磁盘为准；卷/书聚合与派生指标按合并结果重算。
@@ -1767,12 +1782,16 @@ class WorkshopTracker:
             if f"tok:{k}" not in self._dirty_keys:
                 continue  # 本会话未写过的 token section 以磁盘为准
             if k in _ADDITIVE_TOKEN_KEYS and isinstance(mv, (int, float)) and not isinstance(mv, bool):
-                delta = int(mv) - int(tok_b.get(k, 0) or 0)
+                # 内存值 − 构造基线 = 本会话至今增量；再减去已落盘水位才是本次要补的新增量
+                delta = int(mv) - int(tok_b.get(k, 0) or 0) - int(self._tok_flushed.get(k, 0) or 0)
                 if delta > 0:
                     tok_d[k] = int(tok_d.get(k, 0) or 0) + delta
                 # delta<=0（内存倒退/未增）时保持磁盘值，避免回退他人增量
             elif k == "tiers":
-                tok_d[k] = _merge_tiers_additive(mv, tok_d.get(k) or {}, tok_b.get(k) or {})
+                base_tiers = self._tok_flushed_tiers
+                if base_tiers is None:
+                    base_tiers = tok_b.get("tiers") or {}
+                tok_d[k] = _merge_tiers_additive(mv, tok_d.get(k) or {}, base_tiers)
             elif k == "chapter_history":
                 tok_d[k] = _merge_chapter_history(mv, tok_d.get("chapter_history") or [])
             else:
@@ -2162,10 +2181,10 @@ def read_chapter_prose(project_dir=None, volume: int = 1, chapter: int = 1) -> d
 
     try:
         cfg = load_config(project_dir)
-    except SystemExit:
-        cfg = None
+    except SystemExit as ex:  # 配置存在但损坏：如实报错，不拿演示段落冒充正文
+        return {"ok": False, "missing": True, "message": "项目配置损坏，无法读取正文：%s" % ex, "paragraphs": []}
 
-    if cfg is None or not getattr(cfg, "has_config", False):
+    if not getattr(cfg, "has_config", False):
         # 演示预览模式：返回排版示例段落，方便体验书本阅读器
         demo_title = f"第{ch}章 墨香示例"
         demo_paras = [
@@ -2282,10 +2301,7 @@ def read_chapter_prose(project_dir=None, volume: int = 1, chapter: int = 1) -> d
 
 def read_live_state(project_dir=None) -> tuple:
     """只读快路径（供 MCP 轮询与实时面板调用）：严禁写盘、严禁与运行中工作流产生竞态覆盖！"""
-    try:
-        cfg = load_config(project_dir)
-    except SystemExit:
-        return None, build_demo_state()
+    cfg = load_config(project_dir)  # 配置存在但损坏时让 SystemExit（中文原因）上抛：真实项目不得被静默换成演示工程
     if not getattr(cfg, "has_config", False):
         return None, build_demo_state()
     sf = state_path_for(cfg)
@@ -2300,10 +2316,7 @@ def read_live_state(project_dir=None) -> tuple:
 
 def load_or_scan_state(project_dir=None) -> tuple:
     """加载或刷新项目状态；若已有活跃运行态则保留不覆盖；无 novel.config.json 返回 demo_state。"""
-    try:
-        cfg = load_config(project_dir)
-    except SystemExit:
-        return None, build_demo_state()
+    cfg = load_config(project_dir)  # 配置存在但损坏时让 SystemExit（中文原因）上抛：真实项目不得被静默换成演示工程
     if not getattr(cfg, "has_config", False):
         return None, build_demo_state()
     sf = state_path_for(cfg)

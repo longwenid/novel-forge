@@ -24,7 +24,10 @@ def main():
 
     cfg = load_config(a.project)
     spec = a.volumes or ("1-%d" % cfg.volume_count())
-    vols = expand_volume_spec(spec, max_vol=999)
+    try:
+        vols = expand_volume_spec(spec, max_vol=999)
+    except ValueError as e:  # 反向区间等参数错误：不静默当成空集
+        sys.exit(str(e))
     data = {v: o for v in vols for o in [Outline(v, cfg)] if o.ok and o.chapters}
     active = sorted(data)
     print("======== 全书规模质检（卷 %s）========" % ("-".join(str(v) for v in active) or "无可用细纲"))

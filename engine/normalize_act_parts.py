@@ -11,6 +11,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_loader import load_config  # noqa: E402
 
 
+_CN_DIGITS = r"〇零一二三四五六七八九十百\d"
+# 区间括注的各种写法：「（第 37—54 章）」「（第 37 至 54 章）」「（第 37～54 章）」「（第三十七至五十四章）」「(第 37—54 章)」
+_RANGE_NOTE_RE = re.compile(r"[（(]\s*第\s*[%s]+\s*(?:[—–\-~～至到]+\s*[%s]+\s*)?章\s*[）)]" % (_CN_DIGITS, _CN_DIGITS))
+
+
+def _clean_act_title(head: str) -> str:
+    """分片 h1 → 幕标题：剥掉 Markdown 井号、「分片N」标记与自带区间括注。
+
+    区间由规范化结果按实际章号统一追加；这里不剥干净就会出现「（第 37—54 章）（第 37—55 章）」双重矛盾括号。
+    """
+    s = re.sub(r"^\s*#+\s*", "", head).strip()
+    s = _RANGE_NOTE_RE.sub("", s)
+    s = re.sub(r"[·・•]?\s*分片[〇零一二三四五六七八九十\d]+", "", s).strip()
+    return re.sub(r"^[·・•]\s*|\s*[·・•]$", "", s).strip()
+
+
+def _demote_heading(ln: str) -> str:
+    """前导内容里的标题行降级为加粗文本（文字不丢）。"""
+    m = re.match(r"^\s*(#{1,6})\s*(.*?)\s*$", ln)
+    if not m:
+        return ln
+    text = m.group(2).strip()
+    if not text:
+        return ""
+    return "**撰写备注（前导）**" if text == "撰写备注" else "**%s**" % text
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description="多分片幕文件重排规范化")
@@ -34,6 +61,9 @@ def main():
     lead = lines[:h1[0]]  # 首个 h1 之前的前导内容（前言/说明等），保留为产物前言段
     while lead and not lead[-1].strip():
         lead.pop()
+    # 前导里的标题行降级为加粗文本：下游一律按「首个 `# ` 行 = 幕标题、首个 `## 撰写备注` = 备注节起点」读取，
+    # 前导若带 # 行（卷首 h1 / 说明性 h1 / 一行撰写备注）会让下游读错幕标题，或把整幕正文当成备注裁掉。
+    lead = [_demote_heading(ln) for ln in lead]
     segments = [lines[start:(h1[k + 1] if k + 1 < len(h1) else len(lines))] for k, start in enumerate(h1)]
     chapters, notes = [], []
     for k, seg in enumerate(segments):
@@ -44,9 +74,7 @@ def main():
         notes.append("**%s备注**" % (label.group(0) if label else "分片%d" % (k + 1)))
         notes.extend(body[note_i + 1:])
 
-    first = re.sub(r"·分片[〇零一二三四五六七八九十\d]+（第[^）]*章）", "", segments[0][0]).strip()
-    # 分片 h1 若为完整标题而自带「（第 X—Y 章）」后缀，先剥掉，防追加后出现双重矛盾区间括号
-    first = re.sub(r"（第\s*\d+(?:\s*[—–-]\s*\d+)?\s*章）\s*$", "", first).strip()
+    first = _clean_act_title(segments[0][0])
     ns = sorted({int(x) for x in re.findall(r"^### 第\s*(\d+)\s*章", "\n".join(chapters), re.M)})
     out = (lead + [""] if lead else []) + [first + ("（第 %d—%d 章）" % (ns[0], ns[-1]) if ns else ""), ""] + chapters + ["", "## 撰写备注"] + notes
 

@@ -695,6 +695,7 @@ if do_deep_qc:
             chunks_q = mqc.chunk_manuscript(cfg, q_chapters, target_chars=ch_target)
             gloss_p = cfg.root / chunks_q["glossary_md"]
             gloss_txt = gloss_p.read_text(encoding="utf-8") if gloss_p.exists() else ""
+            gloss_brief = mqc.glossary_prompt_brief(gloss_txt)  # 按整条实体行注入，入典实体都进得了提示词
             full_ledger_p = qc_dir / "full-book-ledger.md"
             tracker.record_zero_op(2)
 
@@ -714,14 +715,14 @@ if do_deep_qc:
                         tracker.record_cache(misses=1)
                         m_res = await agent(
                             "你是严谨小说档案管理员。只提状态变化、硬设定与伏笔（每条附章号与 `检索词: 词1/词2`），按词典统一规范名，禁脑补。\n"
-                            f"读取切片：`{b['abs_path']}`\n{gloss_txt[:3000]}\n返回 JSON {{batch_range, ledger_markdown}}。",
+                            f"读取切片：`{b['abs_path']}`\n{gloss_brief}\n返回 JSON {{batch_range, ledger_markdown}}。",
                             schema=bp_map_schema,
                             role=f"Archivist-B{b['batch_id']:03d}",
                             model=act_review_model,
                         )
                         out_md = f"## 批次 #{b['batch_id']:03d}：{m_res.get('batch_range', '')}\n\n{(m_res.get('ledger_markdown') or '').strip()}\n"
                         lp.write_text(out_md, encoding="utf-8", newline="\n")
-                        tracker.record_llm_call(act_review_model, wt.estimate_tokens(b["chars"] + len(gloss_txt[:3000])) + 600, wt.estimate_tokens(out_md) + 200)
+                        tracker.record_llm_call(act_review_model, wt.estimate_tokens(b["chars"] + len(gloss_brief)) + 600, wt.estimate_tokens(out_md) + 200)
                     else:
                         tracker.record_cache(hits=1)
                     parts_md.append(lp.read_text(encoding="utf-8"))

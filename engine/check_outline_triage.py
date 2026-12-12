@@ -9,6 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_loader import load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline  # noqa: E402
+from apply_fixes import guard_writable_out  # noqa: E402
 from outline_clue_util import clue_chapters  # noqa: E402
 
 
@@ -121,7 +122,7 @@ def main():
     for v in vols:
         run(v, cfg, out)
     text = "\n".join(out) + "\n"
-    out_path = Path(a.out) if a.out else (cfg.path("reports_dir") / "outline-triage.txt")
+    out_path = guard_writable_out(cfg, a.out) if a.out else (cfg.path("reports_dir") / "outline-triage.txt")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     io.open(out_path, "w", encoding="utf-8", newline="\n").write(text)
     print("真问题条目：%d（全文 → %s）" % (text.count("★真"), cfg.rel_posix(out_path)))

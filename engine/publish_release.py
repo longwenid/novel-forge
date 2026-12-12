@@ -229,12 +229,7 @@ def run_final_qc(cfg, vol_list, require_deep_qc=None):
         o = Outline(v, cfg)
         guard_cfg = prose_guards.load_guard_config(cfg, v)
         ch_status_map = {}
-        cs_p = cfg.volume_work_dir(v) / "ctx" / "chapter_status.json"
-        if cs_p.exists():
-            try:
-                ch_status_map = json.loads(cs_p.read_text(encoding="utf-8"))
-            except Exception:
-                ch_status_map = {}
+        ch_status_map = prose_guards.load_chapter_status(cfg, v)  # 主文件损坏时同样回退到 .bak，口径与断点续跑一致
         if o.ok and o.chapters:
             expected_chs = sorted(o.chapters.keys())
         else:
@@ -775,7 +770,14 @@ def main():
 
     cfg = load_config(a.project)
     vol_spec = a.volumes or f"1-{cfg.volume_count()}"
-    vol_list = expand_volume_spec(vol_spec, max_vol=999)
+    try:
+        vol_list = expand_volume_spec(vol_spec, max_vol=999)
+    except ValueError as e:  # 反向区间等参数错误：不静默当成空集
+        if a.json:
+            print(json.dumps({"ok": False, "published": False, "error": str(e)}, ensure_ascii=False))
+        else:
+            print(str(e), file=sys.stderr)
+        sys.exit(2)
     res = publish_book(cfg, vol_list, check_only=a.check_only, force=a.force, version=a.version, skip_deep_qc=a.skip_deep_qc)
 
     if a.json:

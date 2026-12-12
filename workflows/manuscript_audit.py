@@ -158,7 +158,7 @@ tracker.log_event(
 log(f"扫雷报告：{sweep.get('report_md')}｜切片：{chunks['batch_count']} 批｜模式：{sweep['recommended_qc_mode']}")
 
 # ==============================================================================
-# Phase 2: Map 阶段 — 5 万字切片降维建账（按批 SHA-256 缓存断点续跑）
+# Phase 2: Map 阶段 — 按 chunk_chars（qc.map_chunk_chars，默认 2 万字）切片降维建账（按批 SHA-256 缓存断点续跑）
 # ==============================================================================
 MAP_SCHEMA = {
     "type": "object",
@@ -204,7 +204,7 @@ if do_map_reduce and (chunks["batches"] or wk.has_world_ledger(cfg)):
         tracker.record_cache(hits=map_cached_hits, misses=len(to_run))
         if to_run:
             # Process in parallel windows of 4 to avoid rate spikes while maximizing speed
-            glossary_brief = glossary_md_text[:3200]
+            glossary_brief = mqc.glossary_prompt_brief(glossary_md_text)  # 按整条实体行注入，不按字符数硬切
             for i in range(0, len(to_run), 4):
                 win = to_run[i:i + 4]
 

@@ -57,6 +57,22 @@ def _fmt_num(f):
     return str(int(f)) if f == int(f) else ("%g" % f)
 
 
+# 中文数字里不是「硬数量」的形态：正文不会把它们写成「数字 + 单位」，抽成数量键只会制造假缺项
+_VAGUE_ONE_UNITS = {"步", "件", "份", "把", "句", "次", "回", "眼", "声"}  # 一 + 动量：各让一步 / 第一件包裹 / 有一把年纪
+_VAGUE_ONE_TIME = {"天", "日", "夜", "小时", "分钟", "里", "米"}  # 不带「第」的：平常的一天 / 有一天 / 一路
+_LIANG_FOLLOW = set("句话语音声字样种个件人次杯壶滴点")  # 「三两句」「三两声」是概数，不是币制
+
+
+def _is_vague_cn_number(iv: int, unit: str, di: bool, next_ch: str) -> bool:
+    if iv == 1 and (unit in _VAGUE_ONE_UNITS or (unit in _VAGUE_ONE_TIME and not di)):
+        return True
+    if unit in ("人", "名") and not di and iv < 10:  # 两人 / 三人：叙述白描；带十百千万的（三千人）才是实数
+        return True
+    if unit == "两" and next_ch in _LIANG_FOLLOW:
+        return True
+    return False
+
+
 def extract_numbers(text, currency_units):
     """抽取「数字+量词/币制」对，阿拉伯与中文数字统一归一化为阿拉伯键，便于细纲↔正文两侧对齐：
     - 中文数字支持 〇零一二三四五六七八九十百千万两 组合（三千人／三千两／第三日）；
@@ -73,7 +89,7 @@ def extract_numbers(text, currency_units):
     )
     out = set()
     for m in pat.finditer(text or ""):
-        num, wan, unit = m.group(2), m.group(3), m.group(4)
+        num, wan, unit, di = m.group(2), m.group(3), m.group(4), bool(m.group(1))
         if num[0].isdigit():
             s_val = num.replace(",", "").replace("，", "")
             if wan:
@@ -82,6 +98,8 @@ def extract_numbers(text, currency_units):
             iv = _cn_num_to_int(num)
             if iv is None:
                 continue
+            if _is_vague_cn_number(iv, unit, di, (text or "")[m.end():m.end() + 1]):
+                continue  # 虚指 / 习语 / 序数 / 白描：不是需要与正文核对的硬数量
             s_val = str(iv)
         out.add(s_val + unit)
     return out
@@ -106,14 +124,14 @@ def run_check(cfg, volume, lo, hi):
             continue
         if len(found) > 1:
             duplicate_ch[str(ch)] = [p.name for p in found]
-        pf = found[0]
+        pf = ctx_prose_review.pick_prose_file(found)  # 与 scan_prose_dir 同一取舍，两套索引解析到同一个文件
         files.append(str(pf))
         raw_text = read_text(pf)
         raw_lines = raw_text.split("\n")
         g_issues, g_lines = prose_guards.run_guards(raw_lines, ch, guard_cfg)
         if g_issues:
             guard_violations.append(dict(chapter=ch, file=pf.name, issues=g_issues, issue_lines=sorted(g_lines)))
-        body = "\n".join(check_prose_ext.body_lines(raw_text))
+        body = "\n".join(check_prose_ext.body_lines(prose_guards.END_STATE_BLOCK_RE.sub("\n", raw_text)))  # 终态核对块不是正文
 
         # 1. 数字抽对（细纲 vs 正文）
         if o.ok and ch in o.chapters:
@@ -175,6 +193,10 @@ def main():
     a = ap.parse_args()
 
     cfg = load_config(a.project)
+    if a.to_ch < a.from_ch:  # 反向区间是传参错序：报参数错误，不回「全清」
+        msg = "参数错误：--from %d 大于 --to %d，请写升序区间；示例：--from %d --to %d" % (a.from_ch, a.to_ch, a.to_ch, a.from_ch)
+        print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False) if a.json else msg)
+        sys.exit(2)
     res = run_check(cfg, a.volume, a.from_ch, a.to_ch)
     if a.json:
         print(json.dumps(res, ensure_ascii=False, indent=1))

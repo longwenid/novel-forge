@@ -339,7 +339,7 @@ def main():
             break
         try:
             resp = _handle_request(req)
-        except Exception as e:
+        except (Exception, SystemExit) as e:  # SystemExit：项目配置损坏时的中文原因，回给宿主而不是拖垮 MCP 进程
             rid = req.get("id") if isinstance(req, dict) else None
             resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(e)}} if rid is not None else None
         if resp is not None:

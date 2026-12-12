@@ -56,6 +56,16 @@ def extract_prose_head(path, max_paras=2, max_chars=260):
     return text[:max_chars] + ("…" if len(text) > max_chars else "")
 
 
+def pick_prose_file(hits):
+    """同章号命中多个文件时的统一取舍：优先文件名带标题的（含「_」），否则取首个。
+
+    此前 scan_prose_dir 按「带 _ 优先」、find_prose_file(s) 按「文件名排序取首个」，两套索引会把同一章
+    解析到不同文件：check / 审稿包 / 写手章包读「第005章.md」，publish / pacing / 看板读「第005章_修订.md」。
+    """
+    hits = list(hits)
+    return next((fp for fp in hits if "_" in fp.name), hits[0])
+
+
 def scan_prose_dir(pdir):
     """单次扫描正文目录，建立 {chapter_int: Path} 索引，同时兼容阿拉伯数字与中文数字文件名。"""
     out = {}
@@ -76,9 +86,10 @@ def scan_prose_dir(pdir):
         ch_num = cn_to_num(m.group(1))
         if ch_num is None:
             continue
-        # 若同章号存在多个命名，优先带标题或更晚修改的文件
-        if ch_num not in out or ("_" in fp.name and "_" not in out[ch_num].name):
+        if ch_num not in out:
             out[ch_num] = fp
+        else:
+            out[ch_num] = pick_prose_file([out[ch_num], fp])
     return out
 
 
@@ -101,7 +112,7 @@ def find_prose_files(cfg, volume, chapter):
 
 def find_prose_file(cfg, volume, chapter):
     hits = find_prose_files(cfg, volume, chapter)
-    return hits[0] if hits else None
+    return pick_prose_file(hits) if hits else None
 
 
 def build_prose_review_pack(ctx, chapter, prose_path=None, check_summary=""):
@@ -193,6 +204,8 @@ def build_batch_review_pack(ctx, lo, hi):
     prev_tail = ""
     prev_ch = None
 
+    if hi < lo:  # 库层兜底：反向区间不静默产出空包（CLI 入口 cmd_batch_review 已先行校验）
+        raise ValueError("batch-review 区间反向：%d > %d，请写升序区间" % (lo, hi))
     for ch in range(lo, hi + 1):
         pf = find_prose_file(cfg, v, ch)
         if not pf or not pf.exists():

@@ -265,6 +265,8 @@ def main():
     for t in TAGS:
         for x in find[t]:
             print("  [%s] %s" % (t, x))
+    if any(find.get(t) for t in TAGS):
+        sys.exit(2)
 
 
 if __name__ == "__main__":

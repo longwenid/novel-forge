@@ -474,12 +474,20 @@ def main():
         old = json.loads(basefile.read_text(encoding="utf-8"))
         now = {cfg.rel_posix(f): sha256_file(f) for f in base_files(cfg)}
         changed = [k for k in now if k in old["files"] and now[k] != old["files"][k]["sha256"]]
+        missing = [k for k in old["files"] if k not in now]
         added = [k for k in now if k not in old["files"]]
-        print("基线 %s：共 %d 个文件；改动 %d，新增 %d" % (old["time"], len(old["files"]), len(changed), len(added)))
+        print("基线 %s：共 %d 个文件；改动 %d，新增 %d%s" % (
+            old["time"], len(old["files"]), len(changed), len(added),
+            ("，缺失 %d" % len(missing)) if missing else "",
+        ))
         for k in changed:
             print("  改动：%s（%s → %s）" % (k, old["files"][k]["sha256"][:12], now[k][:12]))
+        for k in missing:
+            print("  缺失：%s" % k)
         for k in added:
             print("  新增：%s" % k)
+        if changed or missing:
+            sys.exit(2)
         return
 
     vols, find, counts, ok = run_checks(cfg, verbose=a.verbose)
@@ -490,6 +498,8 @@ def main():
             "counts": counts,
             "findings": {k: v[:60] for k, v in find.items() if v},
         }, ensure_ascii=False, indent=1))
+        if not ok:
+            sys.exit(2)
         return
 
     print("已有细纲：%s" % ("、".join("卷%s（%d 章）" % (num_to_cn(v), len(o.chapters)) for v, o in sorted(vols.items())) or "无"))
@@ -506,6 +516,8 @@ def main():
         out_path = guard_writable_out(cfg, a.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text("机械核对 %s\n%s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M"), text), encoding="utf-8")
+    if not ok:
+        sys.exit(2)
 
 
 if __name__ == "__main__":

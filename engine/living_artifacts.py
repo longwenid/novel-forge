@@ -100,35 +100,121 @@ def build_antispoiler_wiki(cfg, out_path=None) -> dict:
 <script>
 const EVENTS = {events_json};
 function esc(s) {{ return String(s ?? "").replace(/[&<>"]/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}})[c]); }}
+function mergeObj(prev, patch) {{
+  return (patch && typeof patch === "object" && !Array.isArray(patch))
+    ? {{ ...(prev && typeof prev === "object" && !Array.isArray(prev) ? prev : {{}}), ...patch }}
+    : (prev && typeof prev === "object" && !Array.isArray(prev) ? prev : {{}});
+}}
+function mergeAliases(prev, patch) {{
+  if (Array.isArray(patch)) {{
+    const base = Array.isArray(prev) ? prev : [];
+    return Array.from(new Set([...base, ...patch]));
+  }}
+  if (patch && typeof patch === "object") return mergeObj(prev, patch);
+  return prev ?? [];
+}}
+function isReaderKnownState(raw) {{
+  const st = String(raw || "BELIEVES_TRUE").trim().toUpperCase();
+  return st === "BELIEVES_TRUE" || st === "KNOWN" || st === "CONFIRMED" || st === "TRUE";
+}}
 function replay(maxTick) {{
-  const entities = {{}}, items = {{}}, facts = {{}}, readerKnown = {{}}, relations = {{}};
+  const entities = {{}}, items = {{}}, facts = {{}}, readerKnown = {{}}, relations = {{}}, factions = {{}}, rumors = [];
+  function ensureEntity(id, name) {{
+    if (!id) return null;
+    if (!entities[id]) {{
+      entities[id] = {{
+        id,
+        name: name || id,
+        kind: "character",
+        alive: true,
+        died_tick: null,
+        location: "",
+        power_tier: 0,
+        injuries: [],
+        resources: {{}},
+        status: {{}},
+        aliases: [],
+        meta: {{}},
+      }};
+    }}
+    return entities[id];
+  }}
   for (const ev of EVENTS) {{
     if (ev.tick > maxTick) break;
     const t = ev.type, p = ev.payload || {{}};
     if (t === "ENTITY_UPSERT") {{
       const id = p.id || ev.actor || ev.target;
       if (!id) continue;
-      const prev = entities[id] || {{ id, name: id, alive: true, location: "", power_tier: 0, injuries: [], resources: {{}} }};
-      entities[id] = {{ ...prev, ...p, id, name: p.name || prev.name, alive: p.alive !== undefined ? !!p.alive : prev.alive }};
+      const prev = ensureEntity(id, p.name || id);
+      const nextAlive = p.alive !== undefined ? !!p.alive : prev.alive;
+      const nextDiedTick = nextAlive ? prev.died_tick : (prev.died_tick !== null && prev.died_tick !== undefined ? prev.died_tick : ev.tick);
+      entities[id] = {{
+        ...prev,
+        ...p,
+        id,
+        name: p.name || prev.name,
+        kind: p.kind || prev.kind,
+        alive: nextAlive,
+        died_tick: nextDiedTick,
+        location: p.location !== undefined ? p.location : prev.location,
+        power_tier: p.power_tier !== undefined ? p.power_tier : prev.power_tier,
+        resources: mergeObj(prev.resources, p.resources),
+        status: mergeObj(prev.status, p.status),
+        meta: mergeObj(prev.meta, p.meta),
+        aliases: mergeAliases(prev.aliases, p.aliases),
+        injuries: Array.isArray(p.injuries) ? [...p.injuries] : prev.injuries,
+      }};
     }} else if (t === "ENTITY_MOVE") {{
       const id = ev.actor || ev.target;
-      if (entities[id]) entities[id].location = p.to || p.location || ev.target || entities[id].location;
+      const newLoc = p.to || p.location || ev.target;
+      if (id && newLoc) {{
+        const ent = ensureEntity(id);
+        ent.location = newLoc;
+      }}
     }} else if (t === "ENTITY_DIE") {{
       const id = ev.target || ev.actor;
-      if (entities[id]) {{ entities[id].alive = false; entities[id].died_tick = ev.tick; }}
+      const ent = ensureEntity(id);
+      if (ent) {{ ent.alive = false; ent.died_tick = ev.tick; }}
     }} else if (t === "ENTITY_REVIVE") {{
       const id = ev.target || ev.actor;
-      if (entities[id]) {{ entities[id].alive = true; entities[id].died_tick = null; }}
+      const ent = ensureEntity(id);
+      if (ent) {{ ent.alive = true; ent.died_tick = null; }}
     }} else if (t === "POWER_SET") {{
       const id = ev.target || ev.actor;
-      if (entities[id]) entities[id].power_tier = p.power_tier ?? entities[id].power_tier;
+      const ent = ensureEntity(id);
+      if (ent && p.power_tier !== undefined) ent.power_tier = p.power_tier;
+    }} else if (t === "RESOURCE_DELTA") {{
+      const id = ev.actor || ev.target;
+      const key = String(p.resource || p.key || "").trim();
+      const delta = Number(p.delta || 0);
+      if (id && key) {{
+        const ent = ensureEntity(id);
+        ent.resources = ent.resources || {{}};
+        const nextVal = Number(ent.resources[key] || 0) + delta;
+        ent.resources[key] = Number.isInteger(nextVal) ? nextVal : Math.round(nextVal * 10000) / 10000;
+      }}
     }} else if (t === "INJURY_ADD") {{
       const id = ev.target || ev.actor;
-      if (entities[id]) entities[id].injuries = [...(entities[id].injuries || []), p.injury || p.label || "负伤"];
+      const lbl = String(p.injury || p.label || "负伤").trim();
+      if (id && lbl) {{
+        const ent = ensureEntity(id);
+        ent.injuries = [...(ent.injuries || []), {{ label: lbl, severity: p.severity || "moderate", added_tick: ev.tick }}];
+      }}
     }} else if (t === "INJURY_HEAL") {{
       const id = ev.target || ev.actor;
-      const lbl = p.injury || p.label;
-      if (entities[id]) entities[id].injuries = (entities[id].injuries || []).filter(x => (x.label || x) !== lbl);
+      const lbl = String(p.injury || p.label || "").trim();
+      if (id && lbl) {{
+        const ent = ensureEntity(id);
+        ent.injuries = (ent.injuries || []).filter(x => (x && typeof x === "object" ? x.label : x) !== lbl);
+      }}
+    }} else if (t === "STATE_SET") {{
+      const id = ev.target || ev.actor;
+      const key = String(p.key || "").trim();
+      if (id && key) {{
+        const ent = ensureEntity(id);
+        ent.status = ent.status || {{}};
+        ent.status[key] = p.value;
+      }}
     }} else if (t === "ITEM_UPSERT") {{
       const id = p.id || ev.target;
       if (id) items[id] = {{ id, name: p.name || id, owner: p.owner || ev.actor || "", consumed: !!p.consumed }};
@@ -143,7 +229,7 @@ function replay(maxTick) {{
       if (fid) {{ facts[fid] = {{ id: fid, summary: p.summary || fid, tick: ev.tick }}; if (p.reader_knows) readerKnown[fid] = true; }}
     }} else if (t === "READER_LEARN") {{
       const fid = p.fact_id || ev.target;
-      if (fid) readerKnown[fid] = true;
+      if (fid) readerKnown[fid] = isReaderKnownState(p.state);
     }} else if (t === "RELATION_DELTA") {{
       const src = ev.actor || p.src, dst = ev.target || p.dst;
       if (src && dst) {{
@@ -151,20 +237,53 @@ function replay(maxTick) {{
         const prev = relations[k] || {{ src, dst, score: 0, label: "" }};
         relations[k] = {{ src, dst, score: Math.round((prev.score + Number(p.delta || 0)) * 100) / 100, label: p.label || prev.label }};
       }}
+    }} else if (t === "FACTION_UPSERT") {{
+      const fid = p.id || ev.actor || ev.target;
+      if (fid) {{
+        factions[fid] = {{
+          id: fid,
+          name: p.name || fid,
+          goal: p.goal || "",
+          phase: Number(p.phase ?? 0),
+          resources: Number(p.resources ?? 100),
+          cadence: Math.max(1, Number(p.cadence ?? 10)),
+          last_tick: Number(p.last_tick ?? ev.tick),
+        }};
+      }}
+    }} else if (t === "OFFSCREEN_TICK") {{
+      const fid = p.faction_id || ev.actor;
+      if (fid) {{
+        const prev = factions[fid] || {{ id: fid, name: fid, goal: "", phase: 0, resources: 100, cadence: 10, last_tick: ev.tick }};
+        const nextPhase = p.new_phase !== undefined ? Number(p.new_phase) : (prev.phase + 1);
+        const nextRes = Math.round((Number(prev.resources || 0) + Number(p.resource_delta || 0)) * 100) / 100;
+        factions[fid] = {{ ...prev, phase: nextPhase, resources: nextRes, last_tick: ev.tick }};
+      }}
+      if (p.public_rumor) {{
+        rumors.push({{ tick: ev.tick, faction: fid || "世界", text: p.public_rumor }});
+      }}
     }}
   }}
-  render(entities, items, facts, readerKnown, relations);
+  if (typeof document !== "undefined") {{
+    render(entities, items, facts, readerKnown, relations, factions, rumors);
+  }}
+  return {{ entities, items, facts, readerKnown, relations, factions, rumors }};
 }}
-function render(entities, items, facts, readerKnown, relations) {{
+function render(entities, items, facts, readerKnown, relations, factions, rumors) {{
   const entEl = document.getElementById("entities");
   const entList = Object.values(entities);
-  entEl.innerHTML = entList.length ? entList.map(e => `
+  entEl.innerHTML = entList.length ? entList.map(e => {{
+    const resPairs = Object.entries(e.resources || {{}}).map(([k, v]) => `${{k}}:${{v}}`);
+    const stPairs = Object.entries(e.status || {{}}).map(([k, v]) => `${{k}}:${{v}}`);
+    return `
     <div class="item">
       <strong>${{esc(e.name)}}</strong>
       <span class="badge ${{e.alive ? 'ok' : 'dead'}}">${{e.alive ? '存活' : ('已故 · Ch.' + e.died_tick)}}</span>
       <div class="meta">位置：${{esc(e.location || '未知')}} ｜ 境界/层级：${{esc(e.power_tier)}}</div>
-      ${{(e.injuries && e.injuries.length) ? `<div class="meta">伤势：${{esc(e.injuries.map(x => x.label || x).join('、'))}}</div>` : ''}}
-    </div>`).join("") : '<div class="empty">当前进度尚无已建档角色</div>';
+      ${{resPairs.length ? `<div class="meta">资源：${{esc(resPairs.join('、'))}}</div>` : ''}}
+      ${{stPairs.length ? `<div class="meta">状态：${{esc(stPairs.join('、'))}}</div>` : ''}}
+      ${{(e.injuries && e.injuries.length) ? `<div class="meta">伤势：${{esc(e.injuries.map(x => (x && typeof x === 'object' ? x.label : x)).join('、'))}}</div>` : ''}}
+    </div>`;
+  }}).join("") : '<div class="empty">当前进度尚无已建档角色</div>';
 
   const itEl = document.getElementById("items");
   const itList = Object.values(items);
@@ -177,11 +296,18 @@ function render(entities, items, facts, readerKnown, relations) {{
 
   const fEl = document.getElementById("facts");
   const visFacts = Object.values(facts).filter(f => readerKnown[f.id]);
-  fEl.innerHTML = visFacts.length ? visFacts.map(f => `
+  const factCards = visFacts.map(f => `
     <div class="item">
       <strong>[${{esc(f.id)}}]</strong> ${{esc(f.summary)}}
       <div class="meta">揭示于第 ${{f.tick}} 章（后续反转已防剧透隐藏）</div>
-    </div>`).join("") : '<div class="empty">当前进度暂无已向读者公开的核心秘密</div>';
+    </div>`);
+  const rumorCards = (rumors || []).map(rm => `
+    <div class="item">
+      <strong>[幕后动态 · ${{esc(rm.faction)}}]</strong> ${{esc(rm.text)}}
+      <div class="meta">发生于第 ${{rm.tick}} 章</div>
+    </div>`);
+  const allFactCards = [...factCards, ...rumorCards];
+  fEl.innerHTML = allFactCards.length ? allFactCards.join("") : '<div class="empty">当前进度暂无已向读者公开的核心秘密</div>';
 
   const rEl = document.getElementById("relations");
   const rList = Object.values(relations);
@@ -191,10 +317,12 @@ function render(entities, items, facts, readerKnown, relations) {{
       <span class="badge">${{r.score >= 0 ? '+' : ''}}${{r.score}} ${{esc(r.label)}}</span>
     </div>`).join("") : '<div class="empty">当前进度暂无关系变动记录</div>';
 }}
-const slider = document.getElementById("tickSlider");
-const label = document.getElementById("tickLabel");
-slider.addEventListener("input", () => {{ label.textContent = slider.value; replay(Number(slider.value)); }});
-replay(Number(slider.value));
+if (typeof document !== "undefined") {{
+  const slider = document.getElementById("tickSlider");
+  const label = document.getElementById("tickLabel");
+  slider.addEventListener("input", () => {{ label.textContent = slider.value; replay(Number(slider.value)); }});
+  replay(Number(slider.value));
+}}
 </script>
 </body>
 </html>

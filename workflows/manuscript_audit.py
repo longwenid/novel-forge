@@ -23,12 +23,116 @@
   verify_model (str, 默认 flash)    : Phase 3 独立原文核实员模型
   micro_model (str, 默认 inherit)   : Phase 5 黄金 10% 微观文字编辑模型
 """
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
+
+
+def _filter_glossary_for_batch(glossary_md: str, batch_abs_path: str, top_n: int = 50) -> str:
+    """0-Token 按单批正文预过滤规范实体词典：仅注入本批正文命中的规范名/别名，并做 Top-N 截断。"""
+    text = str(glossary_md or "")
+    if not text.strip():
+        return ""
+    try:
+        batch_txt = Path(batch_abs_path).read_text(encoding="utf-8", errors="replace") if batch_abs_path else ""
+    except OSError:
+        batch_txt = ""
+    lines = text.split("\n")
+    head = [ln for ln in lines if not ln.startswith("  - `")]
+    ents = [ln for ln in lines if ln.startswith("  - `")]
+    if not ents:
+        return mqc.glossary_prompt_brief(text)
+    matched = []
+    for ln in ents:
+        m_nm = re.search(r"`([^`]+)`", ln)
+        keys = [m_nm.group(1).strip()] if m_nm else []
+        m_al = re.search(r"（别名：([^）]+)）", ln)
+        if m_al:
+            keys.extend(x.strip() for x in re.split(r"[／/,、|]", m_al.group(1)) if x.strip())
+        if not batch_txt or any(k and k in batch_txt for k in keys):
+            matched.append(ln)
+    total_matched = len(matched)
+    kept = matched[:max(1, int(top_n))]
+    out = list(head) + kept
+    omitted = len(ents) - len(kept)
+    if omitted > 0:
+        out.append(
+            f"  - ……本批正文命中 {total_matched}/{len(ents)} 个实体（已注入 Top-{len(kept)}，其余 {omitted} 个未命中或低频实体按正文原名稳定登记）"
+        )
+    return mqc.glossary_prompt_brief("\n".join(out))
+
+
+_STREAM_SECTION_RULES = {
+    "规则数值时间线": {
+        "slug": "rules_timeline",
+        "h3_pats": (r"^###\s*1\b", r"^###\s*3\b", r"^###\s*5\b", r"主线|时间线|设定|规则|数值|道具|异常|冲突"),
+        "v2_h2_keep": ("原子事件流",),
+        "v2_ev_types": ("RESOURCE_DELTA", "ITEM_", "FACT_", "RULE", "OFFSCREEN_", "WORLD_"),
+    },
+    "人物身份伏笔": {
+        "slug": "chars_foreshadow",
+        "h3_pats": (r"^###\s*2\b", r"^###\s*4\b", r"^###\s*5\b", r"人物|角色|身份|伏笔|悬念|异常|冲突"),
+        "v2_h2_keep": ("未回收伏笔", "已退场", "原子事件流"),
+        "v2_ev_types": ("ENTITY_", "FORESHADOW_", "BELIEF_", "RELATION_", "DEATH"),
+    },
+    "结构伦理结局": {
+        "slug": "structure_ending",
+        "h3_pats": (r"^###\s*1\b", r"^###\s*4\b", r"^###\s*5\b", r"主线|时间线|伏笔|悬念|异常|冲突|结局"),
+        "v2_h2_keep": ("未回收伏笔", "原子事件流"),
+        "v2_ev_types": ("FACT_", "FORESHADOW_", "FACTION_", "OFFSCREEN_", "BELIEF_"),
+    },
+}
+
+
+def _slice_ledger_for_stream(ledger_text: str, stream_name: str) -> str:
+    """0-Token 按 Reduce 审计维度切片《全书状态总账》，避免 3 路 Reduce 重复灌入整份总账。"""
+    spec = _STREAM_SECTION_RULES.get(stream_name)
+    if not spec or not ledger_text:
+        return ledger_text
+    lines = ledger_text.split("\n")
+    is_v2 = any("原子事件流" in ln for ln in lines[:40])
+    out = []
+    if is_v2:
+        cur_h2 = ""
+        keep_h2 = True
+        ev_types = spec["v2_ev_types"]
+        for ln in lines:
+            if ln.startswith("## "):
+                cur_h2 = ln
+                keep_h2 = any(k in ln for k in spec["v2_h2_keep"])
+                if keep_h2:
+                    out.append(ln)
+            elif not cur_h2:
+                out.append(ln)
+            elif keep_h2:
+                if "原子事件流" in cur_h2 and ln.startswith("- [卷"):
+                    if any(et in ln for et in ev_types):
+                        out.append(ln)
+                else:
+                    out.append(ln)
+    else:
+        h3_re = re.compile("|".join(spec["h3_pats"]))
+        in_h3 = False
+        keep_h3 = True
+        for ln in lines:
+            if ln.startswith("## ") or ln.strip() == "---":
+                in_h3 = False
+                keep_h3 = True
+                out.append(ln)
+            elif ln.startswith("### "):
+                in_h3 = True
+                keep_h3 = bool(h3_re.search(ln))
+                if keep_h3:
+                    out.append(ln)
+            elif not in_h3 or keep_h3:
+                out.append(ln)
+    sliced = "\n".join(out).strip() + "\n"
+    return sliced if len(sliced) >= 120 or len(ledger_text) < 200 else ledger_text
 
 
 def locate_engine(project_root, explicit=None):
@@ -204,18 +308,18 @@ if do_map_reduce and (chunks["batches"] or wk.has_world_ledger(cfg)):
         tracker.record_cache(hits=map_cached_hits, misses=len(to_run))
         if to_run:
             # Process in parallel windows of 4 to avoid rate spikes while maximizing speed
-            glossary_brief = mqc.glossary_prompt_brief(glossary_md_text)  # 按整条实体行注入，不按字符数硬切
             for i in range(0, len(to_run), 4):
                 win = to_run[i:i + 4]
 
                 async def _map_one(pair):
                     b_info, out_p = pair
+                    batch_glossary_brief = _filter_glossary_for_batch(glossary_md_text, b_info["abs_path"], top_n=50)
                     prompt = (
                         "你是一名极其严谨的小说档案管理员，负责将长篇正文转化为零遗漏的结构化状态账本（供后续全局逻辑查错）。\n"
                         f"请读取切片文件：`{b_info['abs_path']}`（卷{b_info['start']['volume']}第{b_info['start']['chapter']}章 至 卷{b_info['end']['volume']}第{b_info['end']['chapter']}章）。\n"
                         "核心原则：绝对忠于原文严禁脑补；每条必须标注精确章号如 `[卷1 第142章]`；"
                         "人物/组织/道具一律按下方【全局规范实体词典】折算为规范名（杜绝跨批别名分裂）；忽略纯打斗水字数，只提状态变化与硬设定。\n"
-                        f"\n{glossary_brief}\n\n"
+                        f"\n{batch_glossary_brief}\n\n"
                         "输出标准 5 节 Markdown 到 ledger_markdown：\n"
                         "### 1. 主线事件与时间线（[章号] 时间锚点｜地点｜1句话因果）\n"
                         "### 2. 核心人物状态变更（实力/境界/职位、身体/生死、关系变动、关键道具/资产）\n"
@@ -227,11 +331,11 @@ if do_map_reduce and (chunks["batches"] or wk.has_world_ledger(cfg)):
                     res = await agent(prompt, schema=MAP_SCHEMA, role=f"Archivist-B{b_info['batch_id']:03d}", model=map_model)
                     md = f"## 批次 #{b_info['batch_id']:03d}：{res.get('batch_range', '')}\n\n" + (res.get("ledger_markdown") or "").strip() + "\n"
                     out_p.write_text(md, encoding="utf-8", newline="\n")
-                    return b_info, len(md)
+                    return b_info, len(md), len(batch_glossary_brief)
 
                 done_win = await parallel(win, _map_one)
-                for b_info, out_len in done_win:
-                    tracker.record_llm_call(map_model, wt.estimate_tokens(b_info["chars"] + len(glossary_brief)) + 600, wt.estimate_tokens(out_len) + 200)
+                for b_info, out_len, g_len in done_win:
+                    tracker.record_llm_call(map_model, wt.estimate_tokens(b_info["chars"] + g_len) + 600, wt.estimate_tokens(out_len) + 200)
 
         for b in chunks["batches"]:
             lpath = batch_files_map[b["batch_id"]]
@@ -300,10 +404,24 @@ if do_map_reduce and full_ledger_path.exists():
         ]
     )
 
+    # 3 路 Reduce 时先做 0-Token 维度切片，每路仅读各自对应节（消除 3 倍重复灌入整份总账）
+    stream_inputs = []
     for stream_name, stream_focus in reduce_streams:
+        if len(reduce_streams) > 1 and stream_name in _STREAM_SECTION_RULES:
+            sliced_txt = _slice_ledger_for_stream(ledger_text, stream_name)
+            slug = _STREAM_SECTION_RULES[stream_name]["slug"]
+            slice_path = qc_dir / f"full-book-ledger.{slug}.md"
+            slice_path.write_text(sliced_txt, encoding="utf-8", newline="\n")
+            tracker.record_zero_op(1)
+            stream_inputs.append((stream_name, stream_focus, slice_path, sliced_txt))
+        else:
+            stream_inputs.append((stream_name, stream_focus, full_ledger_path, ledger_text))
+
+    async def _reduce_one(s_item):
+        stream_name, stream_focus, s_path, s_txt = s_item
         r_prompt = (
             f"你是专攻百万字超长篇的逻辑审计总监（独立新窗口，严禁客套、严禁空泛夸奖、无硬伤的维度切勿凑数）。\n"
-            f"请通盘审阅《{book_title}》全书状态总账：`{full_ledger_path.as_posix()}`，并参考 0-Token 扫雷报告：`{(qc_dir / 'manuscript-sweep.md').as_posix()}`。\n"
+            f"请通盘审阅《{book_title}》维度切片状态总账：`{s_path.as_posix()}`，并参考 0-Token 扫雷报告：`{(qc_dir / 'manuscript-sweep.md').as_posix()}`。\n"
             f"你的审查重点（{stream_name}）：{stream_focus}\n"
             "纪律：\n"
             "1. 每条 conflict_detail 必须并列写出前后矛盾点与章号锚点；\n"
@@ -313,12 +431,16 @@ if do_map_reduce and full_ledger_path.exists():
             "至多输出 18 条按 S→A→B 排序的发现。返回 JSON {findings, top3_fatal_summary}。"
         )
         r_res = await agent(r_prompt, schema=REDUCE_SCHEMA, role=f"Reduce-{stream_name}", model=reduce_model)
+        return stream_name, s_txt, r_res
+
+    reduce_outs = await parallel(stream_inputs, _reduce_one)
+    for stream_name, s_txt, r_res in reduce_outs:
         reduce_findings.extend(r_res.get("findings") or [])
         if r_res.get("top3_fatal_summary"):
             top3_fatal_notes.append(f"【{stream_name}】{r_res['top3_fatal_summary']}")
-        tracker.record_llm_call(reduce_model, wt.estimate_tokens(ledger_text) + 1500, wt.estimate_tokens(json.dumps(r_res, ensure_ascii=False)) + 400)
+        tracker.record_llm_call(reduce_model, wt.estimate_tokens(s_txt) + 1500, wt.estimate_tokens(json.dumps(r_res, ensure_ascii=False)) + 400)
 
-    # Independent verbatim source verification on S, A, and B factual findings (0-Token full-book grep FIRST, then LLM slice verify!)
+    # Independent verbatim source verification on S, A, and B factual findings (0-Token full-book grep FIRST, then ephemeral parallel LLM verify!)
     # 按严重度配额核实：S 级全核（超额也必须核，绝不静默漏检），A/B 级共用剩余名额；
     # 名额外的条目不再误标为幻觉，而是「未核实(名额限制)」并单列为需人工确认项（存在未核实 S 级时不自动放行）
     sev_order = {"S": 0, "A": 1, "B": 2}
@@ -332,36 +454,48 @@ if do_map_reduce and full_ledger_path.exists():
     to_check = s_findings + ab_findings[:max(0, verify_quota - len(s_findings))]
     checked_refs = {f["ref"] for f in to_check}
     if to_check:
-        tracker.set_phase(3, "3. 0-Token 检索前置 + 独立核实员排幻觉", role="Source-Verifier", model=verify_model)
-        verifier = agent(
+        tracker.set_phase(3, "3. 0-Token 检索前置 + 短命并行核实排幻觉", role="Source-Verifier", model=verify_model)
+        # 短命独立并行 agent 逐条核实并销毁，消除单会话 O(N^2) 滚雪球
+        _SRC_VERIFY_SYS = (
             f"你是独立原文核实员（只读不改文件）。项目根目录：`{project_root.as_posix()}`；切片目录：`{(qc_dir / 'chunks').as_posix()}`。"
-            "你会同时收到 Python 0-Token 全文检索结果（若检索显示某所谓“烂尾伏笔/蒸发人物”在后文其实出现并回收了，必须果断判 holds=false，彻底拦截 Map 漏记导致的假阳性）。",
-            role="Source-Verifier",
-            model=verify_model,
+            "你会同时收到 Python 0-Token 全文检索结果（若检索显示某所谓“烂尾伏笔/蒸发人物”在后文其实出现并回收了，必须果断判 holds=false，彻底拦截 Map 漏记导致的假阳性）。\n"
         )
-        for idx_v, item in enumerate(to_check):
+        # 先 0-Token 全文检索预处理，再每 4 条并发短命独立 agent 核实
+        prepared_checks = []
+        for item in to_check:
             kws = item.get("verify_keywords") or []
             grep_res = mqc.verify_keywords_in_manuscript(chapters, kws, max_hits_per_kw=8) if kws else {"keyword_count": 0, "results": []}
             tracker.record_zero_op(1)
-            v_prompt = (
-                "核实条目：\n"
-                + json.dumps(item, ensure_ascii=False)
-                + "\n\nPython 0-Token 全书精确检索回执（以此为硬事实基线，必要时再读切片确认）：\n"
-                + json.dumps(grep_res, ensure_ascii=False)[:3500]
-                + "\n至多 3 次读文件，返回 {ref, holds, evidence_note}。"
-            )
-            v_res = await verifier(v_prompt, schema=VERIFY_SCHEMA)
-            tracker.record_llm_call(
-                verify_model,
-                wt.estimate_tokens(v_prompt) + 900 + idx_v * 350,
-                wt.estimate_tokens(json.dumps(v_res, ensure_ascii=False)) + 200,
-            )
-            if v_res.get("holds"):
-                enriched = dict(item)
-                enriched["grep_summary"] = grep_res.get("results") or []
-                enriched["verified_note"] = v_res.get("evidence_note", "")
-                verified_reduce.append(enriched)
-        del verifier
+            prepared_checks.append((item, grep_res))
+
+        for i_v in range(0, len(prepared_checks), 4):
+            v_win = prepared_checks[i_v:i_v + 4]
+
+            async def _verify_one(pair):
+                item, grep_res = pair
+                v_prompt = (
+                    _SRC_VERIFY_SYS
+                    + "核实条目：\n"
+                    + json.dumps(item, ensure_ascii=False)
+                    + "\n\nPython 0-Token 全书精确检索回执（以此为硬事实基线，必要时再读切片确认）：\n"
+                    + json.dumps(grep_res, ensure_ascii=False)[:3500]
+                    + "\n至多 3 次读文件，返回 {ref, holds, evidence_note}。"
+                )
+                v_res = await agent(v_prompt, schema=VERIFY_SCHEMA, role=f"Source-Verifier-{item['ref']}", model=verify_model)
+                return item, grep_res, v_prompt, v_res
+
+            done_v = await parallel(v_win, _verify_one)
+            for item, grep_res, v_prompt, v_res in done_v:
+                tracker.record_llm_call(
+                    verify_model,
+                    wt.estimate_tokens(v_prompt) + 900,
+                    wt.estimate_tokens(json.dumps(v_res, ensure_ascii=False)) + 200,
+                )
+                if v_res.get("holds"):
+                    enriched = dict(item)
+                    enriched["grep_summary"] = grep_res.get("results") or []
+                    enriched["verified_note"] = v_res.get("evidence_note", "")
+                    verified_reduce.append(enriched)
     tracker.log_event(
         f"Reduce 终审：候选 {len(reduce_findings)} 条｜核实 {len(to_check)} 条（S 级全核）｜成立 {len(verified_reduce)}｜超名额未核实 {len(reduce_findings) - len(to_check)} 条",
         level="ok",
@@ -440,6 +574,18 @@ if do_volume_exam and chapters:
         v_pack_text = "\n".join(v_lines) + "\n"
         v_pack.write_text(v_pack_text, encoding="utf-8", newline="\n")
 
+        v_sha = hashlib.sha256(v_pack_text.encode("utf-8")).hexdigest()[:16]
+        v_cache_path = vol_exam_dir / f"vol{v}_exam_{v_sha}.json"
+        if not force_map and v_cache_path.exists():
+            try:
+                vres = json.loads(v_cache_path.read_text(encoding="utf-8"))
+                volume_exam_results.append(vres)
+                tracker.record_cache(hits=1, misses=0)
+                continue
+            except Exception:
+                pass
+        tracker.record_cache(hits=0, misses=1)
+
         first3_clause = "（第 1 卷必查：黄金前 3 章是否迅速立住核心悬念与主角魅力、入戏是否太慢、设定抛得是否过密劝退）" if v == vol_keys[0] else ""
         mid_clause = (
             "明确判断第③节中段抽样究竟是“健康呼吸留白”还是“无效注水/弃书低谷”"
@@ -460,6 +606,7 @@ if do_volume_exam and chapters:
             "返回严格 JSON。"
         )
         vres = await agent(vp, schema=VOL_EXAM_SCHEMA, role=f"VolumeEditor-v{v}", model=reduce_model)
+        wt.atomic_replace_text(v_cache_path, json.dumps(vres, ensure_ascii=False, indent=2) + "\n")
         volume_exam_results.append(vres)
         tracker.record_llm_call(reduce_model, wt.estimate_tokens(v_pack_text) + 900, wt.estimate_tokens(json.dumps(vres, ensure_ascii=False)) + 300)
     tracker.log_event(f"单卷体验体检完成：{len(volume_exam_results)} 卷", level="ok", phase="单卷体检")
@@ -521,6 +668,18 @@ if do_micro_polish and micro_batches:
         b_pack_text = "\n".join(b_lines) + "\n"
         b_pack.write_text(b_pack_text, encoding="utf-8", newline="\n")
 
+        b_sha = hashlib.sha256(b_pack_text.encode("utf-8")).hexdigest()[:16]
+        b_cache_path = micro_dir / f"golden_batch_{b_idx:02d}_{b_sha}.json"
+        if not force_map and b_cache_path.exists():
+            try:
+                mres = json.loads(b_cache_path.read_text(encoding="utf-8"))
+                micro_results.append({"batch_id": b_idx, "chapters": mres.get("chapters") or []})
+                tracker.record_cache(hits=1, misses=0)
+                continue
+            except Exception:
+                pass
+        tracker.record_cache(hits=0, misses=1)
+
         mp = (
             "你是文字洁癖极重的资深文字编辑（独立新窗口，只读不改原文件）。\n"
             f"请逐章精查 `{b_pack.as_posix()}`（每章聚焦 6 项：POV 视角偏移、Tell-Don't-Show 过度解释情绪、对话同质化与播音腔/翻译腔、高频词与句式重复、冗余注水、错别字/标点/称呼笔误）。\n"
@@ -528,6 +687,7 @@ if do_micro_polish and micro_batches:
             "每章列出至多 6 条最高价值修改点 `{excerpt, issue_type, rewrite_demo}`，并用 2-3 句话写 `pacing_and_hook_note` 评价节奏感与章末钩子。返回 JSON {chapters}。"
         )
         mres = await agent(mp, schema=MICRO_SCHEMA, role=f"LineEditor-B{b_idx:02d}", model=micro_model)
+        wt.atomic_replace_text(b_cache_path, json.dumps(mres, ensure_ascii=False, indent=2) + "\n")
         micro_results.append({"batch_id": b_idx, "chapters": mres.get("chapters") or []})
         tracker.record_llm_call(micro_model, wt.estimate_tokens(b_pack_text) + 700, wt.estimate_tokens(json.dumps(mres, ensure_ascii=False)) + 300)
     tracker.log_event(f"黄金 10% 微观精修完成：{len(micro_results)} 批", level="ok", phase="微观精修")

@@ -120,8 +120,8 @@ def analyze(paths, cfg):
 
         paras = [x.strip() for x in body.split("\n") if x.strip()]
         longs = [len(x) for x in paras if len(x) > max_para]
-        dia = sum(len(mm.group(1)) for x in paras for mm in prose_guards.DIALOG_RE.finditer(x))
-        total = len(body)
+        dia = sum(len(re.sub(r"\s+", "", mm.group(1))) for x in paras for mm in prose_guards.DIALOG_RE.finditer(x))
+        total = len(re.sub(r"\s+", "", body))
         senses = {k: sum(body.count(w) for w in ws) for k, ws in senses_cfg.items()}
         missing = [k for k, v in senses.items() if v == 0]
         per_file.append(dict(

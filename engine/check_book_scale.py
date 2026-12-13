@@ -126,12 +126,17 @@ def main():
     if not any(flash.values()):
         print("    无")
 
-    # ⑥ 全书真实强度曲线（BUG FIXED：使用各卷真实累计章数偏移，而非固定 100 章/卷）
+    # ⑥ 全书真实强度曲线（兼容分卷重置编号与跨卷连续编号，避免对连续编号重复叠加偏移制造假断档）
     offsets = {}
-    cum = 0
+    prev_end = 0
     for v in active:
-        offsets[v] = cum
-        cum += max(data[v].chapters)
+        min_ch = min(data[v].chapters)
+        max_ch = max(data[v].chapters)
+        if prev_end > 0 and min_ch <= prev_end:
+            offsets[v] = prev_end - (min_ch - 1)
+        else:
+            offsets[v] = 0
+        prev_end = offsets[v] + max_ch
     line_pts = []
     for v in active:
         for n in sorted(data[v].chapters):
@@ -144,11 +149,17 @@ def main():
         gap = b[0] - a_[0] - 1
         if gap > best:
             best, span = gap, (a_, b)
+    gap_limit = int((cfg.qc or {}).get("line_gap_threshold", 25))
     if span:
         print("⑥ 全书强度曲线：主推/日常锚 %d 处；最长真实断档 %d 章（卷%d ch%d → 卷%d ch%d）" % (
             len(line_pts), best, span[0][1], span[0][2], span[1][1], span[1][2]))
+        if best > gap_limit:
+            print("    ★ 主推/日常锚最长断档 %d 章 > 阈值 %d 章" % (best, gap_limit))
     else:
         print("⑥ 全书强度曲线：主推/日常锚 %d 处；无断档可计" % len(line_pts))
+
+    if bad or (span is not None and best > gap_limit):
+        sys.exit(2)
 
 
 if __name__ == "__main__":

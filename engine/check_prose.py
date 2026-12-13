@@ -16,8 +16,59 @@ from config_loader import load_config  # noqa: E402
 import prose_guards  # noqa: E402
 
 DIALOG = prose_guards.DIALOG_RE  # 对白统计统一口径（弯+直引号都计，与 style_profiler 等共用同一正则）
-DIALOG_SEG = re.compile(r'[“"]([^”"]{2,400})[”"]')
+DIALOG_SEG = re.compile(r'“([^”]{1,400})”|"([^"]{1,400})"|「([^」]{1,400})」')
 SENT = re.compile(r"[^。！？…；]*[。！？…；]")
+VALID_END_PUNCT = "。！？…”』」.!?"
+DRAFT_PLACEHOLDER_RE = re.compile(
+    r"(?<![A-Za-z])(?:TODO|TBD|FIXME)(?![A-Za-z])"
+    r"|待补(?:充|完|写|全)?"
+    r"|【\s*(?:此处(?:补充|省略|略|待补|插入|展开)|待补(?:充)?|TODO|TBD|占位|草稿)[^】]{0,20}】"
+    r"|\[\s*(?:此处(?:补充|省略|待补)|TODO|TBD)[^\]]{0,20}\]"
+    r"|[（(]\s*(?:本章完|全文完|未完待续|待续|此处省略|字数[：:统计]|共\s*\d+\s*字|PS[：:]|作者有话说)[^）)]{0,30}[）)]?"
+    r"|(?:^|\s)(?:字数统计|本章字数|正文共计|以下为正文|以上为正文|注[：:]本[章段]|AI\s*生成|作为\s*AI)",
+    re.IGNORECASE,
+)
+_HOOK_SPLIT_RE = re.compile(r"[，。！？；：、（）()【】《》“”「」『』—…\-\s]+")
+_HOOK_STOP_CHARS = set("的了是在有和与这那他她它我你一不也都很就才又还着过把被让给向从到对为以而但")
+
+
+def _seg_inner(m):
+    return m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+
+
+def _is_full_dialogue_seg(inner: str) -> bool:
+    """区分完整对话与行内短强调引号：≤6 字且不含句读标点的短引号（如“某某”）不计入对话粘连。"""
+    s = re.sub(r"\s+", "", inner or "")
+    if not s:
+        return False
+    if len(s) <= 6 and not re.search(r"[。！？…?!，；]", s):
+        return False
+    return True
+
+
+def _match_hook(hook: str, tail: str) -> bool:
+    """章末钩子匹配：兼容前 10 字字面命中、核心短语命中与关键词 2-gram 重叠率判定，避免字面死锁。"""
+    hook_no_ws = re.sub(r"\s+", "", hook or "")
+    tail_no_ws = re.sub(r"\s+", "", tail or "")
+    if not hook_no_ws or not tail_no_ws:
+        return False
+    if hook_no_ws[:10] in tail_no_ws:
+        return True
+    tail_clean = _HOOK_SPLIT_RE.sub("", tail_no_ws)
+    phrases = [p for p in _HOOK_SPLIT_RE.split(hook_no_ws) if len(p) >= 4]
+    if any(p in tail_clean for p in phrases):
+        return True
+    hook_clean = _HOOK_SPLIT_RE.sub("", hook_no_ws)
+    if len(hook_clean) < 4:
+        return hook_clean in tail_clean
+    content = "".join(ch for ch in hook_clean if ch not in _HOOK_STOP_CHARS)
+    if len(content) < 4:
+        content = hook_clean
+    bigrams = list(dict.fromkeys(content[i:i + 2] for i in range(len(content) - 1)))
+    if len(bigrams) < 3:
+        return content in tail_clean
+    hits = sum(1 for bg in bigrams if bg in tail_clean)
+    return (hits / len(bigrams)) >= 0.40
 SPEAKER_SWITCH_RE = re.compile(r"(?:道|说|问|答|回|笑|冷哼|喝|喊|接话|插嘴|反问|打断|开口|低声|沉声|冷声)")
 SAME_SPEAKER_CONT_RE = re.compile(r"(?:又道|接着说|接着道|继续道|继续说|补充道|顿了顿|话锋一转)")
 SLOW_SCENERY_OPEN_RE = re.compile(
@@ -48,12 +99,28 @@ def check_file(path, banned, hook, cfg, min_c, max_c, enforce_chars=True, min_di
     # 先剥离章末 END_STATE 终态块，避免作者回执行被计入字数/对白/禁词等门禁统计
     lines = prose_guards.strip_end_state_lines(text.split("\n"))
     title = next((l for l in lines if l.startswith("# ")), "")
+    # 正文完整性硬门：扫描 HTML 注释标记（行内与跨行）及草稿占位符/AI 元话语
+    html_comment_hits = []
+    placeholder_hits = []
+    for idx, raw_ln in enumerate(lines, 1):
+        if "<!--" in raw_ln or "-->" in raw_ln:
+            html_comment_hits.append((idx, raw_ln.strip()[:50]))
+        pm = DRAFT_PLACEHOLDER_RE.search(raw_ln)
+        if pm:
+            placeholder_hits.append((idx, pm.group(0).strip(), raw_ln.strip()[:50]))
+
     para_items = [
         (idx, l.strip())
         for idx, l in enumerate(lines, 1)
         if l.strip() and not l.strip().startswith("#") and not l.strip().startswith("<!--")
     ]
     paras = [p for _, p in para_items]
+    truncated_ending = None
+    if para_items:
+        last_ln, last_p = para_items[-1]
+        last_r = last_p.rstrip()
+        if last_r and last_r[-1] not in VALID_END_PUNCT:
+            truncated_ending = (last_ln, last_r[-24:])
     body = "\n".join(paras)
     chars = len(re.sub(r"\s", "", body))
     dlg = sum(len(m) for m in DIALOG.findall(body))
@@ -100,15 +167,15 @@ def check_file(path, banned, hook, cfg, min_c, max_c, enforce_chars=True, min_di
         if max_para_c > 0 and plen > max_para_c:
             long_paras.append((ln, plen, p[:32]))
 
-        d_matches = list(DIALOG_SEG.finditer(p))
+        d_matches = [m for m in DIALOG_SEG.finditer(p) if _is_full_dialogue_seg(_seg_inner(m))]
         if len(d_matches) >= 3:
             merged_dialog_hits.append((ln, len(d_matches), p[:40]))
         elif len(d_matches) == 2:
             m0, m1 = d_matches[0], d_matches[1]
             between = p[m0.end():m1.start()]
             if (
-                len(m0.group(1)) >= 4
-                and len(m1.group(1)) >= 4
+                len(_seg_inner(m0)) >= 4
+                and len(_seg_inner(m1)) >= 4
                 and SPEAKER_SWITCH_RE.search(between)
                 and not SAME_SPEAKER_CONT_RE.search(between)
             ):
@@ -177,7 +244,7 @@ def check_file(path, banned, hook, cfg, min_c, max_c, enforce_chars=True, min_di
         hook_core = re.sub(r"\s", "", hook)[:10]
         hook_banned_conflict = [w for w in banned if w and w in hook_core]
         tail = re.sub(r"\s", "", "".join(paras[-3:]))
-        hook_ok = True if hook_banned_conflict else (hook_core in tail)
+        hook_ok = True if hook_banned_conflict else _match_hook(hook, tail)
     md_hits = prose_guards.detect_markdown_leakage(lines) if bool(cfg.style.get("forbid_prose_markdown", True)) else []
     errors = []
     if not title:
@@ -212,8 +279,16 @@ def check_file(path, banned, hook, cfg, min_c, max_c, enforce_chars=True, min_di
         errors.append("禁用词命中 %d 处" % len(hits))
     if md_hits:
         errors.append("正文含 Markdown 排版语法 %d 处（请清除 **/`/>/列表/分隔线/表格）" % len(md_hits))
+    if html_comment_hits:
+        sample = "、".join("L%d" % ln for ln, _ in html_comment_hits[:5])
+        errors.append("正文含 HTML 注释标记 %d 处（禁止出现 <!-- 或 -->）：%s" % (len(html_comment_hits), sample))
+    if placeholder_hits:
+        sample = "、".join("L%d「%s」" % (ln, w) for ln, w, _ in placeholder_hits[:5])
+        errors.append("正文含草稿占位符/AI元话语 %d 处（%s）" % (len(placeholder_hits), sample))
+    if truncated_ending:
+        errors.append("正文末段未以合法终结标点收尾（L%d，疑截断半截章）：「…%s」" % (truncated_ending[0], truncated_ending[1]))
     if hook and not hook_ok:
-        errors.append("最后三段未找到章末钩子前 10 字「%s」" % hook_core)
+        errors.append("最后三段未命中章末钩子核心内容「%s」" % hook_core)
     return dict(
         path=str(path),
         title=title[2:] if title else "",
@@ -229,6 +304,9 @@ def check_file(path, banned, hook, cfg, min_c, max_c, enforce_chars=True, min_di
         ending_too_long=ending_too_long,
         flat_ending_hits=flat_ending_hits[:5],
         slow_opening=slow_opening,
+        truncated_ending=truncated_ending,
+        placeholder_hits=placeholder_hits[:20],
+        html_comment_hits=html_comment_hits[:20],
         avg_para=round((float(chars) / len(paras)) if paras else 0.0, 1),
         short_para_pct=round((100.0 * sum(1 for q in paras if len(re.sub(r"\s", "", q)) <= 15) / len(paras)) if paras else 0.0, 1),
         sent_count=len(lens),
@@ -280,9 +358,17 @@ def main():
                 banned.append(w)
     banned = list(dict.fromkeys(banned))
 
+    effective_hook = a.hook
+    hook_ignored = False
+    if a.hook and len(a.files) > 1:
+        effective_hook = None
+        hook_ignored = True
+        if not a.json:
+            print("提示：批量检查 %d 个文件时已忽略单一 --hook 参数（请逐章单独校验钩子）" % len(a.files), file=sys.stderr)
+
     results = [
         check_file(
-            p, banned, a.hook, cfg, min_c, max_c,
+            p, banned, effective_hook, cfg, min_c, max_c,
             enforce_chars=enforce_chars,
             min_dialog_pct=min_dialog,
             enforce_dialog=enforce_dialog,
@@ -293,7 +379,10 @@ def main():
     any_bad = any(not r["ok"] for r in results)
 
     if a.json:
-        print(json.dumps({"ok": not any_bad, "results": results}, ensure_ascii=False, indent=1))
+        payload = {"ok": not any_bad, "results": results}
+        if hook_ignored:
+            payload["hook_ignored"] = True
+        print(json.dumps(payload, ensure_ascii=False, indent=1))
         sys.exit(2 if any_bad else 0)
 
     for r in results:
@@ -316,8 +405,8 @@ def main():
                 print("    L%d 「%s」：%s" % (ln, w, snip))
         else:
             print("  禁用词：零命中")
-        if a.hook:
-            print("  章末钩子：%s" % ("最后三段内已落位" if r["hook_ok"] else "← 末三段未找到前 10 字「%s」" % r["hook_core"]))
+        if effective_hook:
+            print("  章末钩子：%s" % ("最后三段内已落位" if r["hook_ok"] else "← 末三段未命中核心内容「%s」" % r["hook_core"]))
     sys.exit(2 if any_bad else 0)
 
 

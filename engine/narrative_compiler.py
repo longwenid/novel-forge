@@ -29,6 +29,22 @@ import world_kernel as wk
 # 防止同键海量事件（如主角实体键每章都被读写）下因果边 O(N²) 爆炸。
 CAUSAL_WRITER_CAP = 100
 
+# 长篇后期面板字段确定性 Top-N 上限，防止 500+ 章时每章章包固定慢膨胀
+PANEL_INVENTORY_LIMIT = 15
+PANEL_RESOURCES_LIMIT = 12
+PANEL_INJURIES_LIMIT = 8
+PANEL_FALSE_BELIEFS_LIMIT = 10
+
+
+def _format_capped(items: list, limit: int, sep: str = "、", empty: str = "无") -> str:
+    """确定性 Top-N 截断格式化：超出 limit 时追加 `…(+N 项)` 提示。"""
+    if not items:
+        return empty
+    if len(items) <= limit:
+        return sep.join(items)
+    extra = len(items) - limit
+    return sep.join(items[:limit]) + f"{sep}…(+{extra} 项)"
+
 
 def _eval_require(conn, req: dict, pov: str = "") -> str:
     """校验单条 REQUIRE 前置断言；通过返回空串，失败返回原因。"""
@@ -389,9 +405,10 @@ def compile_light_cone(cfg, volume: int, chapter: int, pov: str = "", present_ac
         md.append("- **在场角色确定性面板**：")
         for ap in actor_panels:
             st_tag = "存活" if ap["alive"] else f"已故(tick={ap['died_tick']})"
-            res_s = "、".join(f"{k}:{v}" for k, v in ap["resources"].items()) or "无"
-            inj_s = "、".join(ap["injuries"]) or "无"
-            inv_s = "、".join(ap["inventory"]) or "无"
+            res_items = [f"{k}:{v}" for k, v in sorted(ap["resources"].items(), key=lambda kv: str(kv[0]))]
+            res_s = _format_capped(res_items, PANEL_RESOURCES_LIMIT)
+            inj_s = _format_capped(list(ap["injuries"]), PANEL_INJURIES_LIMIT)
+            inv_s = _format_capped(list(ap["inventory"]), PANEL_INVENTORY_LIMIT)
             md.append(f"  - `{ap['name']}`（{st_tag}｜位置：{ap['location'] or '未知'}｜战力：{ap['power_tier']}｜资源：{res_s}｜伤势：{inj_s}｜持有：{inv_s}）")
     if rel_lines:
         md.append("- **同场关系量化**：" + "；".join(rel_lines))
@@ -400,7 +417,8 @@ def compile_light_cone(cfg, volume: int, chapter: int, pov: str = "", present_ac
     if epi.get("false_beliefs"):
         _fb = [x for x in epi["false_beliefs"] if x.get("believed_value")]  # 缺 believed_value 不得回退成客观真值（与 compile_wargame_sandbox 同口径）
         if _fb:
-            md.append("- **POV 当前误判（按此误判演，切勿写穿）**：" + "；".join(f"`{x['fact_id']}` 误信「{x['believed_value']}」" for x in _fb))
+            fb_items = [f"`{x['fact_id']}` 误信「{x['believed_value']}」" for x in _fb]
+            md.append("- **POV 当前误判（按此误判演，切勿写穿）**：" + _format_capped(fb_items, PANEL_FALSE_BELIEFS_LIMIT, sep="；"))
     if epi.get("forbidden_secrets"):
         md.append("- **POV 认知迷雾禁区（绝对未知，严禁猜中/说漏）**：" + "；".join(
             f"`{x['fact_id']}`（禁词：{'/'.join(x['leak_keywords']) if x['leak_keywords'] else '勿泄底'}）" for x in epi["forbidden_secrets"][:8]

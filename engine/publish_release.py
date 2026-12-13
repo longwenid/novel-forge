@@ -60,9 +60,33 @@ def _compress_vol_ranges(vols) -> str:
     return "_".join(f"{a}-{b}" if b > a else str(a) for a, b in runs)
 
 
+EMBEDDED_CH_HEAD_RE = re.compile(
+    r"^\s*#{1,3}\s*第\s*[〇零一二三四五六七八九十百千万两\d]+\s*[章回节](?:\s|$|[:：\-—._])"
+)
+
+
+def detect_embedded_chapter_headings(raw_text: str) -> list:
+    """检测正文非首行中误合并的 `# 第N章` 章节标题行，防止两章误合并被静默吞掉。"""
+    text = prose_guards.END_STATE_BLOCK_RE.sub("", raw_text.replace("\r\n", "\n"))
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    hits = []
+    seen_first_nonempty = False
+    for idx, ln in enumerate(text.split("\n"), 1):
+        s = ln.strip()
+        if not s:
+            continue
+        if not seen_first_nonempty:
+            seen_first_nonempty = True
+            continue
+        if EMBEDDED_CH_HEAD_RE.match(s):
+            hits.append((idx, s))
+    return hits
+
+
 def _clean_chapter_for_release(raw_text: str, ch_num: int, fallback_title: str):
-    """清洗单章正文用于正式版发布：剥离 END_STATE、HTML 注释与 Markdown 排版语法，提取标题与干净段落。"""
+    """清洗单章正文用于正式版发布：剥离 END_STATE、行内/跨行 HTML 注释与 Markdown 排版语法，提取标题与干净段落。"""
     text = prose_guards.END_STATE_BLOCK_RE.sub("", raw_text.replace("\r\n", "\n")).strip()
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S).strip()
     text, _ = prose_guards.clean_markdown_prose(text)
     lines = text.split("\n")
     title = ""
@@ -268,7 +292,7 @@ def run_final_qc(cfg, vol_list, require_deep_qc=None):
                 blockers.append(f"[卷{vcn} ch{ch:03d}] 重复章号文件（DUPS）：{'、'.join(p.name for p in found)}")
                 vol_blockers += 1
 
-            pf = found[0]
+            pf = ctx_prose_review.pick_prose_file(found)
             hook = o.chapters[ch]["f"].get("章末钩子", "") if (o.ok and ch in o.chapters) else ""
             ch_title_fallback = o.chapters[ch]["name"] if (o.ok and ch in o.chapters) else ""
             res = check_prose.check_file(pf, banned, hook, cfg, min_c, max_c, enforce_chars=enforce_chars)
@@ -278,6 +302,11 @@ def run_final_qc(cfg, vol_list, require_deep_qc=None):
                     vol_blockers += 1
 
             raw_text = read_text(pf)
+            for emb_ln, emb_title in detect_embedded_chapter_headings(raw_text):
+                blockers.append(
+                    f"[卷{vcn} ch{ch:03d} 疑似合并双章] 正文第 {emb_ln} 行出现章节标题「{emb_title[:40]}」（{pf.name}），请核查是否两章误合并"
+                )
+                vol_blockers += 1
             # 用本次已读入的原文派生指纹条目：body 与 load_manuscript_chapters 项目模式同走
             # manuscript_qc._clean_body_lines，保证与 compute_manuscript_fingerprint(cfg, vol_list=…)
             # 逐字节一致（契约：两处 body 派生保持同步），从而消除发布门控的第三次读盘。
@@ -338,6 +367,8 @@ def run_final_qc(cfg, vol_list, require_deep_qc=None):
     if total_chapters > 0:
         vol_spec_str = ",".join(str(v) for v in vol_list)
         sw = manuscript_qc.sweep_manuscript(cfg, volumes=vol_spec_str, write_reports=True)
+        typo_blockers = (sw.get("micro_signals") or {}).get("typography_blockers") or []
+        seq_jumps = (sw.get("sequence") or {}).get("sequence_jumps") or []
         sweep_summary = {
             "recommended_qc_mode": sw["recommended_qc_mode"],
             "report_md": sw.get("report_md", ""),
@@ -345,11 +376,27 @@ def run_final_qc(cfg, vol_list, require_deep_qc=None):
             "tic_hot_chapters": sw["tic_heatmap"]["hot_chapter_count"],
             "pov_drift_count": sw["micro_signals"]["pov_drift_count"],
             "tell_dont_show_count": sw["micro_signals"]["tell_dont_show_count"],
+            "typography_blocker_count": sw["micro_signals"].get("typography_blocker_count", len(typo_blockers)),
+            "sequence_jump_count": len(seq_jumps),
             "length_outliers": len(sw["length"]["statistical_outliers"]),
+            "total_platform_chars": (sw["length"].get("stats") or {}).get("total_platform_chars", 0),
+            "platform_under_min_count": (sw["length"].get("stats") or {}).get("platform_under_min_count", 0),
             "character_evaporation_count": len(sw["character_evaporation"]),
             "golden_10_chapters": sw["golden_10"]["golden_count"],
             "filler_suspect_count": sw["golden_10"]["filler_suspect_count"],
         }
+        for tb in typo_blockers:
+            tb_v = num_to_cn(int(tb.get("volume", 1)))
+            tb_ch = int(tb.get("chapter", 0))
+            blockers.append(
+                f"[排版标点硬伤] 卷{tb_v} ch{tb_ch:03d}（{tb.get('file', '')}）{tb.get('message', tb.get('code', ''))}"
+            )
+        for sj in seq_jumps:
+            sj_v = num_to_cn(int(sj.get("volume", 1)))
+            blockers.append(
+                f"[章号跳号断层] 卷{sj_v} ch{int(sj.get('after', 0)):03d}→ch{int(sj.get('before', 0)):03d} "
+                f"缺失 {int(sj.get('missing_count', 0))} 章（无细纲卷缺章）"
+            )
         for d in sw["entity_drift"][:12]:
             warnings.append(f"[形近漂移嫌疑] {d['canonical']}({d['canonical_count']}次) ↔ {d['suspect']}({d['suspect_count']}次｜{d['kind']})")
         for ev in sw["character_evaporation"][:8]:
@@ -578,7 +625,29 @@ def _build_epub3(epub_path: Path, book_title: str, version: str, now_iso: str, c
             zf.writestr(path_in_zip, content, compress_type=zipfile.ZIP_DEFLATED)
 
 
-def _export_split_chapters(split_dir: Path, collected: list) -> dict:
+def _is_txt_heading(para: str) -> bool:
+    """判断段落是否已是卷标或章节标题行（用于移动端紧凑 TXT 排版跳过首行缩进）。"""
+    s = para.strip()
+    if not s:
+        return False
+    if manuscript_qc.VOL_HEAD_RE.match(s):
+        return True
+    m = manuscript_qc.CHAPTER_HEAD_RE.match(s)
+    if m and manuscript_qc.looks_like_chapter_head(s, m):
+        return True
+    return False
+
+
+def _format_txt_para(para: str, txt_indent: bool = False) -> str:
+    """移动端紧凑 TXT 段落格式化：开启时为非标题且未缩进的正文段首加两个全角空格。"""
+    if not txt_indent or not para:
+        return para
+    if para.startswith(("\u3000", "  ", "\t")) or _is_txt_heading(para):
+        return para
+    return "\u3000\u3000" + para
+
+
+def _export_split_chapters(split_dir: Path, collected: list, txt_indent: bool = False) -> dict:
     """按卷分文件夹导出单章纯文本文件（release/分章正文/第X卷/第NNNN章_章名.txt），便于逐章投稿与归档。"""
     if split_dir.exists():
         shutil.rmtree(split_dir)
@@ -599,9 +668,12 @@ def _export_split_chapters(split_dir: Path, collected: list) -> dict:
             suffix = re.sub(r"^第\s*[〇零一二三四五六七八九十百千万两\d]+\s*[章回节]\s*[:：\-—._]?\s*", "", raw_title).strip()
             safe_suffix = _safe_filename(suffix)[:60].strip(" _.") if suffix else ""
             fname = f"第{ch_num:0{pad}d}章_{safe_suffix}.txt" if safe_suffix else f"第{ch_num:0{pad}d}章.txt"
-            lines = [raw_title, ""]
-            for p in c.get("paras", []):
-                lines += [p, ""]
+            if txt_indent:
+                lines = [raw_title] + [_format_txt_para(p, True) for p in c.get("paras", [])]
+            else:
+                lines = [raw_title, ""]
+                for p in c.get("paras", []):
+                    lines += [p, ""]
             (vdir / fname).write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8", newline="\n")
             vcnt += 1
             total_written += 1
@@ -609,7 +681,7 @@ def _export_split_chapters(split_dir: Path, collected: list) -> dict:
     return {"chapters": total_written, "volumes": len(collected), "volume_counts": vol_counts}
 
 
-def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0", skip_deep_qc=False):
+def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0", skip_deep_qc=False, txt_indent=False):
     require_deep = False if skip_deep_qc else None
     qc, collected = run_final_qc(cfg, vol_list, require_deep_qc=require_deep)
     qc_md, qc_json = write_qc_reports(cfg, qc)
@@ -691,19 +763,25 @@ def publish_book(cfg, vol_list, check_only=False, force=False, version="v1.0.0",
             md_lines += [f"### {c['title']}", ""]
             for p in c["paras"]:
                 md_lines += [p, ""]
-            txt_lines += [c["title"], ""]
-            for p in c["paras"]:
-                txt_lines += [p, ""]
-            txt_lines.append("")
+            if txt_indent:
+                txt_lines.append(c["title"])
+                for p in c["paras"]:
+                    txt_lines.append(_format_txt_para(p, True))
+                txt_lines.append("")
+            else:
+                txt_lines += [c["title"], ""]
+                for p in c["paras"]:
+                    txt_lines += [p, ""]
+                txt_lines.append("")
 
     md_path.write_text("\n".join(md_lines).rstrip() + "\n", encoding="utf-8", newline="\n")
     txt_path.write_text("\n".join(txt_lines).rstrip() + "\n", encoding="utf-8", newline="\n")
     _build_epub3(epub_path, book_title, version, now_iso, collected, qc["total_chapters"], qc["total_chars"])
-    split_info = _export_split_chapters(split_dir, collected)
+    split_info = _export_split_chapters(split_dir, collected, txt_indent=txt_indent)
 
     artifacts = {
         "markdown": {"path": cfg.rel_posix(md_path), "bytes": md_path.stat().st_size, "sha256": _sha256_file(md_path)},
-        "txt": {"path": cfg.rel_posix(txt_path), "bytes": txt_path.stat().st_size, "sha256": _sha256_file(txt_path)},
+        "txt": {"path": cfg.rel_posix(txt_path), "bytes": txt_path.stat().st_size, "sha256": _sha256_file(txt_path), "txt_indent": bool(txt_indent)},
         "epub": {"path": cfg.rel_posix(epub_path), "bytes": epub_path.stat().st_size, "sha256": _sha256_file(epub_path)},
         "split_chapters": {
             "path": cfg.rel_posix(split_dir),
@@ -765,6 +843,7 @@ def main():
     ap.add_argument("--check-only", action="store_true", help="仅运行完本整体质检，不输出正式版文件")
     ap.add_argument("--skip-deep-qc", action="store_true", help="显式跳过深度质检签章校验（仅做 0-Token 机械门检查，默认必须先完成 manuscript_audit）")
     ap.add_argument("--force", action="store_true", help="即使存在质检阻塞项仍强制发布正式版")
+    ap.add_argument("--txt-indent", action="store_true", help="TXT 导出启用移动端紧凑排版（段落间单换行无多余空行，正文段首加两个全角空格）")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
 
@@ -778,7 +857,15 @@ def main():
         else:
             print(str(e), file=sys.stderr)
         sys.exit(2)
-    res = publish_book(cfg, vol_list, check_only=a.check_only, force=a.force, version=a.version, skip_deep_qc=a.skip_deep_qc)
+    res = publish_book(
+        cfg,
+        vol_list,
+        check_only=a.check_only,
+        force=a.force,
+        version=a.version,
+        skip_deep_qc=a.skip_deep_qc,
+        txt_indent=a.txt_indent,
+    )
 
     if a.json:
         print(json.dumps(res, ensure_ascii=False, indent=1))

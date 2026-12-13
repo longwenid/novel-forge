@@ -163,7 +163,15 @@ def run_check(cfg, volume, lo, hi):
     sent_avgs = [pf["avg_sent"] for pf in ext.get("per_file", []) if pf.get("chars", 0) > 0]
     sent_drift = round(max(sent_avgs) - min(sent_avgs), 1) if len(sent_avgs) >= 2 else 0.0
 
+    has_blocking = bool(
+        guard_violations
+        or missing_ch
+        or duplicate_ch
+        or ext["blocking"]
+    )
+
     return dict(
+        ok=not has_blocking,
         volume=volume,
         range=[lo, hi],
         checked_chapters=len(files),
@@ -198,8 +206,16 @@ def main():
         print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False) if a.json else msg)
         sys.exit(2)
     res = run_check(cfg, a.volume, a.from_ch, a.to_ch)
+    has_blocking = bool(
+        res["guard_violations"]
+        or res["missing_chapters"]
+        or res["duplicate_chapters"]
+        or res["ext_blocking"]
+    )
     if a.json:
         print(json.dumps(res, ensure_ascii=False, indent=1))
+        if has_blocking:
+            sys.exit(2)
         return
 
     print("======== 卷%s ch%d—%d 正文批量连续性体检（实测 %d 章）========" % (
@@ -238,6 +254,8 @@ def main():
             print("  ×%d「%s」（%s）" % (r["count"], r["phrase"], "、".join(r["files"])))
     if res["ext_openers"]:
         print("⑦ 开头同型：%s" % "；".join("「%s…」×%d" % (k, n) for k, n in res["ext_openers"]))
+    if has_blocking:
+        sys.exit(2)
 
 
 if __name__ == "__main__":

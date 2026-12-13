@@ -58,25 +58,32 @@ def main():
 
     fid_out = ""
     fid_json = {}
+    fid_rc = 0
     arch_path = cfg.volume_arch_path(n)
     if arch_path.exists():
         fcmd = [sys.executable, str(ENGINE_DIR / "check_fidelity.py"), "--project", str(cfg.root), "--volume", str(n), "--json"]
         r2 = subprocess.run(fcmd, cwd=str(cfg.root), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        fid_rc = r2.returncode
         fid_raw = r2.stdout.decode("utf-8", "replace").strip()
         try:
             fid_json = json.loads(fid_raw)
         except Exception:
             fid_out = fid_raw
 
+    fid_ok = (fid_rc == 0) and bool(fid_json.get("clean", True))
+    overall_ok = (r.returncode == 0) and fid_ok
+    exit_code = 0 if overall_ok else (r.returncode if r.returncode != 0 else (fid_rc if fid_rc != 0 else 2))
+
     if a.json:
         print(json.dumps({
-            "ok": r.returncode == 0 and fid_json.get("clean", True),
+            "ok": overall_ok,
             "assemble_exit": r.returncode,
+            "fidelity_exit": fid_rc,
             "appendix": app_msg,
             "assemble_output": asm_out,
             "fidelity": fid_json,
         }, ensure_ascii=False, indent=1))
-        sys.exit(r.returncode)
+        sys.exit(exit_code)
 
     if app_msg:
         print(app_msg)
@@ -87,7 +94,7 @@ def main():
             fid_json.get("clean"), fid_json.get("stat"), fid_json.get("long_total", 0), fid_json.get("shi_total", 0)))
     elif fid_out:
         print("章位表对照：" + fid_out)
-    sys.exit(r.returncode)
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

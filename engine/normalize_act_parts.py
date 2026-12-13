@@ -68,7 +68,7 @@ def main():
     chapters, notes = [], []
     for k, seg in enumerate(segments):
         head, body = seg[0], seg[1:]
-        note_i = next((i for i, ln in enumerate(body) if ln.strip() == "## 撰写备注"), len(body))
+        note_i = next((i for i, ln in enumerate(body) if ln.strip().startswith("## 撰写备注")), len(body))
         chapters.extend(body[:note_i])
         label = re.search(r"分片[〇零一二三四五六七八九十\d]+（第[^）]*章）", head)
         notes.append("**%s备注**" % (label.group(0) if label else "分片%d" % (k + 1)))
@@ -76,7 +76,7 @@ def main():
 
     first = _clean_act_title(segments[0][0])
     ns = sorted({int(x) for x in re.findall(r"^### 第\s*(\d+)\s*章", "\n".join(chapters), re.M)})
-    out = (lead + [""] if lead else []) + [first + ("（第 %d—%d 章）" % (ns[0], ns[-1]) if ns else ""), ""] + chapters + ["", "## 撰写备注"] + notes
+    out = (lead + [""] if lead else []) + ["# " + first + ("（第 %d—%d 章）" % (ns[0], ns[-1]) if ns else ""), ""] + chapters + ["", "## 撰写备注"] + notes
 
     tag = a.backup or ("normalize-" + p.stem)
     bak = cfg.path("backups_dir") / tag

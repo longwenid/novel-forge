@@ -153,24 +153,34 @@ VERIFY_SCHEMA = {
 }
 verdicts = []
 if to_verify:
-    verifier = agent(
+    # 短命独立并行 agent 逐条核实并销毁，消除单会话 O(N^2) 滚雪球
+    _VERIFY_SYS = (
         "你是独立核实员（不改文件）。到 where 与 evidence 两处切片核对原文，判断问题是否真实成立、repairable 标注是否准确；"
-        "返回 JSON 必须回填 repairable 字段（你复核后的可修复判断，权威只读材料问题为 false）。",
-        role="Audit-Verifier",
-        model=verify_model,
+        "返回 JSON 必须回填 repairable 字段（你复核后的可修复判断，权威只读材料问题为 false）。至多 4 次工具调用。\n"
     )
-    for idx_v, f in enumerate(to_verify):
-        vp_txt = f"核实条目 {f['ref']}：\n" + json.dumps(f, ensure_ascii=False) + "\n返回 {ref, holds, repairable, note}（repairable=你复核后的可修复判断）。至多 4 次工具调用。"
-        v = await verifier(vp_txt, schema=VERIFY_SCHEMA)
-        verdicts.append(v)
-        if v.get("repairable") is not None:
-            f["repairable"] = bool(v["repairable"])  # 回填核实员对 repairable 的复核结论，供报告与后续落修单采用
-        tracker.record_llm_call(
-            verify_model,
-            wt.estimate_tokens(vp_txt) + 1200 + idx_v * 400,
-            wt.estimate_tokens(json.dumps(v, ensure_ascii=False)) + 180,
-        )
-    del verifier
+    for i_v in range(0, len(to_verify), 4):
+        v_win = to_verify[i_v:i_v + 4]
+
+        async def _verify_one(f_item):
+            vp_txt = (
+                _VERIFY_SYS
+                + f"核实条目 {f_item['ref']}：\n"
+                + json.dumps(f_item, ensure_ascii=False)
+                + "\n返回 {ref, holds, repairable, note}（repairable=你复核后的可修复判断）。"
+            )
+            v_res = await agent(vp_txt, schema=VERIFY_SCHEMA, role=f"Audit-Verifier-{f_item['ref']}", model=verify_model)
+            return f_item, vp_txt, v_res
+
+        done_v = await parallel(v_win, _verify_one)
+        for f_item, vp_txt, v in done_v:
+            verdicts.append(v)
+            if v.get("repairable") is not None:
+                f_item["repairable"] = bool(v["repairable"])  # 回填核实员对 repairable 的复核结论，供报告与后续落修单采用
+            tracker.record_llm_call(
+                verify_model,
+                wt.estimate_tokens(vp_txt) + 1200,
+                wt.estimate_tokens(json.dumps(v, ensure_ascii=False)) + 180,
+            )
 
 held_refs = {v["ref"] for v in verdicts if v.get("holds")}
 held = [f for f in to_verify if f["ref"] in held_refs]

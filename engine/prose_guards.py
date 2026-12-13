@@ -8,6 +8,7 @@
 4. build_numbered_repair_context: 从报错提取行号，生成带 L001: 行号的最小修复上下文
 5. save_end_state / load_prev_end_state / strip_end_state_from_file: 零成本跨章终态快照
 """
+import hashlib
 import json
 import os
 import re
@@ -142,6 +143,60 @@ def _dead_line_exempt(ln: str, surfaces, act_re) -> bool:
     return True
 
 
+_VOICE_OBJ_PRE_RE = re.compile(
+    r"(?:对着|盯着|看着|望着|瞪着|指着|拉着|扶着|冲着|朝着|向着|听见|听到|告诉|询问|质问|喝问|对|向|朝|冲|给|跟|替|把|被|让|问|听)\s*$"
+)
+_VOICE_PRE_SPEAK_END_RE = re.compile(
+    r"(?:道|说|答|回|喝|吐出|冷声|低声|轻声|淡淡|开口|传音|问|应|喊|叫|嚷|骂|补|接|喃喃|低语|嘶声)[：:，,\s]*$|[：:]\s*$"
+)
+_VOICE_POST_SPEAK_RE = re.compile(
+    r"(?:道|说|答|回|喝|问|应|开口|传音|喃喃|低语|嘶声|喊|叫|嚷|骂|补|接)"
+)
+_VOICE_HEAR_OTHER_RE = re.compile(r"[，,]\s*(?:听见|听到|只听|忽听|闻|便听)")
+
+
+def _attributed_quotes(raw_ln: str, name_re, other_re) -> list:
+    """提取行内归属目标角色的引号对白内容列表，避免把旁人台词误归到同现角色身上。"""
+    quotes = list(DIALOG_RE.finditer(raw_ln))
+    if not quotes:
+        return []
+    owned = []
+    for i, qm in enumerate(quotes):
+        prev_end = quotes[i - 1].end() if i > 0 else 0
+        next_start = quotes[i + 1].start() if i + 1 < len(quotes) else len(raw_ln)
+        pre_full = raw_ln[prev_end:qm.start()]
+        last_sep = max((pre_full.rfind(c) for c in "。！？\n"), default=-1)
+        pre = pre_full[last_sep + 1:] if last_sep >= 0 else pre_full
+
+        matched = False
+        name_hits = list(name_re.finditer(pre))
+        if name_hits:
+            nm = name_hits[-1]
+            before_nm = pre[:nm.start()]
+            tail = pre[nm.end():]
+            if (
+                not _VOICE_OBJ_PRE_RE.search(before_nm)
+                and len(tail) <= 30
+                and not _VOICE_HEAR_OTHER_RE.search(tail)
+                and not (other_re and other_re.search(tail))
+            ):
+                matched = True
+
+        if not matched and not _VOICE_PRE_SPEAK_END_RE.search(pre.strip()):
+            post_full = raw_ln[qm.end():next_start]
+            end_sep = min([p for p in (post_full.find(c) for c in "。！？\n") if p >= 0] or [len(post_full)])
+            post = post_full[:end_sep].lstrip("，,、 \t")
+            m_post = name_re.match(post)
+            if m_post:
+                post_tail = post[m_post.end():m_post.end() + 20]
+                if _VOICE_POST_SPEAK_RE.search(post_tail) and not (other_re and other_re.search(post_tail)):
+                    matched = True
+
+        if matched:
+            owned.append(qm.group(1))
+    return owned
+
+
 def run_guards(lines: list, chapter: int, guard_cfg: dict):
     """对正文行列表执行配置化 0-Token 扩展检查（先剥离章末 END_STATE 块，不计入守卫统计）。
 
@@ -203,6 +258,7 @@ def run_guards(lines: list, chapter: int, guard_cfg: dict):
         other_re = re.compile("|".join(re.escape(s) for s in other_sp)) if other_sp else None
 
         name_pat = "|".join(re.escape(a) for a in aliases)
+        name_re = re.compile(name_pat)
         quote_re = re.compile(
             rf"(?:^|[，。！？\s])(?:{name_pat}|他|她)[^。“”\n]{{0,22}}"
             r"(?:道|说|答|回|喝|吐出|冷声|低声|轻声|淡淡|开口|传音|问|应)[^“”\n]{0,6}“([^”]+)”"
@@ -213,12 +269,24 @@ def run_guards(lines: list, chapter: int, guard_cfg: dict):
                 continue
             if not any(a in raw_ln for a in aliases):
                 continue
-            for term in forb_terms:
-                if term in raw_ln:
-                    issue_lines.add(idx)
-                    issues.append(
-                        f"L{idx:03d}: 声纹禁用词——「{name}」同现禁用词「{term}」：「{raw_ln.strip()[:48]}」"
-                    )
+            if forb_terms:
+                has_quotes = bool(DIALOG_RE.search(raw_ln))
+                if has_quotes:
+                    owned_quotes = _attributed_quotes(raw_ln, name_re, other_re)
+                    for term in forb_terms:
+                        if any(term in q for q in owned_quotes):
+                            issue_lines.add(idx)
+                            issues.append(
+                                f"L{idx:03d}: 声纹禁用词——「{name}」对白命中禁用词「{term}」：「{raw_ln.strip()[:48]}」"
+                            )
+                else:
+                    if not (other_re and other_re.search(raw_ln)):
+                        for term in forb_terms:
+                            if term in raw_ln:
+                                issue_lines.add(idx)
+                                issues.append(
+                                    f"L{idx:03d}: 声纹禁用词——「{name}」同现禁用词「{term}」：「{raw_ln.strip()[:48]}」"
+                                )
             if max_q and "“" in raw_ln:
                 limit = int(max_q)
                 for m in quote_re.finditer(raw_ln):
@@ -445,6 +513,13 @@ def load_chapter_status(cfg, volume: int) -> dict:
     return _read_json_state(_status_path(cfg, volume), "章状态文件")[0]
 
 
+def _file_sha256(path) -> str:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
 def save_chapter_status(cfg, volume: int, chapter: int, stage: str, gate_ok: bool, chars: int = 0, file_path=None):
     """持久化单章状态机（drafted / gate_passed / reviewed / warning），防断点续跑跳过残稿。
 
@@ -452,16 +527,20 @@ def save_chapter_status(cfg, volume: int, chapter: int, stage: str, gate_ok: boo
     """
     p = _status_path(cfg, volume)
     mtime_ns = 0
+    sha256 = ""
     if file_path and Path(file_path).exists():
+        fp = Path(file_path)
         try:
-            mtime_ns = Path(file_path).stat().st_mtime_ns
+            mtime_ns = fp.stat().st_mtime_ns
         except OSError:
             pass
+        sha256 = _file_sha256(fp)
     rec = {
         "stage": str(stage),
         "gate_ok": bool(gate_ok),
         "chars": int(chars),
         "mtime_ns": mtime_ns,
+        "sha256": sha256,
     }
 
     def _put(d):
@@ -470,8 +549,32 @@ def save_chapter_status(cfg, volume: int, chapter: int, stage: str, gate_ok: boo
     return _update_json_state(p, _put, "章状态文件")
 
 
+def invalidate_chapter_status(cfg, volume: int, chapter: int, reason: str = "modified_externally") -> bool:
+    """将指定章状态标记为过期（stage='stale', gate_ok=False），防止断点续跑跳过已改章。"""
+    p = _status_path(cfg, volume)
+    if not p.exists():
+        return False
+    changed = [False]
+
+    def _invalidate(d):
+        key = str(int(chapter))
+        rec = d.get(key)
+        if isinstance(rec, dict):
+            rec = dict(rec)
+            rec["stage"] = "stale"
+            rec["gate_ok"] = False
+            rec["sha256"] = ""
+            if reason:
+                rec["stale_reason"] = str(reason)
+            d[key] = rec
+            changed[0] = True
+
+    _update_json_state(p, _invalidate, "章状态文件")
+    return changed[0]
+
+
 def is_chapter_completed(cfg, volume: int, chapter: int, prose_path, require_review: bool = True) -> bool:
-    """仅当成品文件存在且状态机已确认过门（含审稿）时返回 True；拒绝把中断残稿当已完成跳过。"""
+    """仅当成品文件存在、状态机已确认过门（含审稿）且磁盘文件指纹未变更时返回 True；拒绝把中断残稿或改后未复验稿当已完成跳过。"""
     if not prose_path or not Path(prose_path).exists():
         return False
     rec = load_chapter_status(cfg, volume).get(str(chapter))
@@ -479,8 +582,27 @@ def is_chapter_completed(cfg, volume: int, chapter: int, prose_path, require_rev
         return False
     stage = rec.get("stage", "")
     if require_review:
-        return stage == "reviewed"
-    return stage in ("gate_passed", "reviewed")
+        if stage != "reviewed":
+            return False
+    else:
+        if stage not in ("gate_passed", "reviewed"):
+            return False
+    fp = Path(prose_path)
+    recorded_sha = str(rec.get("sha256") or "").strip()
+    if recorded_sha:
+        cur_sha = _file_sha256(fp)
+        if not cur_sha or cur_sha != recorded_sha:
+            return False
+    else:
+        recorded_mtime = int(rec.get("mtime_ns") or 0)
+        if recorded_mtime > 0:
+            try:
+                cur_mtime = fp.stat().st_mtime_ns
+            except OSError:
+                return False
+            if cur_mtime != recorded_mtime:
+                return False
+    return True
 
 
 def is_climax_chapter(cfg, volume: int, chapter: int) -> bool:

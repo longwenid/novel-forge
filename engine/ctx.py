@@ -18,6 +18,7 @@
 """
 import argparse
 import glob
+import hashlib
 import io
 import json
 import os
@@ -167,6 +168,31 @@ def deliver_text(cfg, volume, lo, hi, chs):
     return "\n".join(lines)
 
 
+def _resolve_pov_actor(cfg, arch, lo, other, present, named):
+    """解析本章实际视点人物：他人视角章优先取架构标记/在场首位非主角人物，避免硬编码主角。"""
+    protag = str(cfg.book.get("protagonist") or "")
+    if not other:
+        return protag
+    if arch is not None and arch.ok:
+        r = arch.rows.get(lo)
+        if r:
+            tag_txt = (r[1] if len(r) > 1 else "") + " " + (r[8] if len(r) > 8 else "")
+            for p in present:
+                if p["display"] and p["display"] != protag and p["display"] in tag_txt:
+                    return p["display"]
+            m = re.search(r"他人视角\s*[：:·（(]\s*([^\s）)，,；;、]+)", tag_txt)
+            if m:
+                return m.group(1).strip()
+    non_protag = [p["display"] for p in present if p["display"] and p["display"] != protag]
+    if non_protag:
+        return non_protag[0]
+    if present:
+        return present[0]["display"]
+    if named:
+        return named[0]
+    return protag
+
+
 def build_chapters(ctx, lo, hi, include_prev_tail=True):
     cfg = ctx.cfg
     V, o, a = ctx.V, ctx.vols[ctx.V], ctx.arch
@@ -214,9 +240,10 @@ def build_chapters(ctx, lo, hi, include_prev_tail=True):
 
     # v2 事件溯源世界内核：若项目启用 ledger/events，自动注入规范指纹哈希（冻结前缀，审计用途）+ 最小因果光锥 + 认知迷雾锁 + 伏笔雷达
     if wk.has_world_ledger(cfg):
+        pov_actor = _resolve_pov_actor(cfg, a, lo, other, present, named)
         lc = nc.compile_light_cone(
             cfg, V, lo,
-            pov=str(cfg.book.get("protagonist") or ""),
+            pov=pov_actor,
             present_actors=[p["display"] for p in present],
         )
         prev_tail_block = "\n\n### 世界内核因果光锥与认知迷雾（0-Token MVCC）\n\n" + lc["markdown"] + prev_tail_block
@@ -268,18 +295,19 @@ def build_chapters(ctx, lo, hi, include_prev_tail=True):
         selfcheck_list.append(("开场日期/报时检查", "首段若以裸日期或时钟报时开头 → 不通过。"))
 
     note = "写每句对白前看该人声纹卡；只写卡上人物的台词。轨迹、称谓与分期均已机械截断至本章，不含未来信息。"
+    # Prefix Cache 排布：全卷静态不变区块（§6–§9）置于动态区块（§1–§5）之前，最大化跨章前缀缓存命中率
     blocks = [
+        ("6 文风·恒载核心", join_mods(st["core"]) or "（未配置文风守则，按简洁写实标准执行。）"),
+        ("7 硬约束", join_mods(hard_list)),
+        ("8 交稿前自检", join_mods(selfcheck_list)),
+        ("6 文风·正反例锚点", join_mods(st.get("exemplars", [])) or "（未配置 docs/文风正反例.md；建议试写前三章后沉淀标杆正反例。）"),
+        ("6 文风·场景模块", join_mods(st["scene"]) or "（本章未触发专项场景模块。）"),
+        ("9 交稿与现取", deliver_text(cfg, V, lo, hi, chs)),
         ("1 本章细纲", outline_body),
         ("2 截至本章", ctx.state_text(lo, present) + prev_tail_block),
         ("3 在场人物卡", "（%d 人）%s\n\n%s" % (len(present), note, "\n\n".join(ctx.card_text(p, k, present) for p in present))),
         ("4 同场区分键", ctx.pairs_text(present) or "（手册未列本章同场对照对；按各人声纹卡区分，叙述不借人物口癖。）"),
         ("5 本章线索卡", ctx.clue_text(ids, lo, hi) if ids else "（线索栏无编号。）"),
-        ("6 文风·恒载核心", join_mods(st["core"]) or "（未配置文风守则，按简洁写实标准执行。）"),
-        ("6 文风·场景模块", join_mods(st["scene"]) or "（本章未触发专项场景模块。）"),
-        ("6 文风·正反例锚点", join_mods(st.get("exemplars", [])) or "（未配置 docs/文风正反例.md；建议试写前三章后沉淀标杆正反例。）"),
-        ("7 硬约束", join_mods(hard_list)),
-        ("8 交稿前自检", join_mods(selfcheck_list)),
-        ("9 交稿与现取", deliver_text(cfg, V, lo, hi, chs)),
     ]
     rng = "第 %d 章" % lo if lo == hi else "第 %d—%d 章" % (lo, hi)
     head = [
@@ -346,9 +374,9 @@ def cmd_chapter(a, cfg):
     prev_loc = cfg.prev_chapter(a.volume, lo)  # 连续编号跨卷书：卷首章的上一章在上一卷
     if prev_loc and not a.no_prev_tail:
         deps.append(ctx_prose_review.find_prose_file(cfg, *prev_loc))
-    deps.append(prose_guards.end_states_path(cfg, a.volume))
-    if prev_loc and prev_loc[0] != a.volume:  # 卷首章「上一章终态核对」读的是上一卷的 end_states.json
-        deps.append(prose_guards.end_states_path(cfg, prev_loc[0]))
+    # 单章终态哈希：只哈希 prev_ch 对应的 end_state 值（无前章/无终态则空串），避免写后章更新 end_states.json mtime 误失效前章缓存
+    _, _prev_es_txt = prose_guards.load_prev_end_state(cfg, a.volume, lo)
+    _es_hash = hashlib.sha256(_prev_es_txt.encode("utf-8")).hexdigest()[:16] if _prev_es_txt else ""
     if wk.has_world_ledger(cfg):
         deps.extend(sorted(wk.events_dir(cfg).glob("*.jsonl")))
         if wk.world_rules_path(cfg).exists():
@@ -356,7 +384,7 @@ def cmd_chapter(a, cfg):
     for opt_p in (nc.action_lock_path(cfg, a.volume, lo), nc.beat_spec_path(cfg, a.volume, lo)):
         if opt_p.exists():
             deps.append(opt_p)
-    ckey = cfg.cache_key("chapter", deps, extra=f"v={a.volume}:{lo}-{hi}:pt={not a.no_prev_tail}:la={cfg.budget.get('include_lookahead', True)}")
+    ckey = cfg.cache_key("chapter", deps, extra=f"v={a.volume}:{lo}-{hi}:pt={not a.no_prev_tail}:la={cfg.budget.get('include_lookahead', True)}:es={_es_hash}")
     if not a.force and not a.stdout and cfg.cache_hit(path, ckey):
         text = path.read_text(encoding="utf-8")
         out("%s：命中增量缓存（%d 行，%d 字符，跳过重算）" % (cfg.rel_posix(path), text.count("\n"), len(text)))

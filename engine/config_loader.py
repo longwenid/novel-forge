@@ -15,6 +15,11 @@ import time
 import uuid
 from pathlib import Path
 
+try:
+    from file_lock import FileLock
+except ImportError:
+    from engine.file_lock import FileLock
+
 CONFIG_FILENAME = "novel.config.json"
 
 DEFAULT_CONFIG = {
@@ -551,15 +556,16 @@ class BookConfig:
         cdir = self.path("cache_dir")
         cdir.mkdir(parents=True, exist_ok=True)
         cfile = cdir / "pack_hashes.json"
-        data = {}
-        if cfile.exists():
-            try:
-                data = json.loads(cfile.read_text(encoding="utf-8"))
-            except Exception:
-                data = {}
-        data[self.rel_posix(target_path)] = key
-        # 原子写：临时名带 pid+随机后缀（并发 chapter 进程互不抢占），目标被占用时短暂重试
-        atomic_write_text(cfile, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
+        with FileLock(cfile.with_name(cfile.name + ".lock"), timeout=10.0, label="pack_hashes缓存"):
+            data = {}
+            if cfile.exists():
+                try:
+                    data = json.loads(cfile.read_text(encoding="utf-8"))
+                except Exception:
+                    data = {}
+            data[self.rel_posix(target_path)] = key
+            # 原子写：临时名带 pid+随机后缀（并发 chapter 进程互不抢占），目标被占用时短暂重试
+            atomic_write_text(cfile, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
 
 
 class ParamError(ValueError):

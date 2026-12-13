@@ -182,8 +182,20 @@ class _LazyBodyChapter(dict):
         return key == "body" or dict.__contains__(self, key)
 
 
+_PLATFORM_CJK_ALNUM_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf0-9A-Za-z]")
+
+
 def _cjk_char_count(paras) -> int:
     return sum(len(re.sub(r"\s+", "", p)) for p in paras)
+
+
+def _platform_cjk_alnum_count(text) -> int:
+    """起点/番茄平台真实全勤字数口径：仅统计纯汉字 + 数字 + 英文字母，剔除全角/半角标点与空白。"""
+    if not text:
+        return 0
+    if isinstance(text, str):
+        return len(_PLATFORM_CJK_ALNUM_RE.findall(text))
+    return sum(len(_PLATFORM_CJK_ALNUM_RE.findall(str(p))) for p in text)
 
 
 def compute_manuscript_fingerprint(cfg, vol_list=None, chapters=None) -> dict:
@@ -203,7 +215,8 @@ def compute_manuscript_fingerprint(cfg, vol_list=None, chapters=None) -> dict:
         body = str(c.get("body") or "").strip()
         ch_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
         h.update(f"V{v}:C{ch}:{ch_hash}\n".encode("utf-8"))
-        per_ch.append({"volume": v, "chapter": ch, "sha256_16": ch_hash, "chars": int(c.get("chars", 0))})
+        p_chars = int(c["platform_chars"]) if "platform_chars" in c else _platform_cjk_alnum_count(c.get("body_paras") or body)
+        per_ch.append({"volume": v, "chapter": ch, "sha256_16": ch_hash, "chars": int(c.get("chars", 0)), "platform_chars": p_chars})
     return {
         "manuscript_sha256": h.hexdigest(),
         "volumes": sorted(vols_seen),
@@ -247,6 +260,7 @@ def _split_single_manuscript(path: Path) -> list:
             lines=raw_lines,
             body_paras=body_paras,
             chars=_cjk_char_count(body_paras),
+            platform_chars=_platform_cjk_alnum_count(body_paras),
         ))
         cur_buf = []
 
@@ -287,6 +301,7 @@ def _split_single_manuscript(path: Path) -> list:
             lines=raw_lines,
             body_paras=body_paras,
             chars=_cjk_char_count(body_paras),
+            platform_chars=_platform_cjk_alnum_count(body_paras),
         ))
     return chapters
 
@@ -307,6 +322,7 @@ def _chapter_from_scattered_file(fp: Path, cnum: int, idx: int) -> "_LazyBodyCha
         lines=raw_lines,
         body_paras=body_paras,
         chars=_cjk_char_count(body_paras),
+        platform_chars=_platform_cjk_alnum_count(body_paras),
     )
 
 
@@ -381,6 +397,7 @@ def load_manuscript_chapters(cfg, source=None, volumes=None) -> dict:
                     lines=raw_lines,
                     body_paras=body_paras,
                     chars=_cjk_char_count(body_paras),
+                    platform_chars=_platform_cjk_alnum_count(body_paras),
                 ))
 
     # Detect chapter number jumps within each volume
@@ -844,10 +861,14 @@ def detect_micro_prose_signals(
 
 
 def detect_length_outliers(chapters: list, min_chars: int = 2000, max_chars: int = 8000) -> dict:
-    """全书章节字数统计分布与异常章检测（兼顾硬门控 + 统计学离群值）。"""
+    """全书章节字数统计分布与异常章检测（兼顾硬门控 + 统计学离群值 + 平台纯汉数断全勤风险）。"""
     if not chapters:
-        return {"stats": {}, "hard_violations": [], "statistical_outliers": []}
+        return {"stats": {}, "hard_violations": [], "statistical_outliers": [], "platform_under_min_risks": []}
     counts = [c["chars"] for c in chapters]
+    p_counts = [
+        int(c["platform_chars"]) if "platform_chars" in c else _platform_cjk_alnum_count(c.get("body_paras") or c.get("body") or "")
+        for c in chapters
+    ]
     mean_c = round(statistics.mean(counts), 1)
     med_c = round(statistics.median(counts), 1)
     std_c = round(statistics.pstdev(counts), 1) if len(counts) >= 2 else 0.0
@@ -855,25 +876,41 @@ def detect_length_outliers(chapters: list, min_chars: int = 2000, max_chars: int
     p10 = sorted_c[int(len(sorted_c) * 0.1)]
     p90 = sorted_c[min(len(sorted_c) - 1, int(len(sorted_c) * 0.9))]
 
+    p_mean_c = round(statistics.mean(p_counts), 1)
+    p_med_c = round(statistics.median(p_counts), 1)
+    sorted_p = sorted(p_counts)
+
     hard_violations = []
     stat_outliers = []
-    for c in chapters:
+    platform_under_min_risks = []
+    for c, pn in zip(chapters, p_counts):
         n = c["chars"]
         if min_chars > 0 and n < min_chars:
-            hard_violations.append({"volume": c["volume"], "chapter": c["chapter"], "file": c["file"], "chars": n, "kind": "UNDER_MIN", "limit": min_chars})
+            hard_violations.append({"volume": c["volume"], "chapter": c["chapter"], "file": c["file"], "chars": n, "platform_chars": pn, "kind": "UNDER_MIN", "limit": min_chars})
         elif max_chars > 0 and n > max_chars:
-            hard_violations.append({"volume": c["volume"], "chapter": c["chapter"], "file": c["file"], "chars": n, "kind": "OVER_MAX", "limit": max_chars})
+            hard_violations.append({"volume": c["volume"], "chapter": c["chapter"], "file": c["file"], "chars": n, "platform_chars": pn, "kind": "OVER_MAX", "limit": max_chars})
+        elif min_chars > 0 and pn < min_chars:
+            platform_under_min_risks.append({
+                "volume": c["volume"],
+                "chapter": c["chapter"],
+                "file": c["file"],
+                "chars": n,
+                "platform_chars": pn,
+                "limit": min_chars,
+                "gap": min_chars - pn,
+            })
 
         if len(chapters) >= 4 and med_c > 0:
             if n < med_c * 0.55 or (std_c > 150 and n < mean_c - 2.2 * std_c):
-                stat_outliers.append({"volume": c["volume"], "chapter": c["chapter"], "file": c["file"], "chars": n, "median": med_c, "kind": "ANOMALOUS_SHORT"})
+                stat_outliers.append({"volume": c["volume"], "chapter": c["chapter"], "file": c["file"], "chars": n, "platform_chars": pn, "median": med_c, "kind": "ANOMALOUS_SHORT"})
             elif n > med_c * 1.85 or (std_c > 150 and n > mean_c + 2.2 * std_c):
-                stat_outliers.append({"volume": c["volume"], "chapter": c["chapter"], "file": c["file"], "chars": n, "median": med_c, "kind": "ANOMALOUS_LONG"})
+                stat_outliers.append({"volume": c["volume"], "chapter": c["chapter"], "file": c["file"], "chars": n, "platform_chars": pn, "median": med_c, "kind": "ANOMALOUS_LONG"})
 
     return {
         "stats": {
             "total_chapters": len(chapters),
             "total_chars": sum(counts),
+            "total_platform_chars": sum(p_counts),
             "mean": mean_c,
             "median": med_c,
             "std": std_c,
@@ -881,9 +918,15 @@ def detect_length_outliers(chapters: list, min_chars: int = 2000, max_chars: int
             "p10": p10,
             "p90": p90,
             "max": sorted_c[-1],
+            "platform_mean": p_mean_c,
+            "platform_median": p_med_c,
+            "platform_min": sorted_p[0],
+            "platform_max": sorted_p[-1],
+            "platform_under_min_count": len(platform_under_min_risks),
         },
         "hard_violations": hard_violations[:80],
         "statistical_outliers": stat_outliers[:80],
+        "platform_under_min_risks": platform_under_min_risks[:80],
     }
 
 
@@ -1651,6 +1694,7 @@ def build_length_deai_plan(
         bucket = by_vol.setdefault(v_key, {"volume": ch["volume"], "short_chapters": [], "ai_only_chapters": []})
         hits = ch_hits_map.get((ch["volume"], ch["chapter"]), [])
         compact_hits = [{"line": h["line"], "type": h["type"], "snippet": h["snippet"]} for h in hits]
+        p_chars = int(ch["platform_chars"]) if "platform_chars" in ch else _platform_cjk_alnum_count(ch.get("body_paras") or "")
         if ch["chars"] < threshold:
             total_short += 1
             bucket["short_chapters"].append({
@@ -1659,6 +1703,7 @@ def build_length_deai_plan(
                 "title": ch["title"],
                 "file": ch["file"],
                 "chars": ch["chars"],
+                "platform_chars": p_chars,
                 "need": max(buf, (threshold + buf) - ch["chars"]),
                 "target_min": threshold + buf,
                 "ai_hits": compact_hits,
@@ -1671,6 +1716,7 @@ def build_length_deai_plan(
                 "title": ch["title"],
                 "file": ch["file"],
                 "chars": ch["chars"],
+                "platform_chars": p_chars,
                 "ai_hits": compact_hits,
             })
 
@@ -1810,16 +1856,18 @@ def _format_sweep_markdown(r: dict) -> str:
     lines = [
         f"# 《{r['title']}》完本全书 0-Token 扫雷与二八分层报告",
         "",
-        f"- 建议质检模式：**{r['recommended_qc_mode']}**｜总章数：{st.get('total_chapters', 0)}｜总字数：{st.get('total_chars', 0):,}",
+        f"- 建议质检模式：**{r['recommended_qc_mode']}**｜总章数：{st.get('total_chapters', 0)}｜总字数：{st.get('total_chars', 0):,}（平台纯汉数：{st.get('total_platform_chars', 0):,}）",
         f"- 字数分布：均值 {st.get('mean', 0)}｜中位数 {st.get('median', 0)}｜标准差 {st.get('std', 0)}｜最小 {st.get('min', 0)}｜最大 {st.get('max', 0)}",
         f"- 硬阻塞项：{r['hard_blocker_count']} 条｜风格/体验提示项：{r['advisory_count']} 条｜已识别实体：{r['cast_discovered_count']} 个",
         "",
         "## 一、序列完整性与字数异常",
         f"- 缺章：{len(r['sequence']['missing_chapters'])}｜重复章号：{len(r['sequence']['duplicate_chapters'])}｜跳号断层：{len(r['sequence']['sequence_jumps'])}",
-        f"- 硬字数超界：{len(r['length']['hard_violations'])} 章｜统计学离群章：{len(r['length']['statistical_outliers'])} 章",
+        f"- 硬字数超界：{len(r['length']['hard_violations'])} 章｜统计学离群章：{len(r['length']['statistical_outliers'])} 章｜平台全勤断档风险：{st.get('platform_under_min_count', 0)} 章",
     ]
     for o in r["length"]["statistical_outliers"][:15]:
-        lines.append(f"  - [{o['kind']}] 卷{o['volume']} ch{o['chapter']}（{o['file']}）：{o['chars']} 字（全书中位 {o['median']}）")
+        lines.append(f"  - [{o['kind']}] 卷{o['volume']} ch{o['chapter']}（{o['file']}）：{o['chars']} 字（平台纯汉数 {o.get('platform_chars', 0)}｜全书中位 {o['median']}）")
+    for pr in (r["length"].get("platform_under_min_risks") or [])[:15]:
+        lines.append(f"  - [PLATFORM_UNDER_MIN] 卷{pr['volume']} ch{pr['chapter']}（{pr['file']}）：含标点 {pr['chars']} 字 / 平台纯汉数 {pr['platform_chars']} 字（距 {pr['limit']} 差 {pr['gap']} 字）")
 
     lines += ["", f"## 二、人名/专名形近漂移嫌疑（{len(r['entity_drift'])} 组）"]
     for d in r["entity_drift"][:25]:

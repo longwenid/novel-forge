@@ -492,7 +492,7 @@ def route_chapter_lane(cfg, volume: int, chapter: int, pacing_directives=None, c
     reasons = []
     act_ends, vol_end = cfg.act_end_chapters(volume)
     is_climax = prose_guards.is_climax_chapter(cfg, volume, chapter)
-    overdue_major = [c for c in (clue_alerts or []) if c.get("level") == "CRITICAL_OVERDUE" and float(c.get("weight", 1.0)) >= 1.5]
+    overdue_major = [c for c in (clue_alerts or []) if (c.get("state") or c.get("level")) == "CRITICAL_OVERDUE" and float(c.get("weight", 1.0)) >= 1.5]
     high_pid = [d for d in (pacing_directives or []) if d.get("severity") == "high"]
 
     if is_climax or chapter == vol_end or overdue_major:

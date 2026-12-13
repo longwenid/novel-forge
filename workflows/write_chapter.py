@@ -17,6 +17,7 @@
 4. 修订轮强制用 edit_file 局部替换（不整章重写），台账由脚本 0 token 落盘。
 """
 import glob
+import hashlib
 import json
 import os
 import re
@@ -58,8 +59,111 @@ sys.path.insert(0, str(engine))
 from config_loader import load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline  # noqa: E402
 import ctx_prose_review  # noqa: E402
+import narrative_compiler as nc  # noqa: E402
 import prose_guards  # noqa: E402
 import workshop_telemetry as wt  # noqa: E402
+import world_kernel as wk  # noqa: E402
+
+
+def _find_chapter_contract(cfg_obj, vol: int, ch: int):
+    wdir = cfg_obj.volume_work_dir(vol)
+    for cand in (
+        wdir / "contracts" / f"ch{ch:03d}.json",
+        wdir / "ctx" / f"contract-ch{ch:03d}.json",
+    ):
+        if cand.exists():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+    return None
+
+
+def _commit_world_ledger_chapter(cfg_obj, vol: int, ch: int, prose_p: Path, meta: dict, end_state: str, ch_chars: int) -> dict:
+    """v2 世界内核写闭环：正文过门后安全对账并落盘事件（无手写契约时提交 CHAPTER_COMMIT），出错优雅降级。"""
+    if not wk.has_world_ledger(cfg_obj) or not prose_p or not prose_p.exists():
+        return {"skipped": True}
+    try:
+        cur_tick = wk.chapter_to_tick(cfg_obj, vol, ch)
+        prose_sha = hashlib.sha256(prose_p.read_bytes()).hexdigest()[:24]
+        contract = _find_chapter_contract(cfg_obj, vol, ch)
+        events_to_commit = []
+        contract_status = "none"
+        if contract:
+            rec = nc.reconcile_prose_contract(cfg_obj, prose_p, contract)
+            dry = nc.dry_run_contract(cfg_obj, contract)
+            if rec.get("ok") and dry.get("ok") and dry.get("risk_level") != "RED":
+                events_to_commit.extend(nc.normalize_contract_events(cfg_obj, contract))
+                contract_status = f"committed({dry.get('risk_level', 'GREEN')})"
+            else:
+                contract_status = f"blocked(rec_ok={rec.get('ok')},risk={dry.get('risk_level')})"
+                log(f"[v2世界内核] 卷{vol} ch{ch} 契约对账/预演未放行：{contract_status}，仅提交 CHAPTER_COMMIT")
+        ast_res = nc.emit_verified_ast(cfg_obj, vol, ch, prose_p, contract=contract)
+        already_committed = any(
+            str(ev.get("type") or "").upper() == "CHAPTER_COMMIT"
+            and int(ev.get("volume") or 0) == vol
+            and int(ev.get("chapter") or 0) == ch
+            and str((ev.get("payload") or {}).get("sha256") or "") == prose_sha
+            for ev in wk.load_events(cfg_obj)
+        )
+        if not already_committed:
+            events_to_commit.append({
+                "type": "CHAPTER_COMMIT",
+                "volume": vol,
+                "chapter": ch,
+                "tick": cur_tick,
+                "actor": "",
+                "target": f"v{vol}_ch{ch:03d}",
+                "payload": {
+                    "title": meta.get("name", "") if isinstance(meta, dict) else "",
+                    "chars": int(ch_chars),
+                    "end_state": (end_state or "").strip()[:300],
+                    "sha256": prose_sha,
+                    "verified_ast": bool(ast_res.get("verified")),
+                    "contract_status": contract_status,
+                },
+                "source": "workflow_commit",
+            })
+        committed = wk.append_events(cfg_obj, events_to_commit, volume=vol) if events_to_commit else []
+        return {
+            "ok": True,
+            "tick": cur_tick,
+            "committed_count": len(committed),
+            "contract_status": contract_status,
+            "verified_ast": bool(ast_res.get("verified")),
+        }
+    except Exception as exc:
+        log(f"[v2世界内核][降级] 卷{vol} ch{ch} 事件提交失败（不影响写稿主流程）：{exc}")
+        return {"ok": False, "error": str(exc)}
+
+
+def _build_review_repair_context(prose_p: Path, review_findings: list, max_lines: int = 60) -> str:
+    """0-Token 按审稿意见定位命中行与前后切片，供全新轻量修稿 agent 直接 edit_file。"""
+    if not prose_p or not prose_p.exists() or not review_findings:
+        return ""
+    f_js = json.dumps(review_findings, ensure_ascii=False)
+    matched = set(prose_guards.extract_issue_lines(f_js))
+    lines = prose_p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").splitlines()
+    if lines:
+        non_empty = [idx for idx, ln in enumerate(lines, 1) if ln.strip() and not ln.strip().startswith("#")]
+        for fi in review_findings:
+            where = str(fi.get("where") or "")
+            what = str(fi.get("what") or "")
+            for m in re.finditer(r"第\s*(\d+)\s*段", where):
+                p_no = int(m.group(1))
+                if 1 <= p_no <= len(non_empty):
+                    matched.add(non_empty[p_no - 1])
+            for m in re.finditer(r"[“「『\"]([^”」』\"\n]{4,24})[”」』\"]", where + " " + what):
+                needle = m.group(1).strip()
+                for idx, ln in enumerate(lines, 1):
+                    if needle in ln:
+                        matched.add(idx)
+                        break
+    return prose_guards.build_numbered_repair_context(
+        prose_p, f_js, issue_lines=sorted(matched), context_radius=3, max_lines=max_lines
+    )
 
 cfg = load_config(str(project_root))
 volume = int(args["volume"])
@@ -113,6 +217,11 @@ log(f"工坊看板已就绪：{cfg.rel_posix(dash_path)}")
 phase(f"1. 刷新第{num_to_cn(volume)}卷第 {chapter} 章按需包（0 Token）")
 tracker.set_phase(1, "1. 按需章包生成", role="Python 打包引擎", model="0-token")
 tracker.update_chapter(volume, chapter, status="packing", title=ch_meta["name"])
+if wk.has_world_ledger(cfg):
+    try:
+        wk.run_offscreen_world_tick(cfg, wk.chapter_to_tick(cfg, volume, chapter), volume=volume, chapter=chapter, dry_run=False)
+    except Exception as _wk_exc:
+        log(f"[v2世界内核][降级] 幕后时钟推进失败（继续打包）：{_wk_exc}")
 gen_args = ["--project", str(project_root), "chapter", "--volume", str(volume), "--chapter", str(chapter)]
 if force_pack:
     gen_args.append("--force")
@@ -180,6 +289,12 @@ def run_gate():
         data = {"ok": rc_g == 0, "prose_summary": raw_g, "supp_issues": [], "ext_summary": ""}
     return rc_g == 0 and bool(data.get("ok")), data
 
+REPAIR_SYS = (
+    "你是小说局部微创修稿员（短命独立窗口）。硬性纪律：\n"
+    "1. 仅根据提供的报错/审稿意见与带行号局部原文切片，用 edit_file 做最小局部修改（严禁整章重写，不读无关文件）。\n"
+    "2. 保持原有人物声纹、剧情主干、首行标题与中文全角弯引号；禁止引入高频 AI 套话。\n"
+    "3. 改完立即 finish 返回 {path, chars, gap_note, end_state}，严禁把终态写进正文文件。"
+)
 gate_ok, gate_data = run_gate()
 for fix_round in range(1, 3):
     if gate_ok:
@@ -193,22 +308,32 @@ for fix_round in range(1, 3):
         target_path, issues_txt, gate_data.get("issue_lines")
     )
     ctx_block = f"\n\n【带行号局部原文切片（对照上方行号定向修改）】\n{numbered_ctx}\n" if numbered_ctx else ""
-    log(f"机械门第 {fix_round} 轮未过，退回写手做带行号局部 edit_file 修正")
-    tracker.set_phase(3, f"3. 机械门局部修正（第 {fix_round} 轮）", role=f"Writer v{volume}-ch{chapter}", model=writer_model)
+    log(f"机械门第 {fix_round} 轮未过，启用全新轻量修稿员做带行号局部 edit_file 修正")
+    tracker.set_phase(3, f"3. 机械门局部修正（第 {fix_round} 轮）", role=f"GateRepair v{volume}-ch{chapter}-r{fix_round}", model=writer_model)
     tracker.update_chapter(volume, chapter, status="revising")
-    draft = await writer(
-        f"编排器机械自检未通过（第 {fix_round} 轮）：\n{issues_txt[:1500]}{ctx_block}\n"
-        f"请仅用 edit_file 对 `{target_path.as_posix()}` 做最小局部修改以清零上述问题（严禁整章重写），改完立即 finish 返回 {{path, chars, gap_note, end_state}}。",
-        schema=DRAFT_SCHEMA,
+    repair_prompt = (
+        f"{REPAIR_SYS}\n\n"
+        f"第 {chapter} 章机械自检未通过（第 {fix_round} 轮）：\n{issues_txt[:1500]}{ctx_block}\n"
+        f"请仅用 edit_file 对 `{target_path.as_posix()}` 做最小局部修改以清零上述问题（严禁整章重写），"
+        "改完立即 finish 返回 {path, chars, gap_note, end_state}。"
     )
-    prose_guards.strip_end_state_from_file(target_path)
-    if (draft.get("end_state") or "").strip():
-        prose_guards.save_end_state(cfg, volume, chapter, draft["end_state"])
-    f_in = wt.estimate_tokens(issues_txt[:1500]) + 1800
-    f_out = 480
+    draft = await agent(
+        repair_prompt,
+        schema=DRAFT_SCHEMA,
+        role=f"GateRepair v{volume}-ch{chapter}-r{fix_round}",
+        model=writer_model,
+    )
+    stripped_fix_es = prose_guards.strip_end_state_from_file(target_path) if target_path.exists() else ""
+    fix_es = (draft.get("end_state") or "").strip() or stripped_fix_es
+    if fix_es:
+        ch_end_state = fix_es
+        prose_guards.save_end_state(cfg, volume, chapter, fix_es)
+    f_in = wt.estimate_tokens(repair_prompt) + 320
+    f_out = 420
     tracker.record_llm_call(writer_model, f_in, f_out, volume=volume, chapter=chapter)
     tracker.log_event(f"机械门第 {fix_round} 轮局部修正", level="warn", phase="机械门", tokens_delta=f_in + f_out)
     gate_ok, gate_data = run_gate()
+del writer
 log(f"机械门最终状态：{'清零通过' if gate_ok else '仍有残留'}")
 tracker.log_event(f"机械门：{'清零通过' if gate_ok else '仍有残留'}", level="ok" if gate_ok else "warn", phase="机械门")
 
@@ -271,28 +396,37 @@ if do_review:
 
     if findings:
         phase("5. 按审稿意见局部修订并复验")
-        tracker.set_phase(5, "5. 按审稿局部修订", role=f"Writer v{volume}-ch{chapter}", model=writer_model)
+        tracker.set_phase(5, "5. 按审稿局部修订", role=f"ReviewRepair v{volume}-ch{chapter}", model=writer_model)
         tracker.update_chapter(volume, chapter, status="revising")
         f_json = json.dumps(findings, ensure_ascii=False)
-        draft = await writer(
-            f"独立审稿员列出以下必改项（共 {len(findings)} 条）：\n"
-            + f_json
-            + f"\n\n请仅用 edit_file 对 `{target_path.as_posix()}` 做最小局部修订（严禁整章重写），改完直接 finish 返回 {{path, chars, gap_note}}。",
-            schema=DRAFT_SCHEMA,
+        rev_ctx = _build_review_repair_context(target_path, findings)
+        rev_ctx_blk = f"\n\n【命中段落带行号局部原文切片】\n{rev_ctx}\n" if rev_ctx else ""
+        rev_prompt = (
+            f"{REPAIR_SYS}\n\n"
+            f"独立审稿员列出第 {chapter} 章必改项（共 {len(findings)} 条）：\n{f_json}{rev_ctx_blk}\n"
+            f"请仅用 edit_file 对 `{target_path.as_posix()}` 做最小局部修订（严禁整章重写；若切片未覆盖某处，可按需局部 read_file 定位）。"
+            "改完直接 finish 返回 {path, chars, gap_note, end_state}（若本次修订改变了本章末时间/伤势/物件/人员等硬状态，务必在 end_state 返回最新 1 行终态）。"
         )
-        rev_in = wt.estimate_tokens(f_json) + 2100
-        rev_out = 560
+        draft = await agent(
+            rev_prompt,
+            schema=DRAFT_SCHEMA,
+            role=f"ReviewRepair v{volume}-ch{chapter}",
+            model=writer_model,
+        )
+        rev_in = wt.estimate_tokens(rev_prompt) + 380
+        rev_out = 480
         tracker.record_llm_call(writer_model, rev_in, rev_out, volume=volume, chapter=chapter)
-        if target_path.exists():
-            prose_guards.strip_end_state_from_file(target_path)
+        stripped_rev_es = prose_guards.strip_end_state_from_file(target_path) if target_path.exists() else ""
+        rev_es = (draft.get("end_state") or "").strip() or stripped_rev_es
+        if rev_es:
+            ch_end_state = rev_es
+            prose_guards.save_end_state(cfg, volume, chapter, rev_es)
         gate_ok, gate_data = run_gate()
         verdict = f"已修订（原必改 {len(findings)}）"
         tracker.log_event(f"审稿修订完成，机械门={'清零' if gate_ok else '残留'}", level="ok" if gate_ok else "warn", phase="局部修订", tokens_delta=rev_in + rev_out)
         log(f"修订后机械门：{'清零通过' if gate_ok else '仍有残留'}")
 
-del writer
-
-phase("6. 零 Token 台账落盘")
+phase("6. 零 Token 台账与 v2 世界内核落盘")
 tracker.set_phase(6, "6. 零耗台账落盘", role="Python 台账", model="0-token")
 tracker.record_zero_op(1)
 actual_chars = len("".join(
@@ -301,6 +435,10 @@ actual_chars = len("".join(
 )) if target_path.exists() else draft["chars"]
 final_stage = ("reviewed" if do_review else "gate_passed") if gate_ok else "warning"
 prose_guards.save_chapter_status(cfg, volume, chapter, final_stage, gate_ok, actual_chars, target_path)
+world_commit = _commit_world_ledger_chapter(cfg, volume, chapter, target_path, ch_meta, ch_end_state, actual_chars) if gate_ok else {"skipped": True, "reason": "gate_not_ok"}
+if world_commit.get("ok"):
+    tracker.record_zero_op(1)
+    log(f"[v2世界内核] 已提交 tick={world_commit['tick']}（事件 {world_commit['committed_count']} 条｜契约={world_commit['contract_status']}）")
 
 ledger_path = cfg.prose_dir(volume) / "写作台账.md"
 ledger_path.parent.mkdir(parents=True, exist_ok=True)
@@ -343,5 +481,6 @@ print(json.dumps({
     "gate_ok": gate_ok,
     "verdict": verdict,
     "findings_count": len(findings),
+    "world_commit": world_commit,
     "workshop": tracker.summary_dict(),
 }, ensure_ascii=False, indent=1))

@@ -283,6 +283,75 @@ def brief(cfg, volume, s_rng, c_rng, us, years):
     )
 
 
+_SEAMS_ACTIVE_RE = re.compile(r"\bOPEN\b|进行中|未收|未回收|活跃|延续|待收|在场|存活|待定|接力|跨卷", re.I)
+_SEAMS_CLOSED_RE = re.compile(r"\b(?:CLOSED|PAID_OFF|DEAD|RETIRED)\b|已收|已回收|已结|已故|退场|完结|已销", re.I)
+_SEAMS_GLOBAL_RE = re.compile(r"全书|各卷|贯通|全程")
+_SEAMS_VOL_RANGE_RE = re.compile(r"(?:第?\s*([〇零一二三四五六七八九十百\d]+)\s*卷|卷\s*([〇零一二三四五六七八九十百\d]+)|[Vv]\s*(\d+))\s*[—–\-~至到]\s*(?:第?\s*([〇零一二三四五六七八九十百\d]+)\s*卷|卷\s*([〇零一二三四五六七八九十百\d]+)|[Vv]\s*(\d+))")
+_SEAMS_VOL_SINGLE_RE = re.compile(r"第\s*([〇零一二三四五六七八九十百\d]+)\s*卷|卷\s*([〇零一二三四五六七八九十百\d]+)|(?<![A-Za-z])[Vv](\d+)(?!\d)")
+
+
+def _seams_row_relevant(line, volume):
+    """判断《串联总表》表格数据行是否与 volume-1..volume+1 或 OPEN/活跃状态相关。"""
+    if _SEAMS_ACTIVE_RE.search(line) or _SEAMS_GLOBAL_RE.search(line):
+        return True
+    lo_v, hi_v = max(1, volume - 1), volume + 1
+    vols = set()
+    for m in _SEAMS_VOL_RANGE_RE.finditer(line):
+        a = cn_to_num(m.group(1) or m.group(2) or m.group(3))
+        b = cn_to_num(m.group(4) or m.group(5) or m.group(6))
+        if a is not None and b is not None:
+            r_lo, r_hi = (a, b) if a <= b else (b, a)
+            if r_lo <= hi_v and r_hi >= lo_v:
+                return True
+            vols.add(a)
+            vols.add(b)
+    for m in _SEAMS_VOL_SINGLE_RE.finditer(line):
+        v = cn_to_num(m.group(1) or m.group(2) or m.group(3))
+        if v is not None:
+            if lo_v <= v <= hi_v:
+                return True
+            vols.add(v)
+    if vols:
+        return False
+    return not bool(_SEAMS_CLOSED_RE.search(line))
+
+
+def filter_seams_section(text, volume):
+    """按 volume-1..volume+1 或 OPEN/活跃状态过滤《串联总表》中的 Markdown 表格行，避免全书线性膨胀。"""
+    if not text or not text.strip():
+        return text
+    lines = text.split("\n")
+    out_lines = []
+    in_table = False
+    seen_sep = False
+    kept_rows = 0
+    total_rows = 0
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("|") and s.endswith("|"):
+            if not in_table:
+                in_table = True
+                seen_sep = False
+                out_lines.append(ln)
+            elif not seen_sep and re.match(r"^\|\s*[-:]+(?:\s*\|\s*[-:]+)*\s*\|$", s):
+                seen_sep = True
+                out_lines.append(ln)
+            elif seen_sep:
+                total_rows += 1
+                if _seams_row_relevant(s, volume):
+                    kept_rows += 1
+                    out_lines.append(ln)
+            else:
+                out_lines.append(ln)
+        else:
+            in_table = False
+            seen_sep = False
+            out_lines.append(ln)
+    if total_rows > kept_rows:
+        out_lines.append(f"\n> （已按卷 {max(1, volume - 1)}–{volume + 1} 与 OPEN/活跃状态过滤：保留 {kept_rows}/{total_rows} 行）")
+    return "\n".join(out_lines)
+
+
 def build(cfg, volume):
     vcn = num_to_cn(volume)
     seams = Doc(cfg.path("series_seams"))
@@ -327,10 +396,10 @@ def build(cfg, volume):
     ]
     if cfg.special_ledger_enabled():
         sl = cfg.special_ledger_cfg()
-        blocks.append(("辛 串联总表·" + sl.get("seams_section", "核心机制总账"), body_of(seams, 2, sl.get("seams_section", "核心机制总账"))))
+        blocks.append(("辛 串联总表·" + sl.get("seams_section", "核心机制总账"), filter_seams_section(body_of(seams, 2, sl.get("seams_section", "核心机制总账")), volume)))
     blocks += [
-        ("壬 串联总表·人物接力表", body_of(seams, 2, "人物接力")),
-        ("癸 串联总表·伏笔接力账本", body_of(seams, 2, "伏笔接力")),
+        ("壬 串联总表·人物接力表", filter_seams_section(body_of(seams, 2, "人物接力"), volume)),
+        ("癸 串联总表·伏笔接力账本", filter_seams_section(body_of(seams, 2, "伏笔接力"), volume)),
         ("子 时间线与待定项", "\n\n".join(x for x in (timeline, body_of(seams, 2, "代价节奏"), pending) if x)),
         ("丑 上一卷架构骨架样板", skeleton(cfg, volume - 1)),
     ]
@@ -377,13 +446,13 @@ def build_review(cfg, volume):
         ("丙 总纲本卷行与成长落点", "\n\n".join(x for x in (volume_row_in_master(ol, volume), body_of(ol, 2, "成长") or body_of(ol, 2, "晋升")) if x)),
         ("丁 本卷速查", digest_from_packet(cfg, volume)),
         ("戊 口径裁定", ruling_for_volume(cfg, volume)),
-        ("己 串联总表·人物与伏笔接力", "\n\n".join(x for x in (body_of(seams, 2, "人物接力"), body_of(seams, 2, "伏笔接力")) if x)),
+        ("己 串联总表·人物与伏笔接力", "\n\n".join(x for x in (filter_seams_section(body_of(seams, 2, "人物接力"), volume), filter_seams_section(body_of(seams, 2, "伏笔接力"), volume)) if x)),
         ("庚 上一卷接口卡与能力边界", "\n\n".join(x for x in (prev.sec.get("五", "") if prev and prev.ok else "", prev.parts.get("能力边界与消耗", "") if prev and prev.ok else "") if x)),
         ("辛 解禁时间表", pick_any(pk, "解禁时间表")),
     ]
     if cfg.special_ledger_enabled():
         sec_name = cfg.special_ledger_cfg().get("seams_section", "核心机制总账")
-        blocks.append(("壬 " + sec_name, body_of(seams, 2, sec_name)))
+        blocks.append(("壬 " + sec_name, filter_seams_section(body_of(seams, 2, sec_name), volume)))
     if cfg.canon_enabled():
         canon = Doc(cfg.canon_path(volume))
         if canon.exists:

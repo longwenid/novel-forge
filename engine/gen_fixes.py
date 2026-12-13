@@ -211,9 +211,9 @@ def _segments(text):
 def _collect_cuts(p):
     cands, bal = [], 0
     for i, ch in enumerate(p):
-        if ch in "「（":
+        if ch in "「（“":
             bal += 1
-        elif ch in "」）":
+        elif ch in "」）”":
             if bal > 0:
                 bal -= 1
             if bal == 0 and i + 1 < len(p) and p[i + 1] not in "。！？；…\n｜|":

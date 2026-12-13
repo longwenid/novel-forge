@@ -16,8 +16,43 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from config_loader import load_config  # noqa: E402
+from config_loader import cn_to_num, load_config  # noqa: E402
 import fixlib  # noqa: E402
+import prose_guards  # noqa: E402
+
+_PROSE_FILE_RE = re.compile(r"^第([〇零一二三四五六七八九十百千\d]+)章(?:[_\-\s].*)?\.md$")
+
+
+def _detect_prose_vol_ch(cfg, path_str):
+    """若 path_str 是某卷的正文章节文件，返回 (volume, chapter)；否则返回 None。"""
+    rp = Path(path_str).resolve()
+    if rp.suffix.lower() != ".md":
+        return None
+    m = _PROSE_FILE_RE.match(rp.name)
+    if not m:
+        return None
+    ch_num = cn_to_num(m.group(1))
+    if ch_num is None:
+        return None
+    parent_s = rp.parent.as_posix()
+    if os.name == "nt":
+        parent_s = parent_s.lower()
+    for v in range(1, max(1, cfg.volume_count()) + 1):
+        try:
+            pdir_s = cfg.prose_dir(v).resolve().as_posix()
+        except OSError:
+            continue
+        if os.name == "nt":
+            pdir_s = pdir_s.lower()
+        if pdir_s == parent_s:
+            return v, ch_num
+    # 兜底：卷数超出 volume_count 配置时按目录名 volN / 第X卷 识别
+    vm = re.match(r"^(?:vol|第)([〇零一二三四五六七八九十百\d]+)卷?$", rp.parent.name, re.I)
+    if vm:
+        vv = cn_to_num(vm.group(1))
+        if vv is not None:
+            return vv, ch_num
+    return None
 
 
 def read(p):
@@ -206,6 +241,7 @@ def main():
 
     applied = False
     backup_rel = ""
+    invalidated_chapters = []
     if a.apply and bad == 0:
         if a.backup:
             bdir = cfg.path("backups_dir") / a.backup
@@ -230,6 +266,17 @@ def main():
                 _replace_with_retry(tmp, p)
                 done.append(p)
             applied = True
+            for p in done:
+                vc = _detect_prose_vol_ch(cfg, p)
+                if vc is not None:
+                    v_id, ch_id = vc
+                    inv = prose_guards.invalidate_chapter_status(cfg, v_id, ch_id, reason="apply_fixes")
+                    invalidated_chapters.append({
+                        "volume": v_id,
+                        "chapter": ch_id,
+                        "file": cfg.rel_posix(p),
+                        "status_invalidated": inv,
+                    })
         except OSError as ex:
             rolled, stuck = [], []
             for p in done:  # 任一替换失败：按内存中保留的原文回滚已替换文件
@@ -257,6 +304,7 @@ def main():
             "applied": applied,
             "files_written": len(texts) if applied else 0,
             "backup": backup_rel,
+            "invalidated_chapters": invalidated_chapters,
             "failures": [d for d in details if not d["ok"]][:30],
         }, ensure_ascii=False, indent=1))
         sys.exit(1 if bad else 0)
@@ -273,6 +321,9 @@ def main():
     if backup_rel:
         print("备份：%d 个文件 → %s" % (len(texts), backup_rel))
     print("已写入 %d 个文件" % len(texts))
+    if invalidated_chapters:
+        tags = "、".join("vol%d ch%d" % (it["volume"], it["chapter"]) for it in invalidated_chapters)
+        print("受改正文章节已标记需复验（章状态已失效）：%s" % tags)
 
 
 if __name__ == "__main__":

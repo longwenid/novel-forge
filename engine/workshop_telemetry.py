@@ -1080,7 +1080,7 @@ def _build_event_dag(evs: list) -> dict:
             if x in ev_map and int(ev_map[x].get("chapter", 0)) > 0
         }
         aff_list = [{"volume": v, "chapter": c} for v, c in sorted(aff_set)]
-        safe_list = [{"volume": v, "chapter": c} for v, c in all_chapters if (v, c) not in aff_set]
+        safe_count = max(0, len(all_chapters) - len(aff_set))
         ratio = round(len(aff_set) / max(1, len(all_chapters)), 3) if all_chapters else 0.0
         nodes.append({
             "id": eid,
@@ -1096,7 +1096,7 @@ def _build_event_dag(evs: list) -> dict:
             "upstream_ids": [x for x in up if x in shown_set],
             "downstream_ids": [x for x in down if x in shown_set],
             "affected_chapters": aff_list,
-            "safe_chapters": safe_list,
+            "safe_count": safe_count,
             "blast_radius_ratio": ratio,
         })
 
@@ -1593,13 +1593,13 @@ def build_demo_state() -> dict:
         "event_dag": {
             "total_events": 6, "total_chapters": 5,
             "nodes": [
-                {"id": "E00010", "tick": 1, "volume": 1, "chapter": 1, "type": "ENTITY_UPSERT", "actor": "林砚", "target": "林砚", "source": "planned", "summary": "建档 林砚 @ 老码头", "depends_on": [], "upstream_ids": [], "downstream_ids": ["E00012", "E00015", "E00018", "E00021"], "affected_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 12}, {"volume": 2, "chapter": 3}], "safe_chapters": [{"volume": 1, "chapter": 8}], "blast_radius_ratio": 0.8},
-                {"id": "E00012", "tick": 5, "volume": 1, "chapter": 5, "type": "FACT_ASSERT", "actor": "林砚", "target": "F_LEDGER_KEY", "source": "planned", "summary": "旧账本缺页藏于东岸灯塔", "depends_on": ["E00010"], "upstream_ids": ["E00010"], "downstream_ids": ["E00015", "E00021"], "affected_chapters": [{"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 12}, {"volume": 2, "chapter": 3}], "safe_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 8}], "blast_radius_ratio": 0.6},
-                {"id": "E00014", "tick": 8, "volume": 1, "chapter": 8, "type": "FACTION_UPSERT", "actor": "F_CUSTOMS", "target": "F_CUSTOMS", "source": "planned", "summary": "势力 稽查科启动巡查", "depends_on": [], "upstream_ids": [], "downstream_ids": ["E00019"], "affected_chapters": [{"volume": 1, "chapter": 8}, {"volume": 2, "chapter": 3}], "safe_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 12}], "blast_radius_ratio": 0.4},
-                {"id": "E00015", "tick": 12, "volume": 1, "chapter": 12, "type": "FORESHADOW_PLANT", "actor": "林砚", "target": "C_04", "source": "planned", "summary": "埋设伏笔 C_04 账本缺页", "depends_on": ["E00012"], "upstream_ids": ["E00010", "E00012"], "downstream_ids": ["E00021"], "affected_chapters": [{"volume": 1, "chapter": 12}, {"volume": 2, "chapter": 3}], "safe_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 8}], "blast_radius_ratio": 0.4},
-                {"id": "E00018", "tick": 16, "volume": 2, "chapter": 2, "type": "RESOURCE_DELTA", "actor": "林砚", "target": "林砚", "source": "planned", "summary": "林砚 银盾 -15", "depends_on": ["E00010"], "upstream_ids": ["E00010"], "downstream_ids": [], "affected_chapters": [{"volume": 2, "chapter": 2}], "safe_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 8}, {"volume": 1, "chapter": 12}], "blast_radius_ratio": 0.2},
-                {"id": "E00019", "tick": 19, "volume": 2, "chapter": 3, "type": "OFFSCREEN_TICK", "actor": "F_CUSTOMS", "target": "F_CUSTOMS", "source": "offscreen", "summary": "幕后推进 稽查科 P1", "depends_on": ["E00014"], "upstream_ids": ["E00014"], "downstream_ids": [], "affected_chapters": [{"volume": 2, "chapter": 3}], "safe_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 8}, {"volume": 1, "chapter": 12}], "blast_radius_ratio": 0.2},
-                {"id": "E00021", "tick": 21, "volume": 2, "chapter": 3, "type": "BELIEF_SET", "actor": "陆监察", "target": "F_DECOY_STUB", "source": "planned", "summary": "陆监察 误信假存根", "depends_on": ["E00015"], "upstream_ids": ["E00010", "E00012", "E00015"], "downstream_ids": [], "affected_chapters": [{"volume": 2, "chapter": 3}], "safe_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 8}, {"volume": 1, "chapter": 12}], "blast_radius_ratio": 0.2},
+                {"id": "E00010", "tick": 1, "volume": 1, "chapter": 1, "type": "ENTITY_UPSERT", "actor": "林砚", "target": "林砚", "source": "planned", "summary": "建档 林砚 @ 老码头", "depends_on": [], "upstream_ids": [], "downstream_ids": ["E00012", "E00015", "E00018", "E00021"], "affected_chapters": [{"volume": 1, "chapter": 1}, {"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 12}, {"volume": 2, "chapter": 3}], "safe_count": 1, "blast_radius_ratio": 0.8},
+                {"id": "E00012", "tick": 5, "volume": 1, "chapter": 5, "type": "FACT_ASSERT", "actor": "林砚", "target": "F_LEDGER_KEY", "source": "planned", "summary": "旧账本缺页藏于东岸灯塔", "depends_on": ["E00010"], "upstream_ids": ["E00010"], "downstream_ids": ["E00015", "E00021"], "affected_chapters": [{"volume": 1, "chapter": 5}, {"volume": 1, "chapter": 12}, {"volume": 2, "chapter": 3}], "safe_count": 2, "blast_radius_ratio": 0.6},
+                {"id": "E00014", "tick": 8, "volume": 1, "chapter": 8, "type": "FACTION_UPSERT", "actor": "F_CUSTOMS", "target": "F_CUSTOMS", "source": "planned", "summary": "势力 稽查科启动巡查", "depends_on": [], "upstream_ids": [], "downstream_ids": ["E00019"], "affected_chapters": [{"volume": 1, "chapter": 8}, {"volume": 2, "chapter": 3}], "safe_count": 3, "blast_radius_ratio": 0.4},
+                {"id": "E00015", "tick": 12, "volume": 1, "chapter": 12, "type": "FORESHADOW_PLANT", "actor": "林砚", "target": "C_04", "source": "planned", "summary": "埋设伏笔 C_04 账本缺页", "depends_on": ["E00012"], "upstream_ids": ["E00010", "E00012"], "downstream_ids": ["E00021"], "affected_chapters": [{"volume": 1, "chapter": 12}, {"volume": 2, "chapter": 3}], "safe_count": 3, "blast_radius_ratio": 0.4},
+                {"id": "E00018", "tick": 16, "volume": 2, "chapter": 2, "type": "RESOURCE_DELTA", "actor": "林砚", "target": "林砚", "source": "planned", "summary": "林砚 银盾 -15", "depends_on": ["E00010"], "upstream_ids": ["E00010"], "downstream_ids": [], "affected_chapters": [{"volume": 2, "chapter": 2}], "safe_count": 4, "blast_radius_ratio": 0.2},
+                {"id": "E00019", "tick": 19, "volume": 2, "chapter": 3, "type": "OFFSCREEN_TICK", "actor": "F_CUSTOMS", "target": "F_CUSTOMS", "source": "offscreen", "summary": "幕后推进 稽查科 P1", "depends_on": ["E00014"], "upstream_ids": ["E00014"], "downstream_ids": [], "affected_chapters": [{"volume": 2, "chapter": 3}], "safe_count": 4, "blast_radius_ratio": 0.2},
+                {"id": "E00021", "tick": 21, "volume": 2, "chapter": 3, "type": "BELIEF_SET", "actor": "陆监察", "target": "F_DECOY_STUB", "source": "planned", "summary": "陆监察 误信假存根", "depends_on": ["E00015"], "upstream_ids": ["E00010", "E00012", "E00015"], "downstream_ids": [], "affected_chapters": [{"volume": 2, "chapter": 3}], "safe_count": 4, "blast_radius_ratio": 0.2},
             ],
             "edges": [
                 {"from": "E00010", "to": "E00012", "kind": "explicit"},

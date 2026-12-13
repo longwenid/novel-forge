@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 from file_lock import FileLock  # noqa: E402
@@ -273,7 +274,7 @@ def init_world_ledger(cfg, force: bool = False):
     gi = ldir / ".gitignore"
     if not gi.exists():
         try:
-            gi.write_text("snapshot*.sqlite3\nsnapshot*.tmp\nevents/.append.lock\n", encoding="utf-8", newline="\n")
+            gi.write_text("snapshot*.sqlite3\nsnapshot*.tmp\n.snapshot.lock\nevents/.append.lock\n", encoding="utf-8", newline="\n")
         except OSError:
             pass
 
@@ -403,8 +404,20 @@ def next_event_id(cfg) -> str:
     return f"E{scan_max_event_no(cfg) + 1:05d}"
 
 
-def append_events(cfg, new_events: list, volume: int = None) -> list:
-    """将新事件原子追加到对应卷的 ledger/events/volNN.jsonl。"""
+def append_events(cfg, new_events: list, volume: int = None, allow_tick_drift: bool = False) -> list:
+    """将新事件原子追加到对应卷的 ledger/events/volNN.jsonl。
+
+    若检测到卷章配置相对 world-init 快照发生平移（tick_drift），默认拒绝写入并抛出 ValueError，
+    防止新事件带着平移后的 tick 混入旧账本造成时间轴错位；仅在显式传 allow_tick_drift=True 时放行。
+    """
+    if not allow_tick_drift:
+        drift = tick_drift_report(cfg)
+        if drift.get("tick_drift"):
+            raise ValueError(
+                "[TICK_DRIFT] 拒绝追加事件：卷章配置与 world-init 快照不一致（漂移卷：%s｜快照=%s｜当前=%s）。"
+                "请恢复原卷章配置、重建事件流后重新 world-init，或显式传 allow_tick_drift=True 覆盖。"
+                % (drift.get("drifted_volumes"), drift.get("snapshot"), drift.get("current"))
+            )
     edir = events_dir(cfg)
     edir.mkdir(parents=True, exist_ok=True)
     # 「扫描最大事件号—分配—追加」必须在同一把跨进程锁内：并行写同卷多章时两个 world-event 各自扫到同一个最大号，
@@ -858,11 +871,11 @@ def _event_order_key(e: dict) -> tuple:
     return (int(e["tick"]), _event_id_sort_key(str(e.get("event_id") or "")))
 
 
-def _parse_event_lines(text: str, fp, cfg, first_lineno: int = 1) -> list:
+def _parse_event_lines(text: str, fp, cfg, first_lineno: int = 1, parse_errors: list = None) -> list:
     """把一段 JSONL 文本解析成规范化事件（全量加载与快照尾部增量共用同一口径）。
 
-    半行 JSON（torn write）、合法 JSON 但不是对象、字段类型不合法的行一律跳过并告警，绝不让单行损坏瘫痪整个内核
-    （否则章包生成全停且无修复入口）。
+    半行 JSON（torn write）、合法 JSON 但不是对象、字段类型不合法的行一律跳过、计入 parse_errors（汇入 violations）并告警，
+    绝不静默吞掉，也不让单行损坏瘫痪整个内核。
     """
     out = []
     for i, raw in enumerate(text.splitlines()):
@@ -883,7 +896,10 @@ def _parse_event_lines(text: str, fp, cfg, first_lineno: int = 1) -> list:
             ev.setdefault("depends_on", [])
             ev.setdefault("payload", {})
             ev.setdefault("source", "planned")
-        except Exception:
+        except Exception as ex:
+            msg = f"[CORRUPT_EVENT_LINE] {fp.name}:{lineno}: 损坏事件行已跳过（{ex}｜原文截断：{s[:80]}）"
+            if parse_errors is not None:
+                parse_errors.append(msg)
             sys.stderr.write(
                 "[LEDGER][WARNING] %s 第 %d 行损坏已跳过（原文截断：%s）。可手工修剪该行；卷1创世可用 `world-init --force` 重建。\n"
                 % (fp.name, lineno, s[:80])
@@ -937,7 +953,7 @@ def _snapshot_identity(cfg, rules) -> tuple:
     return rules_id, totals
 
 
-def _parse_bytes_range(raw: bytes, start: int, fp, cfg) -> tuple:
+def _parse_bytes_range(raw: bytes, start: int, fp, cfg, prefix_errors: list = None, tail_errors: list = None) -> tuple:
     """解析 raw[start:] 里的事件，返回 (events, 可计入快照前缀的结束偏移)。
 
     末尾没有换行的半行：能解析出事件（手工补写漏了换行）就计入前缀；解析不出（torn write）就不计入——
@@ -946,28 +962,35 @@ def _parse_bytes_range(raw: bytes, start: int, fp, cfg) -> tuple:
     seg = raw[start:]
     cut = seg.rfind(b"\n") + 1
     line0 = raw.count(b"\n", 0, start) + 1
-    head = _parse_event_lines(seg[:cut].decode("utf-8", "replace"), fp, cfg, first_lineno=line0)
-    rest = _parse_event_lines(seg[cut:].decode("utf-8", "replace"), fp, cfg, first_lineno=line0 + seg[:cut].count(b"\n"))
+    head = _parse_event_lines(seg[:cut].decode("utf-8", "replace"), fp, cfg, first_lineno=line0, parse_errors=prefix_errors)
+    rest_errs = []
+    rest = _parse_event_lines(seg[cut:].decode("utf-8", "replace"), fp, cfg, first_lineno=line0 + seg[:cut].count(b"\n"), parse_errors=rest_errs)
+    if rest:
+        if prefix_errors is not None:
+            prefix_errors.extend(rest_errs)
+    else:
+        if tail_errors is not None:
+            tail_errors.extend(rest_errs)
     return head + rest, (start + len(seg) if rest else start + cut)
 
 
 def _read_ledger(cfg) -> tuple:
-    """一次性读取全部事件文件：返回 (events, files)，二者严格同源。
+    """一次性读取全部事件文件：返回 (events, files, prefix_errors, tail_errors)，四者严格同源。
 
     files = {文件名: {"size": 字节数, "sha256": 前缀哈希}} 记录的是「这次实际解析过的前缀」。快照落盘只能用这份记录，
     绝不能在落盘时重新 stat / 重新读文件：并发追加会让快照声称覆盖一条它其实没重放的事件，之后那条事件永远丢失。
     """
     edir = events_dir(cfg)
-    events, files = [], {}
+    events, files, prefix_errors, tail_errors = [], {}, [], []
     if not edir.exists():
-        return events, files
+        return events, files, prefix_errors, tail_errors
     for fp in sorted(edir.glob("*.jsonl")):
         raw = fp.read_bytes()
-        evs, end = _parse_bytes_range(raw, 0, fp, cfg)
+        evs, end = _parse_bytes_range(raw, 0, fp, cfg, prefix_errors=prefix_errors, tail_errors=tail_errors)
         files[fp.name] = {"size": end, "sha256": hashlib.sha256(raw[:end]).hexdigest()}
         events.extend(evs)
     events.sort(key=_event_order_key)
-    return events, files
+    return events, files, prefix_errors, tail_errors
 
 
 def _load_snapshot(cfg, rules_id: str, totals: dict, sp):
@@ -998,7 +1021,7 @@ def _load_snapshot(cfg, rules_id: str, totals: dict, sp):
         conn.close()
         return None
     edir = events_dir(cfg)
-    tails, files = [], {}
+    tails, files, prefix_errors, tail_errors = [], {}, [], []
     try:
         names = sorted(fp.name for fp in edir.glob("*.jsonl")) if edir.exists() else []
         if any(n not in names for n in old_files):
@@ -1015,7 +1038,7 @@ def _load_snapshot(cfg, rules_id: str, totals: dict, sp):
                 return None  # 快照点之前的内容被改过 / 文件被截断 / 前缀停在半行上
             h = hashlib.sha256(head)
             if len(raw) > off:
-                evs, end = _parse_bytes_range(raw, off, fp, cfg)
+                evs, end = _parse_bytes_range(raw, off, fp, cfg, prefix_errors=prefix_errors, tail_errors=tail_errors)
                 h.update(raw[off:end])
             else:
                 evs, end = [], off
@@ -1024,7 +1047,7 @@ def _load_snapshot(cfg, rules_id: str, totals: dict, sp):
     except OSError:
         conn.close()
         return None
-    return conn, meta, tails, files
+    return conn, meta, tails, files, prefix_errors, tail_errors
 
 
 def _snapshot_last_key(sp: Path):
@@ -1043,20 +1066,32 @@ def _snapshot_last_key(sp: Path):
             pass
 
 
-def _write_snapshot(cfg, conn, violations, last_key, files, rules_id: str, totals: dict) -> bool:
-    """把当前世界状态连同前缀记录写成单个快照文件（原子替换）。失败只告警：快照是加速缓存，不影响本次物化结果。
+def _atomic_write_bytes(dst: Path, data: bytes, tmp_path: Path):
+    """通过临时文件 + fsync + os.replace 原子落盘（Windows 下遇短暂占用退避重试）。"""
+    with open(tmp_path, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    for i in range(10):
+        try:
+            os.replace(tmp_path, dst)
+            return
+        except PermissionError:
+            if i == 9:
+                raise
+            time.sleep(0.03 * (i + 1))
 
-    并发写快照是安全的：每份快照都与它自己的前缀记录自洽，谁后落盘都能用（覆盖少的那份下次多重放几条）。
-    """
+
+def _write_snapshot(cfg, conn, violations, last_key, files, rules_id: str, totals: dict) -> bool:
+    """把当前世界状态连同前缀记录写成单个快照文件（持 FileLock + 原子轮转与替换）。失败只告警：快照是加速缓存，不影响本次物化结果。"""
     if not _CAN_CLONE_SQLITE or not _kernel_code_id():
         return False
     latest, prev = _snapshot_paths(cfg)
-    snap, tmp = None, latest.with_name("%s.%d.tmp" % (_SNAPSHOT_NAME, os.getpid()))
+    snap = None
+    tmp = latest.with_name("%s.%d.tmp" % (_SNAPSHOT_NAME, os.getpid()))
+    prev_tmp = prev.with_name("%s.%d.tmp" % (_SNAPSHOT_PREV_NAME, os.getpid()))
     try:
         conn.commit()
-        prev_key = _snapshot_last_key(latest) if latest.exists() else None
-        if prev_key is not None and prev_key != last_key:
-            prev.write_bytes(latest.read_bytes())  # 轮转：旧快照让位给「上一份」，供回看上一 tick 的视图使用（最新快照已损坏时不拿它去覆盖）
         snap = sqlite3.connect(":memory:")
         snap.deserialize(conn.serialize())
         snap.execute("CREATE TABLE IF NOT EXISTS _nf_snapshot (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -1067,18 +1102,22 @@ def _write_snapshot(cfg, conn, violations, last_key, files, rules_id: str, total
         }
         snap.execute("INSERT OR REPLACE INTO _nf_snapshot(key, value) VALUES ('meta', ?)", (json.dumps(meta, ensure_ascii=False),))
         snap.commit()
-        with open(tmp, "wb") as f:
-            f.write(snap.serialize())
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, latest)
+        payload = snap.serialize()
+        with FileLock(ledger_dir(cfg) / ".snapshot.lock", timeout=10.0, label="世界状态快照"):
+            prev_key = _snapshot_last_key(latest) if latest.exists() else None
+            if prev_key is not None and prev_key != last_key:
+                # 原子轮转：旧快照通过临时文件 + os.replace 让位给「上一份」，避免并发写截断 snapshot.prev.sqlite3
+                _atomic_write_bytes(prev, latest.read_bytes(), prev_tmp)
+            _atomic_write_bytes(latest, payload, tmp)
         return True
     except (OSError, sqlite3.Error, ValueError) as ex:
         sys.stderr.write("[LEDGER][WARNING] 世界状态快照写入失败（不影响本次结果，下次全量重放）：%s\n" % ex)
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        for t in (tmp, prev_tmp):
+            try:
+                if t.exists():
+                    os.remove(t)
+            except OSError:
+                pass
         return False
     finally:
         if snap is not None:
@@ -1097,7 +1136,7 @@ def _state_at(cfg, up_to_tick, rules):
         snap = _load_snapshot(cfg, rules_id, totals, sp)
         if snap is None:
             continue
-        conn, meta, tails, files = snap
+        conn, meta, tails, files, prefix_errors, tail_errors = snap
         last = meta.get("last_key")
         last_key = (int(last[0]), _event_id_sort_key(str(last[1]))) if last else None
         tails.sort(key=_event_order_key)
@@ -1105,14 +1144,15 @@ def _state_at(cfg, up_to_tick, rules):
         in_order = last_key is None or all(_event_order_key(e) >= last_key for e in tails)
         if in_order and (last_key is None or up_to_tick is None or int(up_to_tick) >= last_key[0]):
             violations = list(meta.get("violations") or [])
+            violations.extend(prefix_errors)
             applied = tails if up_to_tick is None else [e for e in tails if int(e["tick"]) <= int(up_to_tick)]
             for ev in applied:
                 violations.extend(apply_event_to_db(conn, ev, rules))
             conn.commit()
-            if len(applied) == len(tails) and (tails or sp != _snapshot_path(cfg)):
+            if len(applied) == len(tails) and (tails or prefix_errors or sp != _snapshot_path(cfg)):
                 # 已追平账本：把新状态写回快照（用的是上一份、且没有新增时也回写，顺带修好损坏的最新快照）
                 _write_snapshot(cfg, conn, violations, _event_raw_key(applied[-1]) if applied else last, files, rules_id, totals)
-            return conn, violations
+            return conn, violations + tail_errors
         conn.close()
 
     # 全量重放
@@ -1127,7 +1167,8 @@ def _state_at(cfg, up_to_tick, rules):
         except Exception:
             conn, violations = None, []
     if conn is None:
-        events, files = _read_ledger(cfg)
+        events, files, prefix_errors, tail_errors = _read_ledger(cfg)
+        violations.extend(prefix_errors)
         # 要看的 tick 已经覆盖账本里全部事件时，这份状态就是「最新状态」，照样写回快照：
         # 主流水线里每一步都带 up_to_tick（离屏推演 / 雷达按本章 tick，章包 / 契约预演按上一 tick），
         # 只在 up_to_tick=None 时落盘的话，真实流程里快照永远建不起来。
@@ -1140,12 +1181,14 @@ def _state_at(cfg, up_to_tick, rules):
             violations.extend(apply_event_to_db(conn, ev, rules))
         conn.commit()
         last_key = _event_raw_key(events[-1]) if events else None
+        all_violations = violations + tail_errors
         if _CAN_CLONE_SQLITE:
-            _MATER_CACHE[key] = (conn.serialize(), list(violations))
+            _MATER_CACHE[key] = (conn.serialize(), list(all_violations))
             while len(_MATER_CACHE) > _MATER_CACHE_LIMIT:
                 _MATER_CACHE.pop(next(iter(_MATER_CACHE)))
         if is_latest:
             _write_snapshot(cfg, conn, violations, last_key, files, rules_id, totals)
+        return conn, all_violations
     return conn, violations
 
 

@@ -204,6 +204,100 @@ def _truncate_prose(data: dict) -> dict:
     return preview
 
 
+def _compact_dashboard_summary(st: dict, html_file: str = "") -> dict:
+    """精简版看板摘要（供 open_workshop_dashboard 的 structuredContent 返回，避免整本千章级状态灌入模型上下文）。
+
+    完整状态仍由 visibility=["app"] 的 get_workshop_state 0-Token 供给前端看板；
+    此处仅保留项目/进度/Token 摘要与 v2 四雷达精简概览（每项最多 3 条样本，向后兼容既有测试契约）。
+    """
+    b = st.get("book") or {}
+    r = st.get("active_run") or {}
+    t = st.get("tokens") or {}
+    v2 = st.get("v2") or {}
+    pacing = v2.get("pacing") or {}
+    fr = v2.get("foreshadow_radar") or {}
+    em = v2.get("epistemic_matrix") or {}
+    dag = v2.get("event_dag") or {}
+
+    return {
+        "summary_only": True,
+        "schema_version": st.get("schema_version", 1),
+        "demo_mode": bool(st.get("demo_mode", False)),
+        "project_root": st.get("project_root", ""),
+        "server_url": st.get("server_url", ""),
+        "html_file": html_file,
+        "book": {
+            "title": b.get("title", ""),
+            "volume_count": b.get("volume_count", 0),
+            "planned_chapters": b.get("planned_chapters", 0),
+            "completed_chapters": b.get("completed_chapters", 0),
+            "overall_progress_pct": b.get("overall_progress_pct", 0),
+            "total_chars": b.get("total_chars", 0),
+        },
+        "active_run": {
+            "workflow": r.get("workflow", "idle"),
+            "workflow_label": r.get("workflow_label", ""),
+            "status": r.get("status", "idle"),
+            "volume": r.get("volume", 1),
+            "chapter": r.get("chapter", 0),
+            "current_phase": r.get("current_phase", ""),
+            "run_completed": r.get("run_completed", 0),
+            "run_total": r.get("run_total", 0),
+            "run_progress_pct": r.get("run_progress_pct", 0),
+        },
+        "tokens": {
+            "accounting_mode": t.get("accounting_mode", "estimated"),
+            "run_total": t.get("run_total", 0),
+            "cumulative_total": t.get("cumulative_total", 0),
+            "cumulative_cache_read": t.get("cumulative_cache_read", 0),
+            "prompt_cache_hit_pct": t.get("prompt_cache_hit_pct", 0),
+            "savings_pct": t.get("savings_pct", 0),
+            "zero_token_ops": t.get("zero_token_ops", 0),
+        },
+        "v2": {
+            "world": v2.get("world") or {},
+            "pacing": {
+                "status": pacing.get("status", "NO_DATA"),
+                "actual_tension": pacing.get("actual_tension", 0),
+                "target_tension": pacing.get("target_tension", 0),
+            },
+            "foreshadow_radar": {
+                "open_count": fr.get("open_count", 0),
+                "critical_count": fr.get("critical_count", 0),
+                "echo_needed_count": fr.get("echo_needed_count", 0),
+                "items": [
+                    {"id": it.get("id"), "state": it.get("state"), "heat": it.get("heat")}
+                    for it in (fr.get("items") or [])[:3]
+                ],
+            },
+            "epistemic_matrix": {
+                "total_facts": em.get("total_facts", 0),
+                "asymmetry_cells": em.get("asymmetry_cells", 0),
+                "irony_facts": em.get("irony_facts", 0),
+                "facts": [
+                    {"id": fc.get("id"), "dramatic_irony": fc.get("dramatic_irony", False)}
+                    for fc in (em.get("facts") or [])[:3]
+                ],
+            },
+            "event_dag": {
+                "total_events": dag.get("total_events", 0),
+                "total_chapters": dag.get("total_chapters", 0),
+                "nodes": [
+                    {
+                        "id": nd.get("id"),
+                        "type": nd.get("type"),
+                        "volume": nd.get("volume"),
+                        "chapter": nd.get("chapter"),
+                        "safe_count": nd.get("safe_count", 0),
+                    }
+                    for nd in (dag.get("nodes") or [])[:3]
+                ],
+                "edges": list((dag.get("edges") or [])[:3]),
+            },
+        },
+    }
+
+
 def _handle_request(req: dict):
     method = req.get("method", "")
     rid = req.get("id")
@@ -263,7 +357,7 @@ def _handle_request(req: dict):
                 "id": rid,
                 "result": {
                     "content": [{"type": "text", "text": _summary_text(st, html_file)}],
-                    "structuredContent": st,
+                    "structuredContent": _compact_dashboard_summary(st, html_file),
                 },
             }
         if name == "get_workshop_state":

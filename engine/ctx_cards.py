@@ -12,6 +12,23 @@ from ctx_voice import events, load_stages, resolve, stage_text
 
 VERBS = ("埋设", "埋下", "加强", "回收", "使用", "兑现", "落点", "首现", "埋", "收", "用")
 
+TRAJECTORY_MAX_CHARS = 240
+TRAJECTORY_KEEP_RECENT = 5
+
+
+def _compact_trajectory(text, max_chars=TRAJECTORY_MAX_CHARS, keep_recent=TRAJECTORY_KEEP_RECENT):
+    """附录 A 人物轨迹超过 max_chars 字时，保留首现节点 + 最近 keep_recent 个节点（中间用 … 省略）。"""
+    s = str(text or "").strip()
+    if len(s) <= max_chars:
+        return s, False
+    for sep in ("→", "；", ";", "。"):
+        nodes = [x.strip() for x in s.split(sep) if x.strip()]
+        if len(nodes) > keep_recent + 1:
+            return sep.join([nodes[0], "…"] + nodes[-keep_recent:]), True
+    head_len = max(30, max_chars // 4)
+    tail_len = max(60, max_chars - head_len - 1)
+    return s[:head_len].rstrip() + "…" + s[-tail_len:].lstrip(), True
+
 
 def frags(ch, cid, prefixes="SCRU"):
     out = []
@@ -217,7 +234,14 @@ class Ctx:
                 num_to_cn(v), row[5] if len(row) > 5 else "附录 A", row[1], row[2]))
             if row[3] and not compact:
                 t, cut = self.upto(row[3], k)
-                L.append("- **轨迹**%s：%s" % ("〔截至本章；晚于本章的分句已略〕" if cut else "", t or "本章之前无记录"))
+                t, trimmed = _compact_trajectory(t)
+                notes = []
+                if cut:
+                    notes.append("截至本章；晚于本章的分句已略")
+                if trimmed:
+                    notes.append("中段已略，留首现与近5节点")
+                tag = ("〔%s〕" % "；".join(notes)) if notes else ""
+                L.append("- **轨迹**%s：%s" % (tag, t or "本章之前无记录"))
             if row[4]:
                 t, cut = self.upto(row[4], k)
                 lab = "〔卷级口径；晚于本章的分句已略〕" if cut else "〔卷级口径〕"
@@ -258,16 +282,22 @@ class Ctx:
         if p["addr"] is not None:
             a = p["addr"]
             others, filtered = a[3] if len(a) > 3 else "—", False
-            if p["is_protagonist"] and len(present) > 1 and others:
-                ents = [
-                    e for e in re.split(r"[；;]", others)
-                    if any(
-                        name in e for q in present if q is not p
-                        for name in [q["display"]] + [x for x in q["keys"] if len(x) >= 2][:3]
-                    )
-                ]
-                if ents:
-                    others, filtered = "；".join(ents), True
+            if others and others.strip("—- "):
+                parts = [e.strip() for e in re.split(r"[；;]", others) if e.strip()]
+                if len(present) > 1:
+                    ents = [
+                        e for e in parts
+                        if any(
+                            name in e for q in present if q is not p
+                            for name in [q["display"]] + [x for x in q["keys"] if len(x) >= 2][:3]
+                        )
+                    ]
+                    if ents:
+                        others, filtered = "；".join(ents), True
+                    elif not p["is_protagonist"] and len(parts) > 1:
+                        others, filtered = "—（表列他人本章均不在场，已略）", True
+                elif not p["is_protagonist"] and len(parts) > 1:
+                    others, filtered = "—（表列他人本章均不在场，已略）", True
             L.append("- **称谓**（手册表一%s）：自称「%s」｜称%s：%s｜称其他人：%s" % (
                 "，只列本章在场者" if filtered else "",
                 resolve(a[1] if len(a) > 1 else "—", self.V, k),

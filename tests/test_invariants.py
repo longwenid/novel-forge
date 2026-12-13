@@ -1027,6 +1027,348 @@ def test_webnovel_qidian_tomato_gates():
         assert not r6["ok"] and any("章首慢热开篇" in e for e in r6["errors"]), r6["errors"]
 
 
+def test_gate_nonzero_exit_contracts():
+    """回归测试：5 支核心漂移门禁脚本在检出阻塞缺陷时必须返回非零退出码（exit 2）。"""
+    def _run(cmd):
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return r.returncode, r.stdout.decode("utf-8", "replace")
+
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="门禁契约", protagonist="林舟", volumes=2, acts=1, chapters_per_act=2)
+        root = Path(root)
+
+        # 1. check_series: --snapshot 后篡改权威总纲，--verify 必须返回 exit 2
+        rc_s0, out_s0 = _run([sys.executable, "-X", "utf8", str(ENGINE_DIR / "check_series.py"), "--project", str(root), "--snapshot"])
+        assert rc_s0 == 0, out_s0
+        master = root / "docs" / "总纲.md"
+        master.write_text(master.read_text(encoding="utf-8") + "\n篡改行\n", encoding="utf-8")
+        rc_sv, out_sv = _run([sys.executable, "-X", "utf8", str(ENGINE_DIR / "check_series.py"), "--project", str(root), "--verify"])
+        assert rc_sv == 2, f"check_series --verify 检出篡改应返回 exit 2，实际 {rc_sv}: {out_sv}"
+
+        # 2. check_prose_continuity: 缺章 / 重复章 / 守卫违规必须返回 exit 2
+        ol1 = root / "outlines" / "第一卷细纲.md"
+        ol1.write_text(
+            "# 第一卷细纲\n\n"
+            "### 第 1 章《启程》\n- **时间地点**：2025-05-01｜港口\n- **在场人物**：林舟\n"
+            "- **剧情**：测试。\n- **线索**：（线：甲）S1埋\n- **人物状态**：正常\n- **章末钩子**：风起了。\n\n"
+            "### 第 2 章《归航》\n- **时间地点**：2025-05-02｜港口\n- **在场人物**：林舟\n"
+            "- **剧情**：测试。\n- **线索**：（线：甲）S1收\n- **人物状态**：正常\n- **章末钩子**：潮退了。\n",
+            encoding="utf-8",
+        )
+        pdir1 = root / "prose" / "第一卷"
+        (pdir1 / "第001章_启程.md").write_text("# 第 1 章 启程\n\n林舟道：“出发。”\n\n风起了。\n", encoding="utf-8")
+        # 缺 ch2 -> MISSING 应触发 exit 2
+        rc_cp, out_cp = _run([
+            sys.executable, "-X", "utf8", str(ENGINE_DIR / "check_prose_continuity.py"),
+            "--project", str(root), "--volume", "1", "--from", "1", "--to", "2", "--json",
+        ])
+        assert rc_cp == 2, f"check_prose_continuity 缺章应返回 exit 2，实际 {rc_cp}: {out_cp}"
+
+        # 3. finalize_volume: assemble 成功但 check_fidelity 失败时必须返回非零
+        arch1 = root / "work" / "vol1" / "arch" / "卷一架构.md"
+        arch1.parent.mkdir(parents=True, exist_ok=True)
+        arch1.write_text(
+            "# 第一卷架构\n\n## 二 章位表\n\n"
+            "| 章 | 章名 | 日期 | 地点 | 在场人物 | 事件 | 线索 | 章末钩子 | 标记 |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+            "| 1 | 启程 | 2025-05-01 | 港口 | 林舟 | 出海 | S1埋 | 严格规定的原钩子。 | — |\n",
+            encoding="utf-8",
+        )
+        act1 = root / "work" / "vol1" / "parts" / "act1.md"
+        act1.parent.mkdir(parents=True, exist_ok=True)
+        act1.write_text(
+            "# 第1幕「起」逐章细纲（第 1—1 章）\n\n### 第 1 章《启程》\n\n"
+            "- **时间地点**：2025-05-01｜港口\n- **在场人物**：林舟\n- **剧情**：出海。\n"
+            "- **线索**：（线：甲）S1埋\n- **人物状态**：正常\n- **章末钩子**：完全偏离的假钩子。\n\n## 撰写备注\n\n无\n",
+            encoding="utf-8",
+        )
+        rc_fv, out_fv = _run([sys.executable, "-X", "utf8", str(ENGINE_DIR / "finalize_volume.py"), "--project", str(root), "--volume", "1", "--json"])
+        fv_data = json.loads(out_fv)
+        assert rc_fv != 0 and fv_data["ok"] is False, f"finalize_volume fidelity 失败应返回非零，实际 {rc_fv}: {out_fv}"
+
+        # 4. check_book_scale: 跨卷日期倒流必须返回 exit 2
+        ol2 = root / "outlines" / "第二卷细纲.md"
+        ol2.write_text(
+            "# 第二卷细纲\n\n"
+            "### 第 1 章《倒流》\n- **时间地点**：2024-01-01｜北境\n- **在场人物**：林舟\n"
+            "- **剧情**：测试。\n- **线索**：（线：甲）S2埋\n- **人物状态**：正常\n- **章末钩子**：雪落了。\n",
+            encoding="utf-8",
+        )
+        rc_bs, out_bs = _run([sys.executable, "-X", "utf8", str(ENGINE_DIR / "check_book_scale.py"), "--project", str(root), "--volumes", "1-2"])
+        assert rc_bs == 2, f"check_book_scale 跨卷日期倒流应返回 exit 2，实际 {rc_bs}: {out_bs}"
+
+        # 5. check_arch_series: 缺失关键分节/架构漂移必须返回 exit 2
+        arch2 = root / "work" / "vol2" / "arch" / "卷二架构.md"
+        arch2.parent.mkdir(parents=True, exist_ok=True)
+        arch2.write_text("# 第二卷架构\n\n## 二 章位表\n\n| 章 | 章名 | 日期 | 地点 | 在场人物 | 事件 | 线索 | 章末钩子 | 标记 |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 1 | 倒流 | 2024-01-01 | 北境 | 林舟 | 测试 | — | 雪落了。 | — |\n", encoding="utf-8")
+        rc_as, out_as = _run([sys.executable, "-X", "utf8", str(ENGINE_DIR / "check_arch_series.py"), "--project", str(root), "--volumes", "1-2"])
+        assert rc_as == 2, f"check_arch_series 存在漂移项应返回 exit 2，实际 {rc_as}: {out_as}"
+
+
+def test_chapter_status_sha256_invalidation_and_lane_routing():
+    """回归测试：改稿后 is_chapter_completed 哈希失效、apply_fixes 自动失效章状态、伏笔逾期路由到 Lane S。"""
+    import prose_guards
+    import narrative_telemetry as nt
+
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="状态失效", protagonist="林舟", volumes=1, acts=1, chapters_per_act=2)
+        root = Path(root)
+        cfg = config_loader.load_config(str(root))
+        ch1 = root / "prose" / "第一卷" / "第001章_启程.md"
+        ch1.parent.mkdir(parents=True, exist_ok=True)
+        ch1.write_text("# 第 1 章 启程\n\n林舟推开木门，说道：“走吧。”\n", encoding="utf-8")
+
+        prose_guards.save_chapter_status(cfg, 1, 1, "reviewed", True, 2400, ch1)
+        assert prose_guards.is_chapter_completed(cfg, 1, 1, ch1, require_review=True)
+
+        # 外部改稿（哪怕内容字节长度相近）必须导致 is_chapter_completed 立即返回 False
+        ch1.write_text("# 第 1 章 启程\n\n林舟推开铁门，说道：“走吧。”\n", encoding="utf-8")
+        assert not prose_guards.is_chapter_completed(cfg, 1, 1, ch1, require_review=True)
+
+        # 重新标为 reviewed 后，经 apply_fixes --apply 修改正文必须自动失效章状态
+        prose_guards.save_chapter_status(cfg, 1, 1, "reviewed", True, 2400, ch1)
+        assert prose_guards.is_chapter_completed(cfg, 1, 1, ch1, require_review=True)
+        fix_py = root / "work" / "edit_ch1.py"
+        fix_py.parent.mkdir(parents=True, exist_ok=True)
+        fix_py.write_text('GL = [("prose/第一卷/第001章_启程.md", "铁门", "石门")]\n', encoding="utf-8")
+        r_af = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "apply_fixes.py"), str(fix_py), "--project", str(root), "--apply", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        assert r_af.returncode == 0, r_af.stdout.decode("utf-8", "replace")
+        af_payload = json.loads(r_af.stdout.decode("utf-8"))
+        assert af_payload.get("applied") is True and af_payload.get("invalidated_chapters"), af_payload
+        assert not prose_guards.is_chapter_completed(cfg, 1, 1, ch1, require_review=True)
+
+        # 伏笔雷达输出 state="CRITICAL_OVERDUE"（weight>=1.5）必须路由至 Lane S
+        lane = nt.route_chapter_lane(
+            cfg, 1, 1,
+            pacing_directives=[],
+            clue_alerts=[{"id": "C1", "state": "CRITICAL_OVERDUE", "weight": 2.0}],
+        )
+        assert lane["lane"] == "S", lane
+
+
+def test_platform_sync_sort_dedup_and_clean_export():
+    """回归测试：platform_sync 按整型章号跨位数排序、去重冲突副本、剥离 END_STATE/HTML 注释/Markdown。"""
+    import platform_sync as ps
+
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="导出校验", protagonist="林舟", volumes=1, acts=1, chapters_per_act=5)
+        root = Path(root)
+        cfg = config_loader.load_config(str(root))
+        pdir = root / "prose" / "第一卷"
+        pdir.mkdir(parents=True, exist_ok=True)
+
+        (pdir / "第99章_九九.md").write_text(
+            "# 第 99 章 九九\n\n林舟道：“**九十九章**到了。”<!-- 行内批注 -->\n\n"
+            "<!--\n多行注释\n必须剥离\n-->\n\n===END_STATE===\n状态：已到港口。\n",
+            encoding="utf-8",
+        )
+        # 冲突副本应被去重，不导出为重复章
+        (pdir / "第99章_九九_1.md").write_text("# 第 99 章 九九\n\n旧冲突副本。\n", encoding="utf-8")
+        (pdir / "第100章_一百.md").write_text("# 第 100 章 一百\n\n第一百章正文。\n", encoding="utf-8")
+        (pdir / "第1000章_一千.md").write_text("# 第 1000 章 一千\n\n第一千章正文。\n", encoding="utf-8")
+
+        res = ps.sync_export(cfg)
+        assert res["ok"] and res["chapters"] == 3, res
+        full_txt = (root / res["full_txt"]).read_text(encoding="utf-8")
+        idx_99 = full_txt.find("第 99 章")
+        idx_100 = full_txt.find("第 100 章")
+        idx_1000 = full_txt.find("第 1000 章")
+        assert 0 <= idx_99 < idx_100 < idx_1000, f"跨位数章号排序错误：{idx_99}, {idx_100}, {idx_1000}"
+        assert "END_STATE" not in full_txt and "已到港口" not in full_txt
+        assert "<!--" not in full_txt and "行内批注" not in full_txt and "多行注释" not in full_txt
+        assert "**九十九章**" not in full_txt and "九十九章" in full_txt
+
+
+def test_workshop_mcp_payload_cap_and_prose_integrity_gates():
+    """回归测试：workshop_mcp 返回精简摘要防膨胀 + safe_chapters 已移除 + check_prose 完整性硬门与误杀修复。"""
+    import check_prose
+    import world_kernel as wk
+    import workshop_telemetry as wt
+    sys.path.insert(0, str(PLUGIN_ROOT / "mcp"))
+    import workshop_mcp as wmcp
+
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="工坊门禁", protagonist="林舟", volumes=1, acts=1, chapters_per_act=5)
+        root = Path(root)
+        cfg = config_loader.load_config(str(root))
+        wk.init_world_ledger(cfg)
+        wk.append_events(cfg, [
+            {"tick": 1, "volume": 1, "chapter": 1, "type": "ENTITY_UPSERT", "actor": "林舟", "payload": {"id": "林舟", "name": "林舟"}},
+        ])
+        # 1. MCP open_workshop_dashboard 返回体积受控（summary_only=True，不含全量 safe_chapters 展开）
+        resp = wmcp._handle_request({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {"name": "open_workshop_dashboard", "arguments": {"project": str(root)}},
+        })
+        sc = resp["result"]["structuredContent"]
+        sc_bytes = len(json.dumps(sc, ensure_ascii=False).encode("utf-8"))
+        assert sc.get("summary_only") is True and sc_bytes <= 8192, f"MCP structuredContent 过大或未精简：{sc_bytes}B"
+        _, full_st = wt.read_live_state(str(root))
+        for node in (full_st.get("event_dag") or {}).get("nodes") or []:
+            assert "safe_chapters" not in node and isinstance(node.get("safe_count"), int), node
+
+        # 2. check_prose 完整性硬门：截断句 / 草稿占位符 / 行内与跨行 HTML 注释 + 短强调引号不误杀
+        fp = root / "prose" / "第一卷" / "第001章_完整.md"
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        good_para = "林舟推开铁门，沉声道：“今晚潮水涨得比昨日更快，所有船只一律不准离港。”"
+        base = "\n\n".join([good_para] * 60)
+
+        # 2a. 截断无终结标点 -> 阻塞
+        fp.write_text("# 第 1 章 完整\n\n" + base + "\n\n他猛地推开门，只见黑暗中", encoding="utf-8")
+        r_trunc = check_prose.check_file(fp, [], "", cfg, 2000, 8000)
+        assert not r_trunc["ok"] and any("截断" in e or "标点" in e for e in r_trunc["errors"]), r_trunc["errors"]
+
+        # 2b. 草稿占位符 -> 阻塞
+        fp.write_text("# 第 1 章 完整\n\n" + base + "\n\n【此处补充】他转身离去。\n", encoding="utf-8")
+        r_todo = check_prose.check_file(fp, [], "", cfg, 2000, 8000)
+        assert not r_todo["ok"] and any("占位符" in e or "草稿" in e or "元话语" in e for e in r_todo["errors"]), r_todo["errors"]
+
+        # 2c. 行内 HTML 注释 -> 阻塞
+        fp.write_text("# 第 1 章 完整\n\n" + base + "\n\n他走出房门。<!-- 需核对时间 -->\n", encoding="utf-8")
+        r_html = check_prose.check_file(fp, [], "", cfg, 2000, 8000)
+        assert not r_html["ok"] and any("注释" in e or "HTML" in e for e in r_html["errors"]), r_html["errors"]
+
+        # 2d. 行内短强调引号（<=6字无句读）不应被误杀为对话粘连
+        fp.write_text(
+            "# 第 1 章 完整\n\n他想起“归元诀”，摸出“青云”令，冷笑所谓的“正道”。\n\n" + base + "\n\n灯灭了。\n",
+            encoding="utf-8",
+        )
+        r_emph = check_prose.check_file(fp, [], "", cfg, 2000, 8000)
+        assert r_emph["ok"], r_emph["errors"]
+
+
+def test_p2_polish_and_e2e_drill():
+    """综合回归与端到端演练：living_artifacts JS 重放对齐、narrative_compiler Top-N 上限、
+    ctx_cards 轨迹压缩、ctx.py 静态前缀置顶、check_prose、world_kernel、publish_release --txt-indent、
+    manuscript_qc 平台纯汉数口径与 platform_sync 联跑。"""
+    import check_prose
+    import ctx_cards
+    import living_artifacts as la
+    import manuscript_qc as mqc
+    import narrative_compiler as nc
+    import platform_sync as ps
+    import prose_guards
+    import world_kernel as wk
+
+    with tempfile.TemporaryDirectory() as td:
+        root, _, _ = init_project.init_project(td, title="雾港长歌", protagonist="林舟", volumes=1, acts=1, chapters_per_act=2)
+        root = Path(root)
+        cfg = config_loader.load_config(str(root))
+
+        # 1. 构造细纲并运行 ctx.py chapter，验证静态块（§6–§9）置顶于动态块（§1–§5）之前以激活 Prefix Cache
+        ol = root / "outlines" / "第一卷细纲.md"
+        ol.write_text(
+            "# 第一卷细纲\n\n"
+            "### 第 1 章《启锚》\n- **时间地点**：2025-01-01｜港口\n- **在场人物**：林舟\n"
+            "- **剧情**：林舟在港口启锚出海。\n- **线索**：（线：甲）S1埋\n- **人物状态**：正常\n- **章末钩子**：雾钟响了。\n\n"
+            "### 第 2 章《入雾》\n- **时间地点**：2025-01-02｜外海\n- **在场人物**：林舟\n"
+            "- **剧情**：林舟驶入外海迷雾。\n- **线索**：（线：甲）S1收\n- **人物状态**：警觉\n- **章末钩子**：礁石浮出水面。\n",
+            encoding="utf-8",
+        )
+        r_pack = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ENGINE_DIR / "ctx.py"), "--project", str(root), "chapter", "--volume", "1", "--chapter", "1"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        assert r_pack.returncode == 0, r_pack.stdout.decode("utf-8", "replace")
+        pack_txt = (root / "work" / "vol1" / "ctx" / "ch001.md").read_text(encoding="utf-8")
+        pos_static = pack_txt.find("## 6 文风·恒载核心")
+        pos_dynamic = pack_txt.find("## 1 本章细纲")
+        assert 0 <= pos_static < pos_dynamic, f"章包静态块应置顶于动态块之前：{pos_static} vs {pos_dynamic}"
+
+        # 2. ctx_cards 轨迹压缩 (>240 字保留首现 + … + 最近 5 节点)
+        long_traj = " → ".join(f"ch{i:02d}在港口完成第{i}次巡检与交接记录" for i in range(1, 20))
+        assert len(long_traj) > 240
+        comp_traj, was_compacted = ctx_cards._compact_trajectory(long_traj)
+        assert was_compacted is True and "ch01" in comp_traj and "…" in comp_traj and "ch19" in comp_traj and len(comp_traj) < len(long_traj), comp_traj
+
+        # 3. world_kernel + narrative_compiler Top-N 上限 + living_artifacts JS 重放器对齐
+        wk.init_world_ledger(cfg)
+        bulk_events = [
+            {
+                "tick": 1, "volume": 1, "chapter": 1, "type": "ENTITY_UPSERT", "actor": "林舟",
+                "payload": {
+                    "id": "林舟", "name": "林舟", "location": "港口", "power_tier": 1,
+                    "resources": {f"资源{i:02d}": i * 10 for i in range(1, 18)},
+                    "injuries": [{"label": f"伤势{i:02d}"} for i in range(1, 13)],
+                },
+            },
+            # 无前置 ENTITY_UPSERT 直接触发的实体事件（检验 JS ensureEntity 对齐）
+            {"tick": 1, "volume": 1, "chapter": 1, "type": "ENTITY_MOVE", "actor": "陈默", "payload": {"to": "外海"}},
+            {"tick": 1, "volume": 1, "chapter": 1, "type": "RESOURCE_DELTA", "actor": "林舟", "payload": {"resource": "资源01", "delta": 5}},
+            {"tick": 1, "volume": 1, "chapter": 1, "type": "STATE_SET", "actor": "林舟", "payload": {"key": "警惕", "value": "高"}},
+            {"tick": 1, "volume": 1, "chapter": 1, "type": "OFFSCREEN_TICK", "actor": "黑帆会", "payload": {"public_rumor": "外海起雾"}},
+        ]
+        for i in range(1, 20):
+            bulk_events.append({
+                "tick": 1, "volume": 1, "chapter": 1, "type": "ITEM_UPSERT", "actor": "林舟",
+                "target": f"道具{i:02d}", "payload": {"id": f"道具{i:02d}", "name": f"道具{i:02d}", "owner": "林舟"},
+            })
+        for i in range(1, 14):
+            bulk_events.append({
+                "tick": 1, "volume": 1, "chapter": 1, "type": "FACT_ASSERT", "target": f"F{i:02d}",
+                "payload": {"fact_id": f"F{i:02d}", "summary": f"真相{i:02d}", "truth_value": "真", "reader_knows": True},
+            })
+            bulk_events.append({
+                "tick": 1, "volume": 1, "chapter": 1, "type": "BELIEF_SET", "actor": "林舟", "target": f"F{i:02d}",
+                "payload": {"fact_id": f"F{i:02d}", "state": "BELIEVES_FALSE", "believed_value": f"误判{i:02d}"},
+            })
+        wk.append_events(cfg, bulk_events)
+
+        lc = nc.compile_light_cone(cfg, 1, 2, pov="林舟", present_actors=["林舟"])
+        lc_md = lc["markdown"]
+        assert "…(+4 项)" in lc_md or "…(+" in lc_md, f"compile_light_cone 缺少 Top-N 截断提示：{lc_md[:500]}"
+        assert "道具19" not in lc_md and "伤势12" not in lc_md and "误判13" not in lc_md, "超出 Top-N 上限的条目未截断"
+
+        wiki_res = la.build_antispoiler_wiki(cfg)
+        wiki_p = Path(wiki_res.get("html") or wiki_res.get("path") or wiki_res.get("output"))
+        if not wiki_p.is_absolute():
+            wiki_p = root / wiki_p
+        wiki_html = wiki_p.read_text(encoding="utf-8")
+        for token in ("ensureEntity", "RESOURCE_DELTA", "STATE_SET", "OFFSCREEN_TICK", "isReaderKnownState"):
+            assert token in wiki_html, f"living_artifacts JS 重放器缺少 {token} 对齐逻辑"
+
+        # 4. 正文写入 -> check_prose -> manuscript_qc 平台纯汉数口径
+        pdir = root / "prose" / "第一卷"
+        pdir.mkdir(parents=True, exist_ok=True)
+        ch1 = pdir / "第001章_启锚.md"
+        ch2 = pdir / "第002章_入雾.md"
+        para1 = "海风卷起缆绳，林舟沉声道：“今晚雾重，全船收帆慢行，盯紧航标灯！”"
+        ch1.write_text("# 第 1 章 启锚\n\n" + "\n\n".join([para1] * 65) + "\n\n雾钟响了。\n", encoding="utf-8")
+        ch2.write_text("# 第 2 章 入雾\n\n" + "\n\n".join([para1] * 65) + "\n\n礁石浮出水面。\n", encoding="utf-8")
+        assert check_prose.check_file(ch1, [], "雾钟响了。", cfg, 2000, 8000)["ok"]
+        assert check_prose.check_file(ch2, [], "礁石浮出水面。", cfg, 2000, 8000)["ok"]
+
+        # 平台纯汉数口径：标点不计入，应严格小于含标点字数
+        sample = "林舟道：“风来了！”——他转身。"
+        assert mqc._platform_cjk_alnum_count(sample) == 9, mqc._platform_cjk_alnum_count(sample)
+        assert mqc._platform_cjk_alnum_count(sample) < mqc._cjk_char_count([sample])
+
+        # 5. publish_release --txt-indent 端到端发布 + platform_sync 导出
+        prose_guards.save_chapter_status(cfg, 1, 1, "reviewed", True, 2200, ch1)
+        prose_guards.save_chapter_status(cfg, 1, 2, "reviewed", True, 2200, ch2)
+        r_pub = subprocess.run(
+            [
+                sys.executable, "-X", "utf8", str(ENGINE_DIR / "publish_release.py"),
+                "--project", str(root), "--volumes", "1", "--skip-deep-qc", "--txt-indent", "--version", "v1.0.1", "--json",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        assert r_pub.returncode == 0, r_pub.stdout.decode("utf-8", "replace")
+        pub = json.loads(r_pub.stdout.decode("utf-8"))
+        assert pub["published"] is True, pub
+        txt_out = (root / pub["txt"]).read_text(encoding="utf-8")
+        assert "\n\u3000\u3000海风卷起缆绳" in txt_out, "开启 --txt-indent 后正文段首应有两全角空格缩进"
+        assert "\u3000\u3000第 1 章" not in txt_out, "章节标题行不应被添加段首缩进"
+
+        sync_res = ps.sync_export(cfg)
+        assert sync_res["ok"] and sync_res["chapters"] == 2, sync_res
+
+
 def main():
     tests = [
         test_python_compile,
@@ -1044,6 +1386,11 @@ def main():
         test_workflow_ast_hygiene_and_mcp_handshake,
         test_e2e_discovered_regressions,
         test_webnovel_qidian_tomato_gates,
+        test_gate_nonzero_exit_contracts,
+        test_chapter_status_sha256_invalidation_and_lane_routing,
+        test_platform_sync_sort_dedup_and_clean_export,
+        test_workshop_mcp_payload_cap_and_prose_integrity_gates,
+        test_p2_polish_and_e2e_drill,
     ]
     for fn in tests:
         fn()

@@ -13,7 +13,9 @@ import subprocess
 from pathlib import Path
 
 from config_loader import cn_to_num, num_to_cn
+import ctx_prose_review
 import manuscript_qc as mqc
+import publish_release
 
 
 CH_LINE_RE = re.compile(
@@ -78,12 +80,13 @@ def _find_identical(vdir: Path, base: str, content: str):
     return None
 
 
-def _export_clean_text(raw: str) -> str:
-    """prose .md → 分章 TXT 正文：剥掉首行 Markdown 标题符，统一换行，结尾补一个换行。"""
-    lines = raw.replace("\r\n", "\n").strip().split("\n")
-    if lines and lines[0].startswith("#"):
-        lines[0] = re.sub(r"^#+\s*", "", lines[0]).strip()
-    return "\n".join(lines).strip() + "\n"
+def _export_clean_text(raw: str, ch_num: int = 0, fallback_title: str = "") -> str:
+    """prose .md → 分章 TXT 正文：复用 publish_release 清洗逻辑，彻底剥离 END_STATE、HTML 注释与行内 Markdown。"""
+    title, paras, _ = publish_release._clean_chapter_for_release(raw, ch_num, fallback_title)
+    no_comments = re.sub(r"<!--.*?-->", "", raw.replace("\r\n", "\n"), flags=re.S)
+    has_heading = any(ln.strip().startswith("# ") for ln in no_comments.split("\n"))
+    parts = ([title] if (has_heading or ch_num > 0 or fallback_title) else []) + paras
+    return "\n\n".join(parts).strip() + "\n"
 
 
 def import_prose(cfg, source: str, calibrate_length: bool = False) -> dict:
@@ -207,12 +210,13 @@ def sync_export(cfg, out_dir: str = None, full_name: str = None) -> dict:
         pdir = cfg.prose_dir(v)
         if not pdir.exists():
             continue
-        md_files = sorted(pdir.glob("第*章*.md"))
-        if not md_files:
+        scanned = ctx_prose_review.scan_prose_dir(pdir)
+        if not scanned:
             continue
         vol_chs = []
-        for f in md_files:
-            clean = _export_clean_text(f.read_text(encoding="utf-8", errors="replace"))
+        for ch_num in sorted(scanned.keys()):
+            f = scanned[ch_num]
+            clean = _export_clean_text(f.read_text(encoding="utf-8", errors="replace"), ch_num=ch_num)
             (ch_dir / (f.stem + ".txt")).write_text(clean, encoding="utf-8", newline="\n")
             vol_chs.append(clean.strip())
             total_chs += 1

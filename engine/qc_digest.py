@@ -145,7 +145,11 @@ def parse_report(path):
 
 
 def digest_one(name, lines, records):
-    row_recs = [r for r in records if r.get("kind") == "row"]
+    row_recs = [
+        r for r in records
+        if r.get("kind") == "row"
+        and not any(tag in r["fields"].get("核实", "") for tag in REJECT_TAGS)
+    ]
     sec_recs = [r for r in records if r.get("kind") == "section"]
     legacy_recs = [r for r in records if r.get("kind") is None]
     buckets = {"致命": [], "严重": [], "一般": [], "建议": [], "未标注": []}
@@ -190,7 +194,7 @@ def digest_one(name, lines, records):
                 r["id"], cut(r["title"], 60), cut(str(loc), 70),
                 cut(str(f.get("修订建议", "未标")), 150), r["start"], r["end"]))
         out.append("")
-    sevmap = {r["id"]: severity(r["fields"].get("严重度", "")) for r in records if r.get("kind") != "section"}
+    sevmap = {r["id"]: severity(r["fields"].get("严重度", "")) for r in legacy_recs + row_recs}
     return "\n".join(out), counts, sevmap
 
 

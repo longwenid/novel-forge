@@ -1745,10 +1745,12 @@ class WorkshopUI {
         };
         app.ontoolresult = (result) => {
           const sc = result && result.structuredContent;
-          if (sc && sc.book) {
-            if (sc.project_root && !sc.demo_mode) this.mcpProject = sc.project_root;
+          if (sc && sc.project_root && !sc.demo_mode) this.mcpProject = sc.project_root;
+          if (sc && sc.book && !sc.summary_only) {
             this.setTransport('MCP 实时同步');
             this.applyState(sc);
+          } else if (sc && sc.summary_only) {
+            this._pollMcpState();
           }
         };
         app.onhostcontextchanged = (ctx) => {
@@ -2414,10 +2416,26 @@ class WorkshopUI {
       return;
     }
     this.dagAffectedChKeys = new Set((found.affected_chapters || []).map((x) => `v${x.volume}-c${x.chapter}`));
-    this.dagSafeChKeys = new Set((found.safe_chapters || []).map((x) => `v${x.volume}-c${x.chapter}`));
     const affVols = Array.from(new Set((found.affected_chapters || []).map((x) => x.volume)));
-    const safeVols = Array.from(new Set((found.safe_chapters || []).map((x) => x.volume))).filter((v) => !affVols.includes(v));
-    if (this.stage) this.stage.setDagHighlight(affVols, safeVols);
+    if (Array.isArray(found.safe_chapters)) {
+      this.dagSafeChKeys = new Set(found.safe_chapters.map((x) => `v${x.volume}-c${x.chapter}`));
+      const safeVols = Array.from(new Set(found.safe_chapters.map((x) => x.volume))).filter((v) => !affVols.includes(v));
+      if (this.stage) this.stage.setDagHighlight(affVols, safeVols);
+    } else {
+      const safeKeys = new Set();
+      const safeVolSet = new Set();
+      for (const v of ((this.state && this.state.volumes) || [])) {
+        for (const c of (v.chapters || [])) {
+          const ck = `v${v.volume}-c${c.ch}`;
+          if (!this.dagAffectedChKeys.has(ck)) {
+            safeKeys.add(ck);
+            if (!affVols.includes(v.volume)) safeVolSet.add(v.volume);
+          }
+        }
+      }
+      this.dagSafeChKeys = safeKeys;
+      if (this.stage) this.stage.setDagHighlight(affVols, Array.from(safeVolSet));
+    }
   }
 
   _selectDagEvent(eventId) {
@@ -2871,9 +2889,11 @@ class WorkshopUI {
         const affChips = (selNode.affected_chapters || []).map((c) =>
           `<button class="v2r-chip warn btn" data-dag-vol="${c.volume}">波及 V${c.volume}·Ch${c.chapter}</button>`
         ).join('') || '<span class="v2r-chip ok">零下游章节波及</span>';
-        const safeChips = (selNode.safe_chapters || []).map((c) =>
-          `<span class="v2r-chip ok">安全免动 V${c.volume}·Ch${c.chapter}</span>`
-        ).join('');
+        const safeChips = Array.isArray(selNode.safe_chapters)
+          ? selNode.safe_chapters.map((c) => `<span class="v2r-chip ok">安全免动 V${c.volume}·Ch${c.chapter}</span>`).join('')
+          : (typeof selNode.safe_count === 'number' && selNode.safe_count > 0
+              ? `<span class="v2r-chip ok">安全免动 ${selNode.safe_count} 章</span>`
+              : '');
         inspHtml = `
           <div class="dag-inspector">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">

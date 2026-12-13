@@ -311,7 +311,7 @@ def _handle_request(req: dict):
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "novel-forge-workshop", "version": "2.2.3"},
+                "serverInfo": {"name": "novel-forge-workshop", "version": "2.3.0"},
             },
         }
     if method == "notifications/initialized" or method.startswith("notifications/"):

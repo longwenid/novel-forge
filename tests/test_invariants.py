@@ -1369,6 +1369,72 @@ def test_p2_polish_and_e2e_drill():
         assert sync_res["ok"] and sync_res["chapters"] == 2, sync_res
 
 
+def test_writer_prompt_gate_numbers_follow_config():
+    """写手系统提示里的硬门数字必须取自配置。此前三个写作工作流各写死一份「对白 ≥20%、连续无对白 ≤650 字、
+    单段 ≤220 字、末段 ≤150 字」：改了 novel.config.json 的阈值，质检按新值判，写手仍按旧数字写。"""
+    import types
+    import ctx_style
+
+    def _cfg(**style):
+        return types.SimpleNamespace(style=style)
+
+    g = ctx_style.prose_gate_clauses(_cfg())
+    assert g == {"dialog_rule": "一话一段不粘连、单章对话比例 ≥20%、连续无对白 ≤650 字", "para": "单段 ≤220 字", "ending": "末段 ≤150 字"}, g
+    g = ctx_style.prose_gate_clauses(_cfg(prose_dialog_pct_min=15, prose_max_no_dialog_run_chars=800, prose_max_para_chars=300, prose_ending_max_chars=120), run_conj=" 且")
+    assert g == {"dialog_rule": "一话一段不粘连、单章对话比例 ≥15% 且连续无对白 ≤800 字", "para": "单段 ≤300 字", "ending": "末段 ≤120 字"}, g
+    assert "≥15.5%" in ctx_style.prose_gate_clauses(_cfg(prose_dialog_pct_min=15.5))["dialog_rule"]  # 小数阈值如实显示
+    g = ctx_style.prose_gate_clauses(_cfg(prose_dialog_pct_min=None, metrics={"dialog_pct_min": 30, "max_para_chars": 180}))
+    assert g["dialog_rule"] == "一话一段不粘连、单章对话比例 ≥30%、连续无对白 ≤650 字" and g["para"] == "单段 ≤180 字", g  # 回退口径同 check_prose
+    assert ctx_style.prose_gate_clauses(_cfg(enforce_dialogue_no_merge=False))["dialog_rule"] == "单章对话比例 ≥20%、连续无对白 ≤650 字"
+    assert ctx_style.prose_gate_clauses(_cfg(enforce_prose_dialog_pct=False))["dialog_rule"] == "一话一段不粘连、连续无对白 ≤650 字"
+    assert ctx_style.prose_gate_clauses(_cfg(enforce_no_dialog_run=False))["dialog_rule"] == "一话一段不粘连、单章对话比例 ≥20%"
+    OFF = dict(enforce_prose_dialog_pct=False, enforce_no_dialog_run=False, enforce_dialogue_no_merge=False,
+               enforce_prose_max_para=False, enforce_ending_hook_style=False)
+    assert ctx_style.prose_gate_clauses(_cfg(**OFF)) == {"dialog_rule": "", "para": "", "ending": ""}
+    assert ctx_style.prose_gate_clauses(types.SimpleNamespace(style=None))["ending"] == "末段 ≤150 字"  # 配置缺 style 段也不崩
+
+    # 改造前三个工作流里写死的片段：默认配置下必须逐字还原
+    ORIG = {
+        "write_chapter.py": ["对白一律中文弯引号、一话一段不粘连、单章对话比例 ≥20% 且连续无对白 ≤650 字；单段 ≤220 字适配手机阅读；末段 ≤150 字短句断章禁泄气收尾"],
+        "write_volume.py": ["末段 ≤150 字逐字落位「章末钩子」且禁泄气收尾",
+                            "弯引号一话一段不粘连、单章对话比例 ≥20% 且连续无对白 ≤650 字；单段 ≤220 字防文字墙；忌高频 AI 套话"],
+        "book_pipeline.py": ["末段 ≤150 字逐字落位章末钩子且禁泄气收尾",
+                             "弯引号一话一段不粘连、单章对话比例 ≥20%、连续无对白 ≤650 字、单段 ≤220 字防文字墙、忌高频 AI 套话"],
+    }
+    HARD = re.compile(r"对话比例 ≥\d|连续无对白 ≤\d|单段 ≤\d|末段 ≤\d")
+
+    def _render(wf, cfg):
+        """真实渲染一个工作流的 WRITER_SYS：只取 cfg 之后、WRITER_SYS 的 _gate / WRITER_SYS 两条顶层语句执行，
+        不依赖 Antigravity 宿主（工作流含顶层 await，包进 async def 才能解析）。"""
+        src = wf.read_text(encoding="utf-8")
+        tree = ast.parse("async def _wf():\n" + "\n".join("    " + ln for ln in src.splitlines()), filename=str(wf))
+        body = tree.body[0].body
+        names = {t.id: st for st in body if isinstance(st, ast.Assign) for t in st.targets if isinstance(t, ast.Name)}
+        assert {"cfg", "_gate", "WRITER_SYS"} <= set(names), wf.name
+        assert body.index(names["cfg"]) < body.index(names["_gate"]) < body.index(names["WRITER_SYS"]), f"{wf.name}：_gate 须在 cfg 之后、WRITER_SYS 之前"
+        ns = {"ctx_style": ctx_style, "cfg": cfg}
+        exec(compile(ast.Module(body=[names["_gate"], names["WRITER_SYS"]], type_ignores=[]), str(wf), "exec"), ns)
+        return ns["WRITER_SYS"]
+
+    wfs = [wf for wf in sorted(WORKFLOWS_DIR.glob("*.py")) if "WRITER_SYS" in wf.read_text(encoding="utf-8")]
+    assert [wf.name for wf in wfs] == sorted(ORIG), [wf.name for wf in wfs]
+    for wf in sorted(WORKFLOWS_DIR.glob("*.py")):
+        assert not HARD.search(wf.read_text(encoding="utf-8")), f"{wf.name} 仍在提示词里写死硬门数字，应改用 ctx_style.prose_gate_clauses(cfg)"
+        if wf not in wfs:
+            continue
+        out = _render(wf, _cfg())
+        for frag in ORIG[wf.name]:
+            assert frag in out, (wf.name, frag)
+        out = _render(wf, _cfg(prose_dialog_pct_min=15, prose_max_no_dialog_run_chars=800, prose_max_para_chars=300, prose_ending_max_chars=120))
+        for frag in ("单章对话比例 ≥15%", "连续无对白 ≤800 字", "单段 ≤300 字", "末段 ≤120 字"):
+            assert frag in out, (wf.name, frag)
+        assert not any(x in out for x in ("≥20%", "≤650 字", "≤220 字", "≤150 字")), (wf.name, out[:240])
+        shut = _render(wf, _cfg(**OFF))
+        assert not HARD.search(shut) and "一话一段" not in shut, (wf.name, shut[:240])
+        assert not any(x in shut for x in ("；；", "；、", "、、", "、；")), (wf.name, shut[:240])  # 硬门省略后不留悬空标点
+        assert "AI 套话" in shut and "弯引号" in shut, (wf.name, shut[:240])  # 不带数字的文字要求仍在
+
+
 def main():
     tests = [
         test_python_compile,
@@ -1391,6 +1457,7 @@ def main():
         test_platform_sync_sort_dedup_and_clean_export,
         test_workshop_mcp_payload_cap_and_prose_integrity_gates,
         test_p2_polish_and_e2e_drill,
+        test_writer_prompt_gate_numbers_follow_config,
     ]
     for fn in tests:
         fn()

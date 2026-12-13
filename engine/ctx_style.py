@@ -7,9 +7,54 @@
   Layer 3 — 场景动态模块（按本章细纲触发词装入对应技法节 + custom_scene_modules 扩展）
   Layer 4 — 场景匹配正反例锚点（从 docs/文风正反例.md 只摘通用基调 + 命中的 1—2 个场景标杆，极低耗 few-shot）
 """
+import math
 import re
 
 from ctx_lib import Doc, filter_bullets, y_blocks
+
+
+def clause(lead: str, body: str, tail: str = "") -> str:
+    """把一个可能为空的子句接进句子：body 为空时引导符与尾注一并省略，不会留下悬空的「；」「、」。"""
+    return (lead + body + tail) if body else ""
+
+
+def prose_gate_clauses(cfg, run_conj: str = "、") -> dict:
+    """写手系统提示里的「手机端硬门」子句：数字与开关一律取自配置，与 check_prose 的判废口径同源。
+
+    此前三个写作工作流各写死一份「对白 ≥20%、连续无对白 ≤650 字、单段 ≤220 字、末段 ≤150 字」：改了
+    novel.config.json 的阈值，质检按新值判，写手仍按旧数字写。某条硬门关掉（enforce_* 为 false 或阈值 ≤ 0）
+    时对应子句为空串，调用方用 clause() 拼句即自动省略。run_conj 是「对话比例」与「连续无对白」之间的
+    连接词（原有提示词两处写「 且」、一处写「、」，照旧）。
+    """
+    st = (getattr(cfg, "style", None) if cfg else None) or {}
+    met = st.get("metrics") or {}
+
+    def _num(key, default, met_key=None):
+        v = st.get(key)
+        if v is None:  # 与 check_prose 同：未配置（或为 null）时退到 metrics 里的参考带
+            v = met.get(met_key, default) if met_key else default
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            f = float(default)
+        return f if math.isfinite(f) else float(default)
+
+    def _on(key):
+        return bool(st.get(key, True))
+
+    d = _num("prose_dialog_pct_min", 20, "dialog_pct_min")
+    d_txt = "%d" % d if d == int(d) else "%.1f" % d  # 小数阈值如实显示：质检就是按 15.5 判的
+    ratio = "单章对话比例 ≥%s%%" % d_txt if _on("enforce_prose_dialog_pct") and d > 0 else ""
+    r = _num("prose_max_no_dialog_run_chars", 650)
+    run = "连续无对白 ≤%d 字" % r if _on("enforce_no_dialog_run") and r > 0 else ""
+    head = "、".join(x for x in (_on("enforce_dialogue_no_merge") and "一话一段不粘连", ratio) if x)
+    para = _num("prose_max_para_chars", 220, "max_para_chars")
+    end = _num("prose_ending_max_chars", 150)
+    return {
+        "dialog_rule": (head + run_conj + run) if head and run else head or run,
+        "para": "单段 ≤%d 字" % para if _on("enforce_prose_max_para") and para > 0 else "",
+        "ending": "末段 ≤%d 字" % end if _on("enforce_ending_hook_style") and end > 0 else "",
+    }
 
 
 class StyleEngine:

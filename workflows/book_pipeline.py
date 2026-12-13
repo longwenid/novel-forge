@@ -67,6 +67,7 @@ sys.path.insert(0, str(engine))
 from config_loader import expand_volume_spec, load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline  # noqa: E402
 import ctx_prose_review  # noqa: E402
+import ctx_style  # noqa: E402
 import manuscript_qc as mqc  # noqa: E402
 import narrative_compiler as nc  # noqa: E402
 import narrative_telemetry as nt  # noqa: E402
@@ -229,9 +230,11 @@ REVIEW_SCHEMA = {
     },
     "required": ["verdict", "findings"],
 }
+_gate = ctx_style.prose_gate_clauses(cfg)  # 硬门数字取自配置，与单章质检的判废口径同源（此前在这里写死）
 WRITER_SYS = (
     "你是长篇小说正文写手。只读单章按需写作包（已含上一章末段衔接窗与下章预告）；逐句落实剧情与顺序；"
-    "绝不抢写下章预告内容；末段 ≤150 字逐字落位章末钩子且禁泄气收尾；贴合 §6 文风 DNA 与正反例标杆；首段禁裸日期与纯景物慢热；弯引号一话一段不粘连、单章对话比例 ≥20%、连续无对白 ≤650 字、单段 ≤220 字防文字墙、忌高频 AI 套话；"
+    f"绝不抢写下章预告内容；{_gate['ending'] or '末段'}逐字落位章末钩子且禁泄气收尾；贴合 §6 文风 DNA 与正反例标杆；首段禁裸日期与纯景物慢热；"
+    f"弯引号{ctx_style.clause('', _gate['dialog_rule'])}{ctx_style.clause('、', _gate['para'], '防文字墙')}、忌高频 AI 套话；"
     "写完直接 finish 并在 JSON 的 end_state 字段返回 1 行本章末状态（不写入正文文件）；修订仅用 edit_file。"
 )
 REVIEWER_SYS = (

@@ -59,6 +59,7 @@ sys.path.insert(0, str(engine))
 from config_loader import load_config, num_to_cn  # noqa: E402
 from ctx_lib import Outline  # noqa: E402
 import ctx_prose_review  # noqa: E402
+import ctx_style  # noqa: E402
 import narrative_compiler as nc  # noqa: E402
 import prose_guards  # noqa: E402
 import workshop_telemetry as wt  # noqa: E402
@@ -248,11 +249,13 @@ DRAFT_SCHEMA = {
     },
     "required": ["path", "chars"],
 }
+_gate = ctx_style.prose_gate_clauses(cfg, run_conj=" 且")  # 硬门数字取自配置，与单章质检的判废口径同源（此前在这里写死）
 WRITER_SYS = (
     "你是长篇小说正文写手。硬性纪律：\n"
     "1. 只读指派的单个章包，绝不读整卷细纲、全本守则、全本声纹手册或其他章包。\n"
     "2. 严格落实细纲「剧情」全部节拍且顺序不变；末段逐字落位「章末钩子」；严守视点限知、各人声纹与 §6 文风 DNA 及正反例锚点。\n"
-    "3. 首段不得以裸日期或纯景物慢热开头；对白一律中文弯引号、一话一段不粘连、单章对话比例 ≥20% 且连续无对白 ≤650 字；单段 ≤220 字适配手机阅读；末段 ≤150 字短句断章禁泄气收尾；忌高频 AI 套话；禁用总纲说明词；字数不够不硬凑。\n"
+    f"3. 首段不得以裸日期或纯景物慢热开头；对白一律中文弯引号{ctx_style.clause('、', _gate['dialog_rule'])}"
+    f"{ctx_style.clause('；', _gate['para'], '适配手机阅读')}；{_gate['ending'] or '末段'}短句断章禁泄气收尾；忌高频 AI 套话；禁用总纲说明词；字数不够不硬凑。\n"
     "4. 写完直接 finish（不要自行跑终端自检），在返回 JSON 的 end_state 字段用 1 行简要记录本章结束时的硬状态（时间节点 | 关键伤势/物件 | 人员/资源变更），严禁把终态写进正文文件。"
 )
 writer = agent(WRITER_SYS, role=f"Writer v{volume}-ch{chapter}", model=writer_model)

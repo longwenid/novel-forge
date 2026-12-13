@@ -200,15 +200,18 @@ class StyleEngine:
         # Layer 1: 文风 DNA 目标卡（始终置顶）
         add(core, "文风 DNA 与量化参考带", self.dna_card())
 
-        # Layer 2: 恒载核心 + 用户自定义恒载节（兼容 style-distill 产出的任意文风档案节）
+        # Layer 2: 恒载核心 + 用户自定义恒载节（兼容单文件文风档案与旧三文件架构）
+        add(core, "去 AI 味与真人笔法", self.sec(self.P, 2, "去 AI 味"))
         add(core, "写手必读", self.sec(self.G, 2, "写手必读"))
         add(core, "冲突顺序与口径", self.keep_lines(self.sec(self.G, 2, "用法与约定"), ("冲突顺序", "口径")))
         gmap = self.cfg.style.get("scene_general_map") or {}
         gen_keys = ("迁移边界", "场景重心") + tuple(x for name in hits for x in gmap.get(name, ()))
         add(core, "总则节选", filter_bullets(self.sec(self.G, 2, "执行摘要"), gen_keys))
         add(core, "视角：限知检查", self.sec(self.G, 2, "限知"))
-        add(core, "双声部", self.sec(self.G, 2, "双声部"))
+        add(core, "双声部", self.sec(self.G, 2, "双声部") if self.sec(self.G, 2, "双声部") != self.sec(self.G, 2, "限知") else "")
         add(core, "句段节奏", self.sec(self.G, 2, "句段节奏"))
+        add(core, "专项场景", self.sec(self.P, 2, "专项场景"))
+        add(core, "硬性口径", self.sec(self.P, 2, "硬性口径"))
         add(core, "开头与结尾", filter_bullets(self.sec(self.G, 2, "开头与结尾"), ("8.1", "8.2", "8.3", "8.5", "8.6")))
         add(core, "篇幅口径：字数不够不硬凑", self.until(self.sec(self.G, 2, "篇幅规则"), "**9.2"))
         p61 = self.sec(self.P, 3, "6.1")
@@ -284,7 +287,7 @@ class StyleEngine:
 
     def selfcheck(self, dialog, manual):
         out = []
-        sc = self.sec(self.G, 2, "交稿前自检")
+        sc = self.sec(self.G, 2, "交稿前自检") or self.sec(self.P, 2, "交稿前自检")
         if sc:
             out.append(("交稿前自检", sc))
         if dialog and manual is not None and manual.ok and manual.mask_test:
